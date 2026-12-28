@@ -45,8 +45,9 @@ pub const REPORT_KEY: &str = "svm-whole-disks";
 ///   its own on it: the link stays);
 /// - `used`, unless it can be opened exclusively (the kernel refuses while it, or a part of it,
 ///   is mounted, or part of LVM, RAID, multipath or ZFS in use) and nothing on it says it's part
-///   of LVM, RAID or multipath, in use or not (a storage unplugged for now). Anything that can't
-///   be told (no lasting name, no python) counts as used;
+///   of LVM, RAID or multipath, in use or not (a storage unplugged for now). LVM's bare label,
+///   with no volume group, doesn't count: XenServer leaves one on the disk of a storage it
+///   destroyed. Anything that can't be told (no lasting name, no python) counts as used;
 /// - linked now, else.
 ///
 /// Its report: the token, then for each disk "; name size model contents state" (see
@@ -56,6 +57,7 @@ pub fn look_command(token: &str) -> String {
         r#"(d=FOLDER; r=TOKEN; mkdir -p $d; for k in $(lsblk -dnro NAME,TRAN | grep -Ev ' (iscsi|fc|fcoe)$' | grep -Eo '^(sd|nvme)[a-z0-9]+'); do "#,
         r#"n=$(for i in $(ls /dev/disk/by-id | grep -E '^(ata|nvme|scsi|wwn)-' | grep -v -e -part -e eui); do [ "$(readlink -f /dev/disk/by-id/$i)" = /dev/$k ] && echo $i; done | head -1); "#,
         r#"u=$(lsblk -nro TYPE,FSTYPE,MOUNTPOINT /dev/$k); s=used; "#,
+        r#"[ "$(echo $u)" = "disk LVM2_member" ] && [ "$(echo $(pvs --noheadings -o pv_name,vg_name /dev/$k 2>/dev/null))" = /dev/$k ] && u=disk; "#,
         r#"if [ -e /dev/xapi/block/$k ]; then s=known; elif [ -z "$n" ] || [ -z "$u" ]; then s=used; elif [ -L "$d/$n" ]; then s=$n; "#,
         r#"elif echo "$u" | grep -Eq 'LVM|raid|mpath|lvm|crypt|/|SWAP'; then s=used; "#,
         r#"elif $(command -v python3 || command -v python) -c "import os; os.open('/dev/$k', os.O_RDONLY | os.O_EXCL)" 2>/dev/null; then ln -s /dev/disk/by-id/$n $d/$n && s=$n; fi; "#,

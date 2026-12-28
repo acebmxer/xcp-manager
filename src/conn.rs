@@ -1139,9 +1139,10 @@ impl RealConnection {
                 s(&p, "SR")
             }
             None => {
+                // (made as XenServer makes its own "Removable storage")
                 let args = vec![
                     json!(host), json!({ "location": FOLDER }), json!(0), json!(STORAGE), json!("The server's own disks that can be given to a VM whole"),
-                    json!("udev"), json!("disk"), json!(false), json!({}),
+                    json!("udev"), json!("disk"), json!(false), json!({ "type": "block" }),
                 ];
                 val_str(&self.call("SR.create", args, 120_000)?)
             }
@@ -8572,7 +8573,7 @@ mod tests {
         // found: its storage made on that server, then read; the next time only mounted and read
         c.find_disks("h", "L2", &AtomicBool::new(false)).unwrap();
         let made = log.lock().unwrap().iter().find(|(m, _)| m == "SR.create").map(|(_, a)| a.clone()).unwrap();
-        assert_eq!((&made[0], &made[1], &made[5], &made[7]), (&json!("h"), &json!({ "location": FOLDER }), &json!("udev"), &json!(false)));
+        assert_eq!((&made[0], &made[1], &made[5], &made[6], &made[7]), (&json!("h"), &json!({ "location": FOLDER }), &json!("udev"), &json!("disk"), &json!(false)));
         assert!(calls().iter().any(|m| m == "SR.scan"));
         state.lock().unwrap().2 = true;
         c.find_disks("h", "L2", &AtomicBool::new(false)).unwrap();
