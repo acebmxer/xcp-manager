@@ -23,7 +23,7 @@ use eframe::egui;
 use eframe::egui_wgpu::{SurfaceErrorAction, WgpuConfiguration};
 use eframe::wgpu;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The window's context, so a callback from the renderer can ask for the next frame.
@@ -116,6 +116,51 @@ pub fn watch(cc: &eframe::CreationContext<'_>) {
     rs.device.on_uncaptured_error(Box::new(|e| eprintln!("wgpu error: {}", e)));
 }
 
+/// Pictures dropped since the last frame began (see `Picture`).
+static GONE: Mutex<Vec<egui::TextureHandle>> = Mutex::new(vec![]);
+
+/// A picture the window draws: a console's screen, a thumbnail. One that's dropped is kept until
+/// the next frame begins (`let_go`): egui-wgpu destroys what a frame lets go of before it hands
+/// that frame to the GPU, so a picture dropped in the very frame that drew it (a dialog's Cancel,
+/// with a console in it) would have wgpu refuse the frame, and that ends the app.
+pub struct Picture(Option<egui::TextureHandle>);
+
+impl From<egui::TextureHandle> for Picture {
+    fn from(t: egui::TextureHandle) -> Picture {
+        Picture(Some(t))
+    }
+}
+
+impl Picture {
+    pub fn id(&self) -> egui::TextureId {
+        self.0.as_ref().map(|t| t.id()).unwrap_or_default()
+    }
+
+    pub fn size_vec2(&self) -> egui::Vec2 {
+        self.0.as_ref().map(|t| t.size_vec2()).unwrap_or_default()
+    }
+
+    pub fn set(&mut self, img: egui::ColorImage, how: egui::TextureOptions) {
+        if let Some(t) = &mut self.0 {
+            t.set(img, how);
+        }
+    }
+}
+
+impl Drop for Picture {
+    fn drop(&mut self) {
+        if let Some(t) = self.0.take() {
+            GONE.lock().unwrap().push(t);
+        }
+    }
+}
+
+/// Lets go of the pictures dropped in the frame before: called as each one begins.
+pub fn let_go() {
+    let gone = std::mem::take(&mut *GONE.lock().unwrap());
+    drop(gone);
+}
+
 /// Whether the GPU device was lost (the app can't draw anymore and should start again).
 pub fn device_lost() -> bool {
     DEVICE_LOST.load(Ordering::Relaxed)
@@ -148,6 +193,19 @@ mod tests {
             assert!(matches!(on_surface_error(e), SurfaceErrorAction::RecreateSurface));
         }
         assert!(matches!(on_surface_error(wgpu::SurfaceError::Timeout), SurfaceErrorAction::SkipFrame));
+    }
+
+    /// A picture dropped in a frame is still there when that frame is drawn, and gone in the next.
+    #[test]
+    fn a_dropped_picture_outlives_its_frame() {
+        let ctx = egui::Context::default();
+        let there = |id| ctx.tex_manager().read().meta(id).is_some();
+        let p = Picture::from(ctx.load_texture("console", egui::ColorImage::new([2, 2], egui::Color32::BLACK), Default::default()));
+        let id = p.id();
+        drop(p);
+        assert!(there(id));
+        let_go();
+        assert!(!there(id));
     }
 
     #[test]

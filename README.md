@@ -48,8 +48,10 @@ to XenCenter, feature by feature: [Simple VM Manager and XenCenter](docs/xencent
 - **Whole disks** — a server's physical disk can be given to a VM as it is, as a NAS such as
   TrueNAS wants its disks: *Add disk* on the VM's Overview, then *Whole disk*. XenServer doesn't
   list a server's disks to apps, so the first time (and after adding one) *Look for its disks…*
-  shows the server's console in the window: log in as root, and a button types the command that
-  finds them. It changes nothing on the disks, and the ones the server uses itself can't be picked.
+  has the app log in to the server over SSH, with the pool's own login (root), and run a command
+  that finds them. It changes nothing on the disks, and the ones the server uses itself can't be
+  picked. With SSH turned off, the window shows the server's console instead: log in there as root,
+  and a button types that command.
   The VM's disk list then says whose disk it is. With one, a VM stays on that server, and can't be
   snapshotted, reverted, copied or exported; taken off, or its VM deleted, the disk stays as it is. The disks
   found are kept in a storage called *Whole disks*, on links in the server's `/srv/whole-disks`: a

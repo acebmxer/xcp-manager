@@ -51,7 +51,7 @@ impl OverviewEdit {
 #[derive(Default)]
 pub(super) struct Thumb {
     pub at: Option<Instant>,
-    pub tex: Option<egui::TextureHandle>,
+    pub tex: Option<crate::gpu::Picture>,
     /// It's all black: its system turned the display off to save power (Windows does when idle).
     pub dark: bool,
     pub error: Option<String>,
@@ -1501,7 +1501,7 @@ fn whole_disks(ui: &mut Ui, pal: &Pal, v: &VmInfo, at: &Around, out: &mut Vec<In
                     }
                 }
                 let text = if *looked { "Look for its disks again…" } else { "Look for its disks…" };
-                if link_row(ui, pal, text).on_hover_text("With a command on the server's console, typed by a button").clicked() {
+                if link_row(ui, pal, text).on_hover_text("Logs in to the server over SSH with the pool's own login, and looks. Nothing on its disks changes").clicked() {
                     out.push(Intent::AskWholeDisk(at.sid, v.rref.clone(), host.clone(), None));
                     close_popover(ui);
                 }

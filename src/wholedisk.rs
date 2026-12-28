@@ -9,10 +9,12 @@
 //! the VM keeps its disk) when the server names it otherwise after a restart (sda, sdb…).
 //!
 //! The pool's API can't list a server's disks, nor make those links. So, once for each server
-//! (and again when a disk is put in), the user logs in as root on its console, in this dialog,
-//! and a button types the command that does (see `look_command`): it looks at each disk, links
-//! the ones the server doesn't use itself, and leaves what it saw in the server's other_config
-//! (REPORT_KEY), where the app finds it. It writes nothing on any disk.
+//! (and again when a disk is put in), a command does, on the server (see `look_command`): it
+//! looks at each disk, links the ones the server doesn't use itself, and leaves what it saw in the
+//! server's other_config (REPORT_KEY), where the app finds it. It writes nothing on any disk. The
+//! app runs it over SSH with the pool's own login (`Connection::look_at_disks`); where it can't
+//! (SSH turned off, a login that isn't root), the user logs in as root on the server's console,
+//! in this dialog, and a button types it there.
 
 use crate::app::{dialog_button, dialog_buttons, dialog_window, flat_button, Look};
 use crate::conn::Connection;
@@ -24,7 +26,7 @@ use crate::reconnect::{soft, step};
 use crate::theme::Pal;
 use eframe::egui::{self, pos2, vec2, Align2, FontId, Key, Rect, Rounding, Sense, Stroke, Ui};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Where the links are on a server.
 pub const FOLDER: &str = "/srv/whole-disks";
@@ -34,7 +36,7 @@ pub const STORAGE: &str = "Whole disks";
 pub const REPORT_KEY: &str = "svm-whole-disks";
 
 /// The command that looks at a server's disks, links the ones it doesn't use, and reports. One
-/// line, typed on its root shell. `token` (letters and digits) comes back in the report, so it's
+/// line, for its root shell (over SSH, or typed on its console). `token` (letters and digits) comes back in the report, so it's
 /// known to be this look's.
 ///
 /// For each disk (sd…, nvme…; not the ones reached over a network, which other servers may use):
@@ -260,7 +262,7 @@ impl PoolData {
 /// What the dialog is at.
 #[derive(Clone, Copy, PartialEq)]
 enum Stage {
-    /// Finding the server's disks: its console, and the command.
+    /// Finding the server's disks: the app by itself, or with the command on its console.
     Look,
     /// The disks it has: one to give.
     Choose,
@@ -274,6 +276,9 @@ pub struct WholeDialog {
     pub token: String,
     /// The look waits for the server's report until this says to stop.
     pub stop: Arc<AtomicBool>,
+    /// The command is for the user to run, on the server's console: why the app couldn't itself
+    /// ("" when they asked for the console). None while it's looking.
+    pub by_hand: Arc<Mutex<Option<String>>>,
     stage: Stage,
     /// Why the look failed, when it did.
     failed: Option<String>,
@@ -318,7 +323,7 @@ impl Drop for WholeDialog {
 impl WholeDialog {
     /// Giving a disk of server `host` to `vm`: `picked` (its VDI).
     pub fn give(sid: u32, vm: String, host: String, picked: String) -> WholeDialog {
-        WholeDialog { sid, vm, host, token: new_token(), stop: Default::default(), stage: Stage::Choose, failed: None, picked, console: None, typed: false }
+        WholeDialog { sid, vm, host, token: new_token(), stop: Default::default(), by_hand: Default::default(), stage: Stage::Choose, failed: None, picked, console: None, typed: false }
     }
 
     /// Finding the disks of server `host` first.
@@ -337,31 +342,55 @@ impl WholeDialog {
 
     pub fn ui(&mut self, ctx: &egui::Context, pal: &Pal, v: &WholeView) -> WholeAction {
         let mut act = WholeAction::None;
-        if self.stage == Stage::Look && self.console.is_none() {
+        let by_hand = self.by_hand.lock().unwrap().clone().filter(|_| self.stage == Stage::Look);
+        if by_hand.is_some() && self.console.is_none() {
             if let (Some((dom0, os)), Some(conn)) = (&v.console, &v.conn) {
                 self.console = Some(ConsoleView::new(self.sid, dom0.clone(), &v.host_name, os, conn.clone(), ctx.clone()).in_dialog());
             }
         }
         dialog_window(ctx, "Give a Whole Disk").show(ctx, |ui| {
-            ui.set_width(if self.stage == Stage::Look { 620.0 } else { 460.0 });
+            ui.set_width(if by_hand.is_some() { 620.0 } else { 460.0 });
             ui.spacing_mut().item_spacing.y = 6.0;
-            match self.stage {
-                Stage::Look => self.look_ui(ui, pal, v, &mut act),
-                Stage::Choose => self.choose_ui(ui, pal, v, &mut act),
+            match (self.stage, &by_hand) {
+                (Stage::Look, None) => self.looking_ui(ui, pal, v, &mut act),
+                (Stage::Look, Some(why)) => self.by_hand_ui(ui, pal, v, why, &mut act),
+                (Stage::Choose, _) => self.choose_ui(ui, pal, v, &mut act),
             }
         });
         act
     }
 
-    /// The server's console, and the command that finds its disks.
-    fn look_ui(&mut self, ui: &mut Ui, pal: &Pal, v: &WholeView, act: &mut WholeAction) {
+    /// The app is looking at the server's disks by itself.
+    fn looking_ui(&mut self, ui: &mut Ui, pal: &Pal, v: &WholeView, act: &mut WholeAction) {
+        ui.horizontal(|ui| {
+            ui.add(crate::shown::Spinner::new().size(15.0).color(pal.ink_soft));
+            ui.label(egui::RichText::new(format!("Finding the disks in {}…", v.host_name)).size(15.0).strong());
+        });
+        soft(ui, pal, "Over SSH, with this pool's login. Nothing on the disks changes.");
+        if ui.link(egui::RichText::new("Use its console instead  ›").size(12.5).color(pal.link)).clicked() {
+            self.by_hand.lock().unwrap().get_or_insert_with(String::new);
+        }
+        ui.add_space(10.0);
+        dialog_buttons(ui, |ui| {
+            if dialog_button(ui, pal, "close", "Cancel", Look::Plain, true) || ui.input(|i| i.key_pressed(Key::Escape)) {
+                *act = WholeAction::Close;
+            }
+        });
+    }
+
+    /// The server's console, and the command that finds its disks; `why` the app couldn't by
+    /// itself.
+    fn by_hand_ui(&mut self, ui: &mut Ui, pal: &Pal, v: &WholeView, why: &str, act: &mut WholeAction) {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(format!("Find the disks in {}", v.host_name)).size(15.0).strong());
             if self.typed {
                 ui.add(crate::shown::Spinner::new().size(15.0).color(pal.ink_soft));
             }
         });
-        soft(ui, pal, "XenServer doesn't list a server's disks to apps, so a command on its console finds them. Nothing on the disks changes.");
+        if !why.is_empty() {
+            alert(ui, pal, false, "The app couldn't look by itself.", why, None);
+        }
+        soft(ui, pal, "A command on its console finds them. Nothing on the disks changes.");
         ui.add_space(2.0);
         step(ui, pal, 1, |ui| {
             ui.label(egui::RichText::new("Click its screen below and log in as root.").color(pal.ink_soft));

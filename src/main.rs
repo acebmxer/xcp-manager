@@ -30,6 +30,7 @@ mod scrollback;
 mod secrets;
 mod shown;
 mod single;
+mod ssh;
 mod theme;
 mod update;
 mod upload;
@@ -52,9 +53,9 @@ struct Args {
 }
 
 fn main() -> eframe::Result {
-    // asked by ssh for a password (VM Conversion reads Proxmox's disks over SSH): say it, and end
-    if std::env::var_os(convert::proxmox::ASKPASS).is_some() {
-        if let Ok(p) = std::env::var(convert::proxmox::ASKPASS_SECRET) {
+    // asked by ssh for a password (see ssh.rs): say it, and end
+    if std::env::var_os(ssh::ASKPASS).is_some() {
+        if let Ok(p) = std::env::var(ssh::ASKPASS_SECRET) {
             println!("{}", p);
         }
         return Ok(());

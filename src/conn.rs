@@ -4,7 +4,7 @@
 use crate::alerts::{AlertSettings, XenMessage};
 use crate::history::{demo_host_records, demo_vm_records, read_records, Records, Span};
 use crate::model::*;
-use crate::wholedisk::{disk_name, parse_report, DiskState, FOLDER, REPORT_KEY, STORAGE};
+use crate::wholedisk::{disk_name, look_command, parse_report, DiskState, FOLDER, REPORT_KEY, STORAGE};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -335,6 +335,8 @@ pub const CERT_CHANGED: &str = "CERT_CHANGED";
 /// A server's other_config keys for maintenance mode, as XenCenter writes them: the mark, and the
 /// VMs (uuids, with commas) it moved off, shut down, or suspended.
 const MAINT: &str = "MAINTENANCE_MODE";
+/// The file the pool's servers' SSH keys are kept in, with the app's settings.
+const SSH_KNOWN: &str = "servers_known_hosts";
 const MAINT_MOVED: &str = "MAINTENANCE_MODE_EVACUATED_VMS_MIGRATED";
 const MAINT_STOPPED: &str = "MAINTENANCE_MODE_EVACUATED_VMS_HALTED";
 const MAINT_SUSPENDED: &str = "MAINTENANCE_MODE_EVACUATED_VMS_SUSPENDED";
@@ -440,8 +442,13 @@ pub trait Connection: Send + Sync {
     fn delete_network(&self, net: &str) -> Result<(), ApiError>;
     /// Changes a network as Edit Network says (see model.rs's NetworkEdit).
     fn edit_network(&self, e: &NetworkEdit) -> Result<(), ApiError>;
-    /// Waits for what a look at the disks of server `host` (the command typed on its console,
-    /// see wholedisk.rs) reports, marked with `token`; then the pool is told of the disks that
+    /// Runs the command that looks at the disks of server `host` (see wholedisk.rs) on it, over
+    /// SSH, with the pool's own login; its report is marked with `token` (`find_disks` reads it).
+    /// Or why it can't be done so: it's then for the user to run, on the server's console.
+    /// Ended early once `stop` says so.
+    fn look_at_disks(&self, host: &str, token: &str, stop: &dyn Fn() -> bool) -> Result<(), String>;
+    /// Waits for what a look at the disks of server `host` (`look_at_disks`, or the command typed
+    /// on its console) reports, marked with `token`; then the pool is told of the disks that
     /// were linked, so they can be given to a VM. Until `stop`.
     fn find_disks(&self, host: &str, token: &str, stop: &AtomicBool) -> Result<(), ApiError>;
     /// Looks at the storage again for files added or removed (SR.scan).
@@ -3232,6 +3239,22 @@ impl Connection for RealConnection {
                     Ok(found)
                 }
             }
+        }
+    }
+
+    fn look_at_disks(&self, host: &str, token: &str, stop: &dyn Fn() -> bool) -> Result<(), String> {
+        if self.user != "root" {
+            return Err(format!("Only root can look at its disks, and you're logged in as {}.", self.user));
+        }
+        let address = self.call("host.get_address", vec![json!(host)], 30_000).map_err(|e| e.message())?;
+        let password = self.password.lock().unwrap().clone();
+        // (a command over SSH may not have the system's own tools in its PATH, as a login has)
+        let command = format!("PATH=$PATH:/usr/sbin:/sbin; {}", look_command(token));
+        let said = crate::ssh::run(&val_str(&address), "root", &password, &command, SSH_KNOWN, stop)?;
+        if said.lines().any(|l| l.trim() == "Done.") {
+            Ok(())
+        } else {
+            Err("The command that looks at its disks didn't finish.".into())
         }
     }
 
@@ -6742,8 +6765,23 @@ impl Connection for DemoConnection {
         }
         Ok(())
     }
-    /// The report comes from the pretend console, once the command ran there: the server's system
-    /// disk, a new one, and one that was in a NAS.
+    /// (SVM_DEMO_NO_SSH: as with a server that has SSH turned off)
+    fn look_at_disks(&self, host: &str, token: &str, stop: &dyn Fn() -> bool) -> Result<(), String> {
+        for _ in 0..10 {
+            if stop() {
+                return Err("It was stopped.".into());
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        if std::env::var_os("SVM_DEMO_NO_SSH").is_some() {
+            return Err("SSH is turned off on it.".into());
+        }
+        let dom0 = self.data.lock().unwrap().host(host).map(|h| h.control_domain.clone()).unwrap_or_default();
+        demo_console_ran(&dom0, &look_command(token));
+        Ok(())
+    }
+    /// The report comes once the command ran (`look_at_disks`, or on the pretend console): the
+    /// server's system disk, a new one, and one that was in a NAS.
     fn find_disks(&self, host: &str, token: &str, stop: &AtomicBool) -> Result<(), ApiError> {
         let dom0 = self.data.lock().unwrap().host(host).map(|h| h.control_domain.clone()).unwrap_or_default();
         while !DEMO_RAN.lock().unwrap().iter().any(|(v, l)| *v == dom0 && l.contains(&format!("r={};", token))) {
@@ -8483,9 +8521,14 @@ mod tests {
         assert!(c.fetch(0).unwrap().whole_disks.is_empty());
         // (closed before the command ran)
         assert_eq!(c.find_disks("host-a", "Lx", &AtomicBool::new(true)).unwrap_err().code, STOPPED);
+        // (by itself, on another server; then by hand, on the console)
+        c.look_at_disks("host-b", "Lssh", &|| false).unwrap();
+        c.find_disks("host-b", "Lssh", &AtomicBool::new(false)).unwrap();
+        assert_eq!(c.fetch(0).unwrap().used_disks("host-b").len(), 1);
+        let c = Arc::new(DemoConnection::new());
         let (d, stop) = (c.clone(), Arc::new(AtomicBool::new(false)));
         let job = std::thread::spawn(move || d.find_disks("host-a", "Ltest", &stop));
-        demo_console_ran("dom0-host-a", &crate::wholedisk::look_command("Ltest"));
+        demo_console_ran("dom0-host-a", &look_command("Ltest"));
         job.join().unwrap().unwrap();
         let d = c.fetch(0).unwrap();
         assert_eq!((d.whole_disks.len(), d.used_disks("host-a").len(), d.used_disks("host-b").len()), (2, 1, 0));

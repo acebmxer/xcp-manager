@@ -1235,6 +1235,7 @@ impl App {
                     std::env::set_var("SVM_DEMO_REPAIR_FAILS", "sr-iso");
                 }
                 "sr-detached" => std::env::set_var("SVM_DEMO_DETACHED", "sr-iso"),
+                "whole-disk-look" => std::env::set_var("SVM_DEMO_NO_SSH", "1"),
                 "vm-whole-disk" | "whole-disk-add" | "whole-disk-give" | "whole-disk-delete" => std::env::set_var("SVM_DEMO_WHOLE_DISKS", "1"),
                 // the NFS storage not answering (a rescan waiting for it for eleven minutes); with
                 // its VMs off for Reconnect to go ahead, and held by the coordinator for -held
@@ -1437,13 +1438,20 @@ impl App {
         ReconnectView { found: true, users, stuck, order, busy: self.sr_busy.contains(&x.rref) && !self.reconnects.contains_key(&x.rref), command, consoles, conn }
     }
 
-    /// Opens the dialog that finds a server's disks, to give one to a VM: it waits, in the
-    /// background, for what the command typed on the server's console reports.
+    /// Opens the dialog that finds a server's disks, to give one to a VM: in the background the app
+    /// looks at them itself (over SSH) or, when it can't, waits for what the command typed on the
+    /// server's console reports.
     fn look_for_disks(&mut self, sid: u32, vm: String, host: String, ctx: &egui::Context) {
         let Some(s) = self.server(sid) else { return };
         let dl = WholeDialog::look(sid, vm, host.clone());
-        let (conn, tx, ctx, token, stop) = (s.conn.clone(), self.tx.clone(), ctx.clone(), dl.token.clone(), dl.stop.clone());
+        let (conn, tx, ctx, token, stop, by_hand) = (s.conn.clone(), self.tx.clone(), ctx.clone(), dl.token.clone(), dl.stop.clone(), dl.by_hand.clone());
         std::thread::spawn(move || {
+            // (given up on once the dialog's closed, or its console asked for)
+            let quit = || stop.load(std::sync::atomic::Ordering::Relaxed) || by_hand.lock().unwrap().is_some();
+            if let Err(why) = conn.look_at_disks(&host, &token, &quit) {
+                by_hand.lock().unwrap().get_or_insert(why);
+                ctx.request_repaint();
+            }
             let result = conn.find_disks(&host, &token, &stop);
             let _ = tx.send(Msg::DisksLooked { sid, host, token, result });
             ctx.request_repaint();
@@ -4268,7 +4276,7 @@ impl App {
                             let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
                             match &mut t.tex {
                                 Some(tex) => tex.set(img, egui::TextureOptions::LINEAR),
-                                None => t.tex = Some(ctx.load_texture(format!("thumb-{}", vm), img, egui::TextureOptions::LINEAR)),
+                                None => t.tex = Some(ctx.load_texture(format!("thumb-{}", vm), img, egui::TextureOptions::LINEAR).into()),
                             }
                             t.error = None;
                         }
@@ -10964,6 +10972,7 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        crate::gpu::let_go();
         // the GPU was lost while the computer slept: this window can't draw anymore, so a new copy
         // of the app takes over (reconnecting as at any start) and this one closes; a job that
         // would be left half done (an upload…) is let finish first
@@ -11103,7 +11112,8 @@ impl eframe::App for App {
                 "status-report" => out.extend(sel.sid.map(|sid| Intent::StatusReport(sid, None))),
                 "root-password" => out.extend(sel.sid.map(Intent::ChangePassword)),
                 // Web Server's Add USB device, open
-                // Database's Add disk open on demo-host-01's whole disks; finding them; giving one
+                // Database's Add disk open on demo-host-01's whole disks; finding them on its console;
+                // giving one
                 "whole-disk-add" => ctx.data_mut(|d| d.insert_temp(egui::Id::new(overview::SHOT_WHOLE_ADD), true)),
                 "whole-disk-look" => out.extend(sel.sid.map(|sid| Intent::AskWholeDisk(sid, "vm-web".into(), "host-a".into(), None))),
                 "whole-disk-give" => out.extend(sel.sid.map(|sid| Intent::AskWholeDisk(sid, "vm-web".into(), "host-a".into(), Some("sr-whole-host-a-1".into())))),
