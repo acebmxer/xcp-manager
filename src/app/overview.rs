@@ -25,6 +25,11 @@ pub(super) struct OverviewEdit {
     pub grow: String,
     /// Typed and picked in Add disk's popover: its size (GB) and its storage.
     pub new_disk: (String, String),
+    /// Add disk's popover shows the servers' whole disks, not a new disk's size.
+    pub whole: bool,
+    /// The tallest that popover has been since it opened: it keeps it when the kind changes, so
+    /// it doesn't jump from over its row to under it.
+    pub add_tall: f32,
     /// Typed in the DVD drive's popover to find an ISO.
     pub dvd_search: String,
     /// Put the cursor in the box being typed in on the next frame.
@@ -46,7 +51,7 @@ impl OverviewEdit {
 #[derive(Default)]
 pub(super) struct Thumb {
     pub at: Option<Instant>,
-    pub tex: Option<egui::TextureHandle>,
+    pub tex: Option<crate::gpu::Picture>,
     /// It's all black: its system turned the display off to save power (Windows does when idle).
     pub dark: bool,
     pub error: Option<String>,
@@ -96,6 +101,11 @@ struct Around {
     /// The server it can have USB devices from only, by name: the one it runs on, or the one its
     /// disks are on.
     usb_host: Option<String>,
+    /// The servers whose whole disks it can have (the one it runs on or its disks are on, else any
+    /// that's on): each, its name, its disks (and why one can't be given now), and whether they
+    /// were looked for from its console; and the name of the one it has a whole disk of.
+    whole: Vec<(String, String, Vec<(WholeDisk, Option<String>)>, bool)>,
+    whole_host: String,
     /// Its place in the Helper VM's start order (from 1), when the helper starts it.
     order: Option<usize>,
     /// One of the user's templates, not a VM.
@@ -142,6 +152,12 @@ impl App {
                 .collect(),
             usb_off: d.usb_off.clone(),
             usb_host: if v.power == PowerState::Running { v.host.as_deref() } else { v.storage_host.as_deref() }.and_then(|h| d.host(h)).map(|h| h.name.clone()),
+            whole: {
+                let only = v.host.as_deref().or(v.storage_host.as_deref());
+                let hosts = d.hosts.iter().filter(|h| !template && h.is_up() && only.map_or(true, |o| o == h.rref));
+                hosts.map(|h| (h.rref.clone(), h.name.clone(), d.whole_disks.iter().filter(|w| w.host == h.rref).map(|w| (w.clone(), d.whole_taken(w, &v.rref))).collect(), !h.disk_report.is_empty())).collect()
+            },
+            whole_host: v.whole_disk().and_then(|k| d.sr(&k.sr)).and_then(|x| x.host.as_deref()).and_then(|h| d.host(h)).map(|h| h.name.clone()).unwrap_or_default(),
             order: self.helper.get(&s.id).and_then(|h| h.saved.as_ref()).and_then(|r| r.as_ref().ok()).filter(|x| x.order_on).and_then(|x| x.order.iter().position(|o| o.0 == v.uuid)).map(|i| i + 1),
             template,
         };
@@ -1337,6 +1353,10 @@ fn disks(ui: &mut Ui, pal: &Pal, v: &VmInfo, at: &Around, ov: &mut OverviewEdit,
     let (can_off, can) = (off(v, at), free(at));
     panel(ui, pal, |ui| {
         for k in v.disks.iter().filter(|k| k.kind == "Disk") {
+            if k.whole {
+                whole_disk(ui, pal, v, at, k, out);
+                continue;
+            }
             let value = format!("{}  ·  {}", fmt_bytes(k.size), or(&k.sr_name, "storage unknown"));
             let (resp, anchor) = row(ui, pal, Some(Lead::Icon(IconKind::Sr)), &format!("Disk {}", k.device), &value, Tail::More, can, false);
             if resp.clicked() {
@@ -1411,12 +1431,33 @@ fn disks(ui: &mut Ui, pal: &Pal, v: &VmInfo, at: &Around, ov: &mut OverviewEdit,
             });
         }
         // a new disk: its size and its storage
-        let (resp, anchor) = row(ui, pal, Some(Lead::Glyph("plus")), "Add disk", "", Tail::Nothing, can && !at.stores.is_empty(), true);
+        let (resp, anchor) = row(ui, pal, Some(Lead::Glyph("plus")), "Add disk", "", Tail::Nothing, can && !(at.stores.is_empty() && at.whole.is_empty()), true);
+        if resp.clicked() {
+            (ov.whole, ov.add_tall) = (at.stores.is_empty(), 0.0);
+        }
+        // (a screenshot of it open: --show whole-disk-add)
+        if ui.data(|d| d.get_temp::<bool>(egui::Id::new(SHOT_WHOLE_ADD))).unwrap_or(false) {
+            ui.memory_mut(|m| m.open_popup(resp.id.with("pop")));
+            ov.whole = true;
+        }
         if resp.clicked() {
             ov.new_disk = ("20".into(), at.stores.first().map(|s| s.0.clone()).unwrap_or_default());
         }
         popover(ui, resp.id.with("pop"), resp.clicked(), &anchor, 320.0, |ui| {
-            pop_head(ui, pal, "New disk", "");
+            ui.set_min_height(ov.add_tall);
+            pop_head(ui, pal, "Add disk", "");
+            if !at.whole.is_empty() {
+                let mut kind = ov.whole as usize;
+                let w = ui.available_width();
+                if crate::isolib::segmented(ui, pal, &["New disk", "Whole disk"], &mut kind, w) {
+                    ov.whole = kind == 1;
+                }
+            }
+            if ov.whole {
+                whole_disks(ui, pal, v, at, out);
+                ov.add_tall = ov.add_tall.max(ui.min_rect().height());
+                return;
+            }
             pop_label(ui, pal, "Size");
             size_field(ui, pal, &mut ov.new_disk.0, 120.0);
             pop_label(ui, pal, "On the storage");
@@ -1438,7 +1479,67 @@ fn disks(ui: &mut Ui, pal: &Pal, v: &VmInfo, at: &Around, ov: &mut OverviewEdit,
                 out.push(Intent::EditVm(at.sid, v.rref.clone(), VmChange::AddDisk { name: format!("{} disk {}", v.name, next), size: size.unwrap_or(0), sr: ov.new_disk.1.clone() }));
                 close_popover(ui);
             }
+            ov.add_tall = ov.add_tall.max(ui.min_rect().height());
         });
+    });
+}
+
+/// Add disk's other half: the whole disks of its server, to give it one. Picking one asks first
+/// (see wholedisk.rs), as does finding them.
+fn whole_disks(ui: &mut Ui, pal: &Pal, v: &VmInfo, at: &Around, out: &mut Vec<Intent>) {
+    pop_note(ui, pal, "A server's physical disk for this VM alone, as a NAS wants its disks.", false);
+    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+        for (host, name, disks, looked) in &at.whole {
+            pop_label(ui, pal, &format!("In {}", name));
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for (w, why) in disks {
+                    let sub = why.clone().unwrap_or_else(|| fmt_bytes(w.size));
+                    if choice(ui, pal, &w.name, &sub, false, why.is_none()) {
+                        out.push(Intent::AskWholeDisk(at.sid, v.rref.clone(), host.clone(), Some(w.vdi.clone())));
+                        close_popover(ui);
+                    }
+                }
+                let text = if *looked { "Look for its disks again…" } else { "Look for its disks…" };
+                if link_row(ui, pal, text).on_hover_text("Logs in to the server over SSH with the pool's own login, and looks. Nothing on its disks changes").clicked() {
+                    out.push(Intent::AskWholeDisk(at.sid, v.rref.clone(), host.clone(), None));
+                    close_popover(ui);
+                }
+            });
+        }
+    });
+}
+
+/// A row of a popover that goes on in a dialog, in the links' colour, in line with the choices.
+fn link_row(ui: &mut Ui, pal: &Pal, text: &str) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(r, Rounding::same(6.0), pal.hover);
+    }
+    paint_glyph(ui.painter(), Rect::from_center_size(pos2(r.min.x + 13.0, r.center().y), vec2(14.0, 14.0)), "rescan", pal.link);
+    ui.painter().text(pos2(r.min.x + 28.0, r.center().y), Align2::LEFT_CENTER, text, FontId::proportional(13.5), pal.link);
+    resp
+}
+
+/// A server's whole disk it has: whose it is, what that means for the VM, and a way to take it off.
+fn whole_disk(ui: &mut Ui, pal: &Pal, v: &VmInfo, at: &Around, k: &VmDisk, out: &mut Vec<Intent>) {
+    let running = v.power == PowerState::Running;
+    let can_off = off(v, at) || (free(at) && running);
+    let host = or(&at.whole_host, "its server");
+    let value = format!("{}  ·  whole disk of {}", fmt_bytes(k.size), host);
+    let (resp, anchor) = row(ui, pal, Some(Lead::Icon(IconKind::Sr)), &format!("Disk {}", k.device), &value, Tail::More, free(at), false);
+    popover(ui, resp.id.with("pop"), resp.clicked(), &anchor, 320.0, |ui| {
+        pop_head(ui, pal, &format!("Disk {}", k.device), &fmt_bytes(k.size));
+        pop_note(ui, pal, &format!("{}, a whole disk of {}. With it the VM stays on that server, and can't be snapshotted or copied.", or(&k.name, "Its own disk"), host), false);
+        pop_line(ui, pal);
+        if danger(ui, pal, "Take it off this VM…", can_off, needs_off(v, at)) {
+            let mut text = format!("Take the whole disk {} ({}) off '{}'?\n\nNothing on it is deleted: it stays in {} as it is, for this VM or another.", or(&k.name, k.device.as_str()), fmt_bytes(k.size), v.name, host);
+            if running {
+                text.push_str("\n\nThe VM is running: the disk is unplugged right away. If something in the VM uses it, stop that first (or shut the VM down), or what's being written can be lost.");
+            }
+            out.push(Intent::AskEditVm(at.sid, v.rref.clone(), VmChange::RemoveWhole { vbd: k.vbd.clone(), name: or(&k.name, "disk").to_string() }, "Take Off Whole Disk".into(), text));
+            close_popover(ui);
+        }
     });
 }
 
@@ -1488,6 +1589,9 @@ fn network(ui: &mut Ui, pal: &Pal, v: &VmInfo, at: &Around, out: &mut Vec<Intent
         });
     });
 }
+
+/// Set for a screenshot with the Add disk popover open on the server's whole disks.
+pub(super) const SHOT_WHOLE_ADD: &str = "shot-whole-add";
 
 /// Set for a screenshot with the Add USB device popover open.
 pub(super) const SHOT_USB_ADD: &str = "shot-usb-add";

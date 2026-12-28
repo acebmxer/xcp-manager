@@ -30,10 +30,12 @@ mod scrollback;
 mod secrets;
 mod shown;
 mod single;
+mod ssh;
 mod theme;
 mod update;
 mod upload;
 mod vmss;
+mod wholedisk;
 mod xva;
 
 use eframe::egui;
@@ -51,9 +53,9 @@ struct Args {
 }
 
 fn main() -> eframe::Result {
-    // asked by ssh for a password (VM Conversion reads Proxmox's disks over SSH): say it, and end
-    if std::env::var_os(convert::proxmox::ASKPASS).is_some() {
-        if let Ok(p) = std::env::var(convert::proxmox::ASKPASS_SECRET) {
+    // asked by ssh for a password (see ssh.rs): say it, and end
+    if std::env::var_os(ssh::ASKPASS).is_some() {
+        if let Ok(p) = std::env::var(ssh::ASKPASS_SECRET) {
             println!("{}", p);
         }
         return Ok(());
@@ -68,7 +70,7 @@ fn main() -> eframe::Result {
     // make-template-snapshot|make-template-convert|template-converted|template-tip|copy-template|instant-vm|copy-vm|copy-vm-thin|template-made|vm-off|vm-edited|vm-bios|vm-rename|host|host-off|host-waking|
     // host-maintenance|host-in-maintenance|host-exit-maintenance|vm-performance|host-performance|host-performance-card|host-performance-cards|alerts|alerts-all|alerts-dismissed|alert-rules|
     // export|export-off|exporting|new-vm-import|importing|snapshots-page|snapshots-ticked|schedules|schedule-edit|schedule-new|
-    // schedule-pick|take-snapshots|details|details-search|change-ip|new-vm-snapshot|new-vm-copying|new-vm-cloud-init|new-vm-user-data|vm-usb|vm-usb-add|backup|restore|toolstack|renew-cert|status-report|root-password|pool-actions|vm-actions|host-actions|sr-alert-rules|helper|advisor|activities|log-detail|license|license-details|license-change|license-renewed|license-changed|cert-changed picks what the screenshot shows (default: a VM's
+    // schedule-pick|take-snapshots|details|details-search|change-ip|new-vm-snapshot|new-vm-copying|new-vm-cloud-init|new-vm-user-data|vm-usb|vm-usb-add|vm-whole-disk|whole-disk-add|whole-disk-look|whole-disk-give|whole-disk-delete|backup|restore|toolstack|renew-cert|status-report|root-password|pool-actions|vm-actions|host-actions|sr-alert-rules|helper|advisor|activities|log-detail|license|license-details|license-change|license-renewed|license-changed|cert-changed picks what the screenshot shows (default: a VM's
     // General tab; welcome is Home with no server; storage, search, logs, console and isos show that
     // tab; iso-describe an ISO's description being typed; iso-upload a demo upload under way, -done its
     // finished card; iso-upload-choose and -web the Upload dialog's two steps; sr-unmounted the ISO

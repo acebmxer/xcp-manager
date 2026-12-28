@@ -6,8 +6,9 @@
 
 use super::disk::ReadAt;
 use super::*;
+use crate::ssh;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -253,7 +254,7 @@ impl Proxmox {
     }
 
     fn ssh(&self, remote: &str) -> Result<Child, String> {
-        ssh_spawn(&self.host, &self.ssh_user(), &self.password, remote)
+        ssh::spawn(&self.host, &self.ssh_user(), &self.password, remote, KNOWN)
     }
 }
 
@@ -408,55 +409,12 @@ pub fn config_file(name: &str) -> Option<PathBuf> {
     Some(base.join("SimpleVMManager").join(name))
 }
 
-/// The environment variables that make this app answer `ssh`'s password question (see main.rs).
-pub const ASKPASS: &str = "SVM_ASKPASS";
-pub const ASKPASS_SECRET: &str = "SVM_ASKPASS_SECRET";
+/// The file the Proxmox servers' SSH keys are kept in.
+const KNOWN: &str = "convert_known_hosts";
 
-/// Runs `remote` on `host` with the system's ssh, logging in with the password: ssh asks this
-/// same program for it (SSH_ASKPASS), which prints it from its environment. The server's key is
-/// taken the first time and checked after (its own known_hosts file).
-pub fn ssh_spawn(host: &str, user: &str, password: &str, remote: &str) -> Result<Child, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("Can't find this program to answer ssh: {}", e))?;
-    let known = config_file("convert_known_hosts").map(|p| {
-        if let Some(d) = p.parent() {
-            let _ = std::fs::create_dir_all(d);
-        }
-        p.display().to_string()
-    });
-    let mut c = Command::new("ssh");
-    c.args(["-T", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=30", "-o", "NumberOfPasswordPrompts=1"]);
-    c.args(["-o", "PubkeyAuthentication=no", "-o", "PreferredAuthentications=password,keyboard-interactive"]);
-    if let Some(k) = known {
-        c.arg("-o").arg(format!("UserKnownHostsFile={}", k));
-    }
-    // (after "--", an address starting with "-" can't be taken for one of ssh's options)
-    c.arg("-l").arg(user).arg("--").arg(host).arg(remote);
-    c.env("SSH_ASKPASS", exe).env("SSH_ASKPASS_REQUIRE", "force").env(ASKPASS, "1").env(ASKPASS_SECRET, password);
-    if std::env::var_os("DISPLAY").is_none() {
-        c.env("DISPLAY", ":0");
-    }
-    c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    c.spawn().map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { "This computer has no ssh program (OpenSSH): install it to read Proxmox's disks.".to_string() } else { format!("ssh couldn't start: {}", e) })
-}
-
-/// Why an ssh command gave nothing usable: what it said on stderr.
+/// Why an ssh command to Proxmox gave nothing usable.
 fn ssh_failed(child: &mut Child, got: &str) -> String {
-    let _ = child.kill();
-    let mut err = String::new();
-    if let Some(mut e) = child.stderr.take() {
-        let _ = std::io::Read::read_to_string(&mut e, &mut err);
-    }
-    let _ = child.wait();
-    let said = err.lines().filter(|l| !l.trim().is_empty() && !l.contains("Warning: Permanently added")).last().unwrap_or(got).trim().to_string();
-    if said.contains("Permission denied") {
-        "SSH to Proxmox: the password isn't right, or root may not log in with a password (PermitRootLogin).".into()
-    } else if said.contains("Host key verification failed") || said.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") {
-        "SSH to Proxmox: its key isn't the one seen before. If the server was reinstalled, remove its line from convert_known_hosts in the app's settings folder.".into()
-    } else if said.is_empty() {
-        "SSH to Proxmox gave nothing back.".into()
-    } else {
-        format!("SSH to Proxmox: {}", said)
-    }
+    format!("Reading Proxmox's disks: {}", ssh::why_failed(child, got, KNOWN))
 }
 
 /// A raw disk's bytes coming over ssh (the process ends with it).
@@ -488,7 +446,7 @@ pub struct RemoteAt {
 
 impl RemoteAt {
     pub fn open(host: &str, user: &str, password: &str, path: &str) -> Result<RemoteAt, String> {
-        let mut child = ssh_spawn(host, user, password, &format!("perl -e {} {}", sh_quote(READER), sh_quote(path)))?;
+        let mut child = ssh::spawn(host, user, password, &format!("perl -e {} {}", sh_quote(READER), sh_quote(path)), KNOWN)?;
         let input = child.stdin.take().ok_or("ssh took no input")?;
         let mut out = BufReader::new(child.stdout.take().ok_or("ssh gave no output")?);
         let mut first = String::new();
@@ -522,6 +480,7 @@ impl Drop for RemoteAt {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::{Command, Stdio};
 
     #[test]
     fn a_vm_from_its_settings() {

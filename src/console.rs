@@ -1707,6 +1707,11 @@ impl DemoTerm {
                 "clear" => self.lines.clear(),
                 // (frees storage the demo's Reconnect is waiting for, as on a real server)
                 cmd if cmd.starts_with("umount ") => crate::conn::demo_console_ran(&self.vm, cmd),
+                // (finds the demo server's disks, to give one to a VM)
+                cmd if cmd.contains(crate::wholedisk::REPORT_KEY) => {
+                    crate::conn::demo_console_ran(&self.vm, cmd);
+                    self.lines.push("Done.".into());
+                }
                 "logout" | "exit" => {
                     self.lines = vec![String::new(), self.banner.clone(), String::new()];
                     self.stage = DemoStage::Login;
@@ -1728,7 +1733,7 @@ pub struct ConsoleView {
     ctx: egui::Context,
     remote: Option<Remote>,
     demo: Option<DemoTerm>,
-    texture: Option<egui::TextureHandle>,
+    texture: Option<crate::gpu::Picture>,
     tex_size: [usize; 2],
     sent_mods: Modifiers,
     skip_text: bool,
@@ -1783,7 +1788,7 @@ pub struct ConsoleView {
     back_rest: f32,
     /// The screen as it was that far back, and what it was made from (how far back, rows ever
     /// kept, the screen's uploads).
-    back_tex: Option<egui::TextureHandle>,
+    back_tex: Option<crate::gpu::Picture>,
     back_made: Option<(usize, usize, u64)>,
     /// The screen's uploads so far (that picture shows the screen's own rows under the kept ones).
     uploads: u64,
@@ -2272,7 +2277,7 @@ impl ConsoleView {
             self.tex_size = img.size;
             match &mut self.texture {
                 Some(t) => t.set(img, egui::TextureOptions::LINEAR),
-                None => self.texture = Some(ctx.load_texture("vm-console", img, egui::TextureOptions::LINEAR)),
+                None => self.texture = Some(ctx.load_texture("vm-console", img, egui::TextureOptions::LINEAR).into()),
             }
         }
     }
@@ -2323,7 +2328,7 @@ impl ConsoleView {
             let img = egui::ColorImage::from_rgba_unmultiplied([sc.width, sc.height], &h.view(self.back, &sc.frame));
             match &mut self.back_tex {
                 Some(t) => t.set(img, egui::TextureOptions::LINEAR),
-                None => self.back_tex = Some(ctx.load_texture("vm-console-history", img, egui::TextureOptions::LINEAR)),
+                None => self.back_tex = Some(ctx.load_texture("vm-console-history", img, egui::TextureOptions::LINEAR).into()),
             }
             self.back_made = Some(made);
         }

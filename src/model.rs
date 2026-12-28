@@ -50,6 +50,9 @@ pub struct VmDisk {
     /// What's written on it, on thin storage (its file and those it's built on: a snapshot's, a
     /// template's); 0 when not known (on LVM each disk takes its whole size).
     pub used: i64,
+    /// One of a server's own disks, given to it whole (see wholedisk.rs): the pool can't grow,
+    /// copy, snapshot, move or delete it, and it's in that server only.
+    pub whole: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -179,6 +182,11 @@ pub enum VmChange {
     GrowDisk { vdi: String, size: i64 },
     /// Its drive goes, and the disk with it unless something else has it; the VM has to be off.
     RemoveDisk { vbd: String, vdi: String },
+    /// A server's whole disk the pool knows already (its VDI) given to it, by name.
+    AddWhole { vdi: String, name: String },
+    /// A server's whole disk taken off it (its drive only: nothing on the disk is touched); the
+    /// VM has to be off.
+    RemoveWhole { vbd: String, name: String },
     /// An ISO in the DVD drive `vbd`, or none.
     Dvd { vbd: String, iso: Option<String> },
     AddNic { net: String },
@@ -214,6 +222,8 @@ impl VmChange {
             VmChange::AddDisk { size, .. } => format!("Adding a {} disk to {} '{}'", fmt_bytes(*size), what, vm),
             VmChange::GrowDisk { size, .. } => format!("Growing a disk of {} '{}' to {}", what, vm, fmt_bytes(*size)),
             VmChange::RemoveDisk { .. } => format!("Removing a disk from {} '{}'", what, vm),
+            VmChange::AddWhole { name, .. } => format!("Giving the whole disk '{}' to {} '{}'", name, what, vm),
+            VmChange::RemoveWhole { name, .. } => format!("Taking the whole disk '{}' off {} '{}'", name, what, vm),
             VmChange::Dvd { iso: Some(_), .. } => format!("Putting an ISO in the DVD drive of {} '{}'", what, vm),
             VmChange::Dvd { iso: None, .. } => format!("Ejecting the DVD of {} '{}'", what, vm),
             VmChange::AddNic { .. } => format!("Adding a network card to {} '{}'", what, vm),
@@ -546,15 +556,26 @@ impl VmInfo {
         self.allowed.iter().any(|a| a == op)
     }
 
-    /// A snapshot can be taken now: of its disks, or (running) of its disks and memory.
+    /// A snapshot can be taken now: of its disks, or (running) of its disks and memory. Not with
+    /// a server's whole disk (see WHOLE_DISK_TIP).
     pub fn can_snapshot(&self) -> bool {
-        self.can("snapshot") || self.can("checkpoint")
+        self.whole_disk().is_none() && (self.can("snapshot") || self.can("checkpoint"))
     }
 
     pub fn snapshot(&self, r: &str) -> Option<&SnapshotInfo> {
         self.snapshots.iter().find(|x| x.rref == r)
     }
+
+    /// The first of its disks that's one of a server's own, given to it whole, if it has one: it
+    /// then stays on that server, and can't be copied or snapshotted.
+    pub fn whole_disk(&self) -> Option<&VmDisk> {
+        self.disks.iter().find(|k| k.whole)
+    }
 }
+
+/// Why a VM with a server's whole disk can't be snapshotted, copied, exported or made a template
+/// (the tip on what's greyed out for it).
+pub const WHOLE_DISK_TIP: &str = "It has a server's whole disk, which XenServer can't snapshot or copy. Take that disk off it first (its data stays)";
 
 #[derive(Clone, Debug, Default)]
 pub struct HostInfo {
@@ -621,6 +642,9 @@ pub struct HostInfo {
     pub maintenance: bool,
     pub maint_moved: Vec<String>,
     pub maint_stopped: Vec<String>,
+    /// Its disks, as last looked at from its console (see wholedisk.rs's `parse_report`); empty
+    /// when they never were.
+    pub disk_report: String,
 }
 
 /// Where a server's Wake-on-LAN signal goes: its card's hardware address, and its network's
@@ -792,6 +816,8 @@ pub struct SrInfo {
     /// What the pool is doing to it right now (its current operations): each one's kind ("scan",
     /// "plug"…) and when it began, by this computer's clock.
     pub ops: Vec<(String, i64)>,
+    /// A server's DVD drives (type udev, holding ISOs): not a place whole disks are in.
+    pub discs: bool,
 }
 
 /// A rescan, a mount or an unmount takes seconds while the share answers: one still going after
@@ -937,6 +963,8 @@ pub struct PoolData {
     pub usbs: Vec<UsbInfo>,
     /// Why its VMs can't have USB devices, when they can't (its license, or a version without).
     pub usb_off: Option<String>,
+    /// Its servers' own disks the pool can give to a VM whole, or gave to one (see wholedisk.rs).
+    pub whole_disks: Vec<WholeDisk>,
     /// Its coordinator's clock: how far its local time is from UTC (seconds; 0 on a server set to
     /// UTC), when known. Snapshot schedules run on that clock.
     pub clock_offset: Option<i64>,
@@ -968,6 +996,22 @@ pub fn parse_report_parts(xml: &str) -> Vec<ReportPart> {
             (!key.is_empty()).then(|| ReportPart { default: attr(tag, "default-checked") == "yes", pii: attr(tag, "pii"), max_size: attr(tag, "max-size").parse().unwrap_or(-1), key })
         })
         .collect()
+}
+
+/// A server's own disk, as the pool knows it once it can be given to a VM whole: a disc (VDI) of
+/// a storage of type udev, whose bytes are the disk's own. A USB drive is one by itself (in
+/// "Removable storage"); a disk inside the server once it's been linked (see wholedisk.rs).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WholeDisk {
+    pub vdi: String,
+    pub sr: String,
+    pub host: String,
+    /// Its place on the server ("/dev/xapi/block/sda", "/srv/whole-disks/ata-…").
+    pub path: String,
+    pub name: String,
+    pub size: i64,
+    /// The VM that has it, if one does.
+    pub vm: Option<String>,
 }
 
 /// A USB device plugged into one of the pool's servers (a PUSB), and the VM it's passed to (its

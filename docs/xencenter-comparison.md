@@ -81,6 +81,7 @@ Spotted a mistake? [Open an issue](https://github.com/jpaferreira-git/simple-vm-
 | Memory as a range (dynamic memory) | ❌ | ✅ |
 | Disks: add, grow, remove; the DVD drive | ✅ | ✅ |
 | Attach a disk that already exists | ❌ | ✅ |
+| Give a VM a server's whole internal disk, as a NAS wants (its links on the server made too) | ✅ | ❌ |
 | Network cards: add, remove, another network | ✅ | ✅ |
 | USB pass-through | ✅ | ✅ |
 | Virtual TPM and Secure Boot | ✅ | ✅ |

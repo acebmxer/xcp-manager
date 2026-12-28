@@ -45,6 +45,18 @@ to XenCenter, feature by feature: [Simple VM Manager and XenCenter](docs/xencent
   or remove a card); under them **USB** (see below). What can be done while it runs can be; the
   rest says to shut it down first. In a narrow window the graphs go two by two and the cards one
   under another.
+- **Whole disks** — a server's physical disk can be given to a VM as it is, as a NAS such as
+  TrueNAS wants its disks: *Add disk* on the VM's Overview, then *Whole disk*. XenServer doesn't
+  list a server's disks to apps, so the first time (and after adding one) *Look for its disks…*
+  has the app log in to the server over SSH, with the pool's own login (root), and run a command
+  that finds them. It changes nothing on the disks, and the ones the server uses itself can't be
+  picked. With SSH turned off, the window shows the server's console instead: log in there as root,
+  and a button types that command.
+  The VM's disk list then says whose disk it is. With one, a VM stays on that server, and can't be
+  snapshotted, reverted, copied or exported; taken off (also while the VM runs), or its VM deleted,
+  the disk stays as it is. The disks found are kept in a storage called *Whole disks*, on links in
+  the server's `/srv/whole-disks`: a new installation of the server doesn't keep them, so look for
+  its disks again after one.
 - **USB devices** — a USB device plugged into a server can be passed to a VM: a Zigbee or Z-Wave
   stick for Home Assistant, a UPS's cable, a licence dongle. *Add USB device* on the VM's USB card
   lists the pool's devices (those another VM has, or on a server it can't run on, greyed out); the
