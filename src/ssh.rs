@@ -17,7 +17,7 @@ const RUN_LIMIT: Duration = Duration::from_secs(60);
 /// same program for it (SSH_ASKPASS), which prints it from its environment. The machine's key is
 /// taken the first time and checked after (in `known`, a file of the app's own).
 pub fn spawn(host: &str, user: &str, password: &str, remote: &str, known: &str) -> Result<Child, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("Can't find this program to answer ssh: {}", e))?;
+    let exe = crate::update::this_program().map_err(|e| format!("Can't find this program to answer ssh: {}", e))?;
     let known = crate::convert::proxmox::config_file(known).map(|p| {
         if let Some(d) = p.parent() {
             let _ = std::fs::create_dir_all(d);

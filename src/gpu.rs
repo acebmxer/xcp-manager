@@ -172,7 +172,7 @@ pub fn relaunch() -> bool {
     if TRIED.swap(true, Ordering::Relaxed) {
         return false;
     }
-    let Ok(exe) = std::env::current_exe() else { return false };
+    let Ok(exe) = crate::update::this_program() else { return false };
     let args: Vec<String> = std::env::args().skip(1).collect();
     match std::process::Command::new(exe).args(args).env(crate::single::TAKING_OVER, "1").spawn() {
         Ok(_) => true,

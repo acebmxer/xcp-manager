@@ -99,6 +99,20 @@ pub fn newer(a: &str, b: &str) -> bool {
     parts(a) > parts(b)
 }
 
+/// This program's file, to start another copy of it. When the file was replaced while this copy
+/// runs (an update, a new build), Linux calls the old one "… (deleted)", which isn't there: the
+/// new one in its place is given.
+pub fn this_program() -> std::io::Result<PathBuf> {
+    std::env::current_exe().map(still_there)
+}
+
+fn still_there(exe: PathBuf) -> PathBuf {
+    match exe.to_str().and_then(|p| p.strip_suffix(" (deleted)")).map(PathBuf::from) {
+        Some(new) if !exe.exists() && new.exists() => new,
+        _ => exe,
+    }
+}
+
 /// This copy's program file, when it can be replaced where it is: a folder this user may write to
 /// (not /usr/bin, where the package manager put it) and not a build of the source (…/target/…).
 pub fn replaceable() -> Option<PathBuf> {
@@ -178,6 +192,16 @@ pub fn unpack(archive: impl Read, target: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Replaced while it runs, it's still found: by the file now in its place.
+    #[test]
+    fn a_replaced_program_is_still_found() {
+        let me = std::env::current_exe().unwrap();
+        let old = PathBuf::from(format!("{} (deleted)", me.display()));
+        assert_eq!((still_there(old), still_there(me.clone())), (me.clone(), me));
+        let gone = PathBuf::from("/nowhere/simple-vm-manager (deleted)");
+        assert_eq!(still_there(gone.clone()), gone);
+    }
 
     #[test]
     fn only_web_pages_open() {
