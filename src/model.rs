@@ -1908,8 +1908,62 @@ pub fn local_offset(t: i64) -> i64 {
             return tm.tm_gmtoff as i64;
         }
     }
+    #[cfg(windows)]
+    if let Some(offset) = windows_time::offset(t) {
+        return offset;
+    }
     let _ = t;
     0
+}
+
+/// Whether this computer's time zone can be had at all (`local_offset`): where it can't, times
+/// are UTC, and say so.
+pub const LOCAL_TIME: bool = cfg!(any(unix, windows));
+
+#[cfg(windows)]
+mod windows_time {
+    #[repr(C)]
+    #[derive(Default)]
+    struct SystemTime {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+
+    /// 100 ns steps since 1601, in two halves.
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn FileTimeToSystemTime(from: *const FileTime, to: *mut SystemTime) -> i32;
+        fn SystemTimeToFileTime(from: *const SystemTime, to: *mut FileTime) -> i32;
+        fn SystemTimeToTzSpecificLocalTime(zone: *const core::ffi::c_void, utc: *const SystemTime, local: *mut SystemTime) -> i32;
+    }
+
+    /// From 1601 to 1970, in seconds.
+    const TO_1970: i64 = 11_644_473_600;
+
+    /// The offset in force at `t` in the time zone Windows is set to (its summer time too).
+    pub fn offset(t: i64) -> Option<i64> {
+        let steps = u64::try_from(t.checked_add(TO_1970)?.checked_mul(10_000_000)?).ok()?;
+        let utc = FileTime { low: steps as u32, high: (steps >> 32) as u32 };
+        let (mut there, mut here, mut local) = (SystemTime::default(), SystemTime::default(), FileTime::default());
+        // SAFETY: each only reads the first and writes the last of the structures it's given; no
+        // time zone given (null) means the one Windows is set to
+        let done = unsafe { FileTimeToSystemTime(&utc, &mut there) != 0 && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &there, &mut here) != 0 && SystemTimeToFileTime(&here, &mut local) != 0 };
+        let local = (((local.high as u64) << 32) | local.low as u64) / 10_000_000;
+        done.then(|| local as i64 - TO_1970 - t)
+    }
 }
 
 /// When something happened, for people: "Today, 08:42", "Yesterday, 19:10", "3 Nov, 14:00", or

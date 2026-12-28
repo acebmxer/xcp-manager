@@ -13194,7 +13194,7 @@ fn snapshot_problem(e: &ApiError) -> String {
 /// where its time zone can't be had.
 fn clock_text() -> String {
     let now = unix_now();
-    fmt_clock(now, local_offset(now), !cfg!(unix))
+    fmt_clock(now, local_offset(now), !LOCAL_TIME)
 }
 
 /// The box a VM's name is typed in, in the header: room for the name and some more.

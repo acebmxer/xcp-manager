@@ -143,7 +143,7 @@ fn day_words(day: i64, today: i64) -> String {
 
 /// Where this computer's own clock isn't known (see `local_offset`), times are UTC, and say so.
 fn zone() -> &'static str {
-    if cfg!(unix) {
+    if LOCAL_TIME {
         ""
     } else {
         " UTC"
