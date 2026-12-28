@@ -13061,6 +13061,7 @@ fn edit_problem(e: &ApiError) -> String {
         "VM_BAD_POWER_STATE" => "The VM has to be shut down for that.".into(),
         "SR_BACKEND_FAILURE_44" => "There isn't enough free space on the storage for that.".into(),
         "VDI_IN_USE" => "Something else is using the disk right now.".into(),
+        "DEVICE_DETACH_REJECTED" | "DEVICE_DETACH_TIMEOUT" => "The VM didn't let go of it: something in it may still be using it. Stop using it there, or shut the VM down, then try again.".into(),
         "OPERATION_NOT_ALLOWED" | "OTHER_OPERATION_IN_PROGRESS" => "Something else is being done to the VM right now. Wait for it to finish, then try again.".into(),
         "MESSAGE_METHOD_UNKNOWN" => "This server's version can't do that.".into(),
         _ => e.message(),

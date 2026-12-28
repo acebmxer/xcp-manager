@@ -53,9 +53,10 @@ to XenCenter, feature by feature: [Simple VM Manager and XenCenter](docs/xencent
   picked. With SSH turned off, the window shows the server's console instead: log in there as root,
   and a button types that command.
   The VM's disk list then says whose disk it is. With one, a VM stays on that server, and can't be
-  snapshotted, reverted, copied or exported; taken off, or its VM deleted, the disk stays as it is. The disks
-  found are kept in a storage called *Whole disks*, on links in the server's `/srv/whole-disks`: a
-  new installation of the server doesn't keep them, so look for its disks again after one.
+  snapshotted, reverted, copied or exported; taken off (also while the VM runs), or its VM deleted,
+  the disk stays as it is. The disks found are kept in a storage called *Whole disks*, on links in
+  the server's `/srv/whole-disks`: a new installation of the server doesn't keep them, so look for
+  its disks again after one.
 - **USB devices** — a USB device plugged into a server can be passed to a VM: a Zigbee or Z-Wave
   stick for Home Assistant, a UPS's cable, a licence dongle. *Add USB device* on the VM's USB card
   lists the pool's devices (those another VM has, or on a server it can't run on, greyed out); the

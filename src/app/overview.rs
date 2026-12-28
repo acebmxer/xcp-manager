@@ -1523,7 +1523,8 @@ fn link_row(ui: &mut Ui, pal: &Pal, text: &str) -> egui::Response {
 
 /// A server's whole disk it has: whose it is, what that means for the VM, and a way to take it off.
 fn whole_disk(ui: &mut Ui, pal: &Pal, v: &VmInfo, at: &Around, k: &VmDisk, out: &mut Vec<Intent>) {
-    let can_off = off(v, at);
+    let running = v.power == PowerState::Running;
+    let can_off = off(v, at) || (free(at) && running);
     let host = or(&at.whole_host, "its server");
     let value = format!("{}  ·  whole disk of {}", fmt_bytes(k.size), host);
     let (resp, anchor) = row(ui, pal, Some(Lead::Icon(IconKind::Sr)), &format!("Disk {}", k.device), &value, Tail::More, free(at), false);
@@ -1532,7 +1533,10 @@ fn whole_disk(ui: &mut Ui, pal: &Pal, v: &VmInfo, at: &Around, k: &VmDisk, out: 
         pop_note(ui, pal, &format!("{}, a whole disk of {}. With it the VM stays on that server, and can't be snapshotted or copied.", or(&k.name, "Its own disk"), host), false);
         pop_line(ui, pal);
         if danger(ui, pal, "Take it off this VM…", can_off, needs_off(v, at)) {
-            let text = format!("Take the whole disk {} ({}) off '{}'?\n\nNothing on it is deleted: it stays in {} as it is, for this VM or another.", or(&k.name, k.device.as_str()), fmt_bytes(k.size), v.name, host);
+            let mut text = format!("Take the whole disk {} ({}) off '{}'?\n\nNothing on it is deleted: it stays in {} as it is, for this VM or another.", or(&k.name, k.device.as_str()), fmt_bytes(k.size), v.name, host);
+            if running {
+                text.push_str("\n\nThe VM is running: the disk is unplugged right away. If something in the VM uses it, stop that first (or shut the VM down), or what's being written can be lost.");
+            }
             out.push(Intent::AskEditVm(at.sid, v.rref.clone(), VmChange::RemoveWhole { vbd: k.vbd.clone(), name: or(&k.name, "disk").to_string() }, "Take Off Whole Disk".into(), text));
             close_popover(ui);
         }

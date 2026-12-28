@@ -2381,10 +2381,10 @@ fn closed_under(e: &ureq::Error) -> bool {
 /// The calls that can take long and that the server can run as a task (an Async form): only
 /// these go as tasks. A field's setter (set_*, add_to_*, remove_from_*) has no Async form: the
 /// server answers "No async mode for this operation".
-const TASKS: [&str; 39] = [
+const TASKS: [&str; 40] = [
     "VM.clone", "VM.copy", "VM.provision", "VM.snapshot", "VM.checkpoint", "VM.revert", "VM.start", "VM.start_on", "VM.resume", "VM.resume_on",
     "VM.suspend", "VM.clean_shutdown", "VM.hard_shutdown", "VM.clean_reboot", "VM.hard_reboot", "VM.destroy", "VDI.create", "VDI.destroy",
-    "VDI.resize", "VBD.eject", "VBD.insert", "VBD.plug", "VIF.plug", "VIF.unplug", "VIF.move", "PBD.plug", "PBD.unplug", "SR.create", "SR.scan",
+    "VDI.resize", "VBD.eject", "VBD.insert", "VBD.plug", "VBD.unplug", "VIF.plug", "VIF.unplug", "VIF.move", "PBD.plug", "PBD.unplug", "SR.create", "SR.scan",
     "SR.forget", "host.evacuate", "host.shutdown", "pool.sync_updates", "host.apply_updates", "VM.pool_migrate", "VM.migrate_send",
     "VDI.pool_migrate", "VDI.copy", "host.power_on",
 ];
@@ -3600,7 +3600,11 @@ impl Connection for RealConnection {
             }
             VmChange::AddWhole { vdi, .. } => self.give_whole(vm, vdi),
             VmChange::RemoveWhole { vbd, .. } => {
-                // (its drive only: the disk is the server's, and nothing on it is touched)
+                // (its drive only, unplugged first when the VM runs: the disk is the server's, and
+                // nothing on it is touched. One the VM won't let go of stays as it was)
+                if self.call("VBD.get_currently_attached", vec![json!(vbd)], t)?.as_bool().unwrap_or(false) {
+                    self.call("VBD.unplug", vec![json!(vbd)], long)?;
+                }
                 self.call("VBD.destroy", vec![json!(vbd)], t).map(|_| ())
             }
             VmChange::Dvd { vbd, iso } => {
@@ -7394,7 +7398,7 @@ impl Connection for DemoConnection {
                 }
             }
             VmChange::RemoveWhole { vbd, .. } => {
-                if !off {
+                if !off && v.power != PowerState::Running {
                     return bad();
                 }
                 let gone = v.disks.iter().find(|k| k.vbd == *vbd).map(|k| k.vdi.clone());
@@ -8561,7 +8565,9 @@ mod tests {
         let log: Arc<Mutex<Vec<(String, Vec<Value>)>>> = Default::default();
         // (its drives' VBDs, whether plugging one fails, and whether the storage is there already)
         let state: Arc<Mutex<(Vec<String>, bool, bool)>> = Default::default();
-        let (l, st) = (log.clone(), state.clone());
+        // (whether the VM is using it, and won't let go of it)
+        let held: Arc<Mutex<bool>> = Default::default();
+        let (l, st, h) = (log.clone(), state.clone(), held.clone());
         let answer = move |method: &str, args: &[Value]| -> Result<Value, ApiError> {
             l.lock().unwrap().push((method.to_string(), args.to_vec()));
             let a0 = args.first().map(val_str).unwrap_or_default();
@@ -8579,6 +8585,8 @@ mod tests {
                     json!("vbd-1")
                 }
                 "VBD.plug" if st.1 => return Err(ApiError { code: "SR_BACKEND_FAILURE_1200".into(), details: vec![] }),
+                "VBD.get_currently_attached" => json!(true),
+                "VBD.unplug" if *h.lock().unwrap() => return Err(ApiError { code: "DEVICE_DETACH_REJECTED".into(), details: vec![] }),
                 "VBD.destroy" => {
                     st.0.retain(|v| *v != a0);
                     Value::Null
@@ -8631,8 +8639,17 @@ mod tests {
         calls();
         assert!(c.edit_vm("vm", &give).is_err());
         assert!(!calls().iter().any(|m| m == "VBD.create"));
-        // taken off: its drive only; the VM deleted "with its disks": not this one
-        c.edit_vm("vm", &VmChange::RemoveWhole { vbd: "vbd-1".into(), name: "x".into() }).unwrap();
+        // one the running VM won't let go of stays; else it's unplugged, then taken off: its drive
+        // only
+        let off = VmChange::RemoveWhole { vbd: "vbd-1".into(), name: "x".into() };
+        *held.lock().unwrap() = true;
+        assert_eq!(c.edit_vm("vm", &off).unwrap_err().code, "DEVICE_DETACH_REJECTED");
+        assert!(!calls().iter().any(|m| m == "VBD.destroy"));
+        *held.lock().unwrap() = false;
+        c.edit_vm("vm", &off).unwrap();
+        let did = calls();
+        assert!(did.iter().position(|m| m == "VBD.unplug").unwrap() < did.iter().position(|m| m == "VBD.destroy").unwrap(), "{:?}", did);
+        // the VM deleted "with its disks": not this one
         c.delete_vm("vm", true).unwrap();
         // one the server can't open: taken off again, and said
         state.lock().unwrap().1 = true;
