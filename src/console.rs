@@ -1707,6 +1707,11 @@ impl DemoTerm {
                 "clear" => self.lines.clear(),
                 // (frees storage the demo's Reconnect is waiting for, as on a real server)
                 cmd if cmd.starts_with("umount ") => crate::conn::demo_console_ran(&self.vm, cmd),
+                // (finds the demo server's disks, to give one to a VM)
+                cmd if cmd.contains(crate::wholedisk::REPORT_KEY) => {
+                    crate::conn::demo_console_ran(&self.vm, cmd);
+                    self.lines.push("Done.".into());
+                }
                 "logout" | "exit" => {
                     self.lines = vec![String::new(), self.banner.clone(), String::new()];
                     self.stage = DemoStage::Login;

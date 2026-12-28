@@ -8,6 +8,7 @@ use crate::history::{Records, Span};
 use crate::ipconf::{IpAction, IpChange, IpDialog};
 use crate::isolib::{mount_trouble, IsoAction, IsoDialog, MountTrouble};
 use crate::license::{LicenseAction, LicenseDialog, LicenseView};
+use crate::wholedisk::{WholeAction, WholeDialog, WholeView};
 use crate::reconnect::{Ended, ReconnectAction, ReconnectDialog, ReconnectView};
 use crate::newnet::{Editing, NetworkAction, NetworkDialog, PoolCards};
 use crate::newsr::{Guest, StorageAction, StorageDialog};
@@ -182,6 +183,8 @@ enum Msg {
     /// Mounting a storage again ended: each server tried and how it went; `auto`: the app did it
     /// by itself on finding it unmounted.
     SrRepaired { sid: u32, sr: String, name: String, auto: bool, result: Result<Vec<(String, Result<(), ApiError>)>, ApiError> },
+    /// A look for a server's disks ended (its dialog, by its token, may be closed meanwhile).
+    DisksLooked { sid: u32, host: String, token: String, result: Result<(), ApiError> },
     /// Reconnect ended (with `address`, the new one asked for): see `Reconnected`.
     SrReconnected { sid: u32, sr: String, name: String, address: Option<String>, result: Result<Reconnected, ApiError> },
     /// A snapshot job on VM `vm` ended (taking one, reverting to one, deleting one): its log line,
@@ -604,6 +607,8 @@ enum Dialog {
     ConfirmSr { sid: u32, sr: String, text: String },
     /// Reconnect a storage (reconnect.rs)?
     Reconnect(Box<ReconnectDialog>),
+    /// Give a VM a server's whole disk, or find the server's disks first (wholedisk.rs).
+    WholeDisk(Box<WholeDialog>),
     /// Deleting an ISO file: server, library, disc, its name, the question.
     ConfirmDeleteIso { sid: u32, sr: String, vdi: String, name: String, text: String },
     /// Shutting a server down: which, its name, the VMs that move elsewhere and those that stop, and
@@ -783,6 +788,9 @@ enum Intent {
     /// Ask first, then change it (removing a disk or a card): server, VM, the change, the
     /// question's title and text.
     AskEditVm(u32, String, VmChange, String, String),
+    /// Give a VM a whole disk of a server (this one's VDI), or find that server's disks first:
+    /// pool, VM, server.
+    AskWholeDisk(u32, String, String, Option<String>),
     /// Open the Make Template dialog: server, a VM that's off or a snapshot.
     MakeTemplate(u32, String),
     /// The same, set to turn the VM itself into the template (XenCenter's Convert to Template).
@@ -1227,6 +1235,7 @@ impl App {
                     std::env::set_var("SVM_DEMO_REPAIR_FAILS", "sr-iso");
                 }
                 "sr-detached" => std::env::set_var("SVM_DEMO_DETACHED", "sr-iso"),
+                "vm-whole-disk" | "whole-disk-add" | "whole-disk-give" | "whole-disk-delete" => std::env::set_var("SVM_DEMO_WHOLE_DISKS", "1"),
                 // the NFS storage not answering (a rescan waiting for it for eleven minutes); with
                 // its VMs off for Reconnect to go ahead, and held by the coordinator for -held
                 "sr-stuck" | "sr-reconnect" => std::env::set_var("SVM_DEMO_STUCK", "sr-nfs"),
@@ -1426,6 +1435,36 @@ impl App {
         let consoles = d.hosts.iter().filter(|h| !h.control_domain.is_empty()).map(|h| (h.rref.clone(), (h.control_domain.clone(), format!("XenServer {}", h.version)))).collect();
         let conn = self.server(dl.sid).map(|s| s.conn.clone());
         ReconnectView { found: true, users, stuck, order, busy: self.sr_busy.contains(&x.rref) && !self.reconnects.contains_key(&x.rref), command, consoles, conn }
+    }
+
+    /// Opens the dialog that finds a server's disks, to give one to a VM: it waits, in the
+    /// background, for what the command typed on the server's console reports.
+    fn look_for_disks(&mut self, sid: u32, vm: String, host: String, ctx: &egui::Context) {
+        let Some(s) = self.server(sid) else { return };
+        let dl = WholeDialog::look(sid, vm, host.clone());
+        let (conn, tx, ctx, token, stop) = (s.conn.clone(), self.tx.clone(), ctx.clone(), dl.token.clone(), dl.stop.clone());
+        std::thread::spawn(move || {
+            let result = conn.find_disks(&host, &token, &stop);
+            let _ = tx.send(Msg::DisksLooked { sid, host, token, result });
+            ctx.request_repaint();
+        });
+        self.dialog = Dialog::WholeDisk(Box::new(dl));
+    }
+
+    /// What the whole disk dialog shows of its server now.
+    fn whole_view(&self, dl: &WholeDialog) -> WholeView {
+        let Some(s) = self.server(dl.sid) else { return WholeView::default() };
+        let Some(d) = s.data.as_ref() else { return WholeView::default() };
+        let (Some(v), Some(h)) = (d.vm(&dl.vm), d.host(&dl.host)) else { return WholeView::default() };
+        WholeView {
+            found: true,
+            vm_name: v.name.clone(),
+            host_name: h.name.clone(),
+            console: (!h.control_domain.is_empty()).then(|| (h.control_domain.clone(), format!("XenServer {}", h.version))),
+            conn: Some(s.conn.clone()),
+            disks: d.whole_disks.iter().filter(|w| w.host == dl.host).map(|w| (w.clone(), d.whole_taken(w, &dl.vm), d.seen_of(w))).collect(),
+            used: d.used_disks(&dl.host),
+        }
     }
 
     /// Gives a detached library the settings typed in the Repair dialog, in the background.
@@ -2033,8 +2072,13 @@ impl App {
                 .map(|d| {
                     d.srs
                         .iter()
-                        .filter(|x| !x.is_iso() && x.kind != "udev" && x.size > 0)
-                        .map(|x| PlanSr { rref: x.rref.clone(), free: (x.size - x.used).max(0), seen_by: match &x.host { Some(h) => vec![h.clone()], None => x.links.iter().filter(|l| l.1).map(|l| l.0.clone()).collect() }, live_out: x.live_out, live_in: x.live_in })
+                        .filter(|x| !x.is_iso() && x.size > 0)
+                        .map(|x| match (x.kind == "udev", &x.host) {
+                            // (a server's whole disk: a VM's with it can't be moved away)
+                            (true, _) => PlanSr { rref: x.rref.clone(), free: 0, seen_by: vec![], live_out: false, live_in: false },
+                            (_, Some(h)) => PlanSr { rref: x.rref.clone(), free: (x.size - x.used).max(0), seen_by: vec![h.clone()], live_out: x.live_out, live_in: x.live_in },
+                            (_, None) => PlanSr { rref: x.rref.clone(), free: (x.size - x.used).max(0), seen_by: x.links.iter().filter(|l| l.1).map(|l| l.0.clone()).collect(), live_out: x.live_out, live_in: x.live_in },
+                        })
                         .collect()
                 })
                 .unwrap_or_default(),
@@ -3350,6 +3394,27 @@ impl App {
                         s.next_refresh = Instant::now();
                     }
                 }
+                Msg::DisksLooked { sid, host, token, result } => {
+                    let waits = matches!(&self.dialog, Dialog::WholeDisk(dl) if dl.token == token);
+                    // (closed before it was done: nothing to say)
+                    if !waits && matches!(&result, Err(e) if e.code == STOPPED) {
+                        continue;
+                    }
+                    let (server, name) = self.server(sid).map(|s| (s.name(), s.data.as_ref().and_then(|d| d.host(&host)).map(|h| h.name.clone()).unwrap_or_default())).unwrap_or_default();
+                    let why = result.err().map(|e| edit_problem(&e));
+                    match &why {
+                        None => self.add_log(sid, &server, Some(&host), &name, &format!("Looked for the disks in '{}'", name), "Done"),
+                        Some(y) => self.add_log(sid, &server, Some(&host), &name, &format!("Looking for the disks in '{}': {}", name, y), "Failed"),
+                    };
+                    if let Some(s) = self.server_mut(sid) {
+                        s.next_refresh = Instant::now();
+                    }
+                    if let Dialog::WholeDisk(dl) = &mut self.dialog {
+                        if waits {
+                            dl.looked(why.map_or(Ok(()), Err));
+                        }
+                    }
+                }
                 Msg::SrReconnected { sid, sr, name, address, result } => {
                     self.sr_busy.remove(&sr);
                     let live = self.reconnects.remove(&sr).map(|r| r.1);
@@ -4444,6 +4509,7 @@ impl App {
                             // a running VM chosen: it can't be made a template now
                             "new-template" => self.select(format!("vm:{}:vm-web", id)),
                             "make-template" | "make-template-convert" | "template-converted" | "copy-vm" | "copy-vm-thin" | "template-made" | "vm-off" | "vm-edited" | "move-vm-off" => self.select(format!("vm:{}:vm-desk", id)),
+                            "vm-whole-disk" | "whole-disk-add" | "whole-disk-delete" => self.select(format!("vm:{}:vm-db", id)),
                             "move-vm-local" | "vm-usb" => self.select(format!("vm:{}:vm-mail", id)),
                             // (Web Server: running)
                             "vm-actions" | "console-actions" | "console-actions-windows" => self.select(format!("vm:{}:vm-web", id)),
@@ -4578,7 +4644,7 @@ impl App {
                 PowerState::Running | PowerState::Paused => v.can_snapshot(),
                 _ => false,
             };
-            state && !s.busy.contains_key(&v.rref) && d.host_down_for(v).is_none()
+            state && v.whole_disk().is_none() && !s.busy.contains_key(&v.rref) && d.host_down_for(v).is_none()
         })
     }
 
@@ -5047,6 +5113,8 @@ impl App {
                 Intent::ExportSnapshots(sid, snaps) => self.ask_export_snapshots(sid, snaps),
                 Intent::ShowLog(index) => self.dialog = Dialog::LogDetail { index, copied: None },
                 Intent::EditVm(sid, vm, change) => self.edit_vm(sid, vm, change, ctx),
+                Intent::AskWholeDisk(sid, vm, host, Some(vdi)) => self.dialog = Dialog::WholeDisk(Box::new(WholeDialog::give(sid, vm, host, vdi))),
+                Intent::AskWholeDisk(sid, vm, host, None) => self.look_for_disks(sid, vm, host, ctx),
                 Intent::AskEditVm(sid, vm, change, title, text) => self.dialog = Dialog::ConfirmEditVm { sid, vm, change, title, text },
                 i @ (Intent::AskToolstack(..) | Intent::AskRenewCert(..) | Intent::BackupHost(..) | Intent::StatusReport(..) | Intent::ChangePassword(..)) => self.open_tool(i),
                 Intent::NewVmFromSnapshot(sid, snap) => {
@@ -5223,7 +5291,7 @@ impl App {
                         })
                         .collect();
                     if vms.is_empty() {
-                        self.dialog = Dialog::Message { title: "Take Snapshot".into(), text: "None of them can have a snapshot taken now (busy, or their server isn't there).".into() };
+                        self.dialog = Dialog::Message { title: "Take Snapshot".into(), text: "None of them can have a snapshot taken now (busy, their server isn't there, or they have a server's whole disk).".into() };
                     } else {
                         let name = fmt_date_time(unix_now(), local_offset(unix_now()));
                         self.dialog = Dialog::TakeSnapshots { vms, name, description: String::new(), memory: false, focus: true };
@@ -5248,6 +5316,8 @@ impl App {
                         for v in &d.vms {
                             let why = if let Some(b) = s.busy.get(&v.rref) {
                                 Some((format!("'{}' is busy.", v.name), format!("It's {}: wait till that's done.", b.0.trim_end_matches('…').to_lowercase())))
+                            } else if v.whole_disk().is_some() {
+                                Some((format!("'{}' can't be a template.", v.name), format!("{}.", WHOLE_DISK_TIP)))
                             } else if v.power != PowerState::Halted {
                                 Some((
                                     format!("'{}' is {}.", v.name, v.power.label().to_lowercase()),
@@ -6195,7 +6265,10 @@ impl App {
                     // Delete waits while it's moving, copying, taking a snapshot, starting…
                     let busy = self.server(sid).and_then(|s| s.busy.get(&vm)).map(|b| busy_tip(&b.0));
                     let snap_ok = self.vm_of(node).map_or(false, |(s, d, v)| v.can_snapshot() && !s.busy.contains_key(&v.rref) && d.host_down_for(v).is_none());
-                    if ui.add_enabled(snap_ok && !deleting, egui::Button::new("Take Snapshot…")).clicked() {
+                    // (one with a server's whole disk: no snapshots, no copies)
+                    let whole = self.vm_of(node).map_or(false, |x| x.2.whole_disk().is_some());
+                    let tip = |why: &'static str| if whole { WHOLE_DISK_TIP } else { why };
+                    if ui.add_enabled(snap_ok && !deleting, egui::Button::new("Take Snapshot…")).on_disabled_hover_text(tip(NOT_NOW)).clicked() {
                         out.push(Intent::Select(node.key.clone()));
                         out.push(Intent::TakeSnapshot(sid, vm.clone()));
                         ui.close_menu();
@@ -6218,15 +6291,15 @@ impl App {
                         out.push(Intent::MoveVm(sid, vm.clone(), None));
                         ui.close_menu();
                     }
-                    let off = self.vm_of(node).map_or(false, |(s, _, v)| v.power == PowerState::Halted && !s.busy.contains_key(&v.rref));
+                    let off = !whole && self.vm_of(node).map_or(false, |(s, _, v)| v.power == PowerState::Halted && !s.busy.contains_key(&v.rref));
                     for (label, intent) in [("Copy VM…", Intent::CopyVm(sid, vm.clone())), ("Make Template…", Intent::MakeTemplate(sid, vm.clone())), ("Convert to Template…", Intent::ConvertToTemplate(sid, vm.clone()))] {
-                        if ui.add_enabled(off && !deleting, egui::Button::new(label)).on_disabled_hover_text(SHUT_DOWN_FIRST).clicked() {
+                        if ui.add_enabled(off && !deleting, egui::Button::new(label)).on_disabled_hover_text(tip(SHUT_DOWN_FIRST)).clicked() {
                             out.push(Intent::Select(node.key.clone()));
                             out.push(intent);
                             ui.close_menu();
                         }
                     }
-                    if ui.add_enabled(self.export_ok(node) && !deleting, egui::Button::new("Export to a File…")).on_disabled_hover_text(CANT_EXPORT).clicked() {
+                    if ui.add_enabled(self.export_ok(node) && !deleting, egui::Button::new("Export to a File…")).on_disabled_hover_text(tip(CANT_EXPORT)).clicked() {
                         out.push(Intent::Select(node.key.clone()));
                         out.push(Intent::ExportVm(sid, vm.clone()));
                         ui.close_menu();
@@ -6423,7 +6496,10 @@ impl App {
         let busy = self.vm_of(sel).and_then(|(s, _, v)| s.busy.get(&v.rref)).map(|b| busy_tip(&b.0));
         let snap_ok = self.vm_of(sel).map_or(false, |(s, d, v)| v.can_snapshot() && !s.busy.contains_key(&v.rref) && d.host_down_for(v).is_none());
         // Copy VM and Make Template: only while it's off
-        let off = self.vm_of(sel).map_or(false, |(s, _, v)| v.power == PowerState::Halted && !s.busy.contains_key(&v.rref));
+        // (one with a server's whole disk: no snapshots, no copies)
+        let whole = self.vm_of(sel).map_or(false, |x| x.2.whole_disk().is_some());
+        let tip = |why: &'static str| if whole { WHOLE_DISK_TIP } else { why };
+        let off = !whole && self.vm_of(sel).map_or(false, |(s, _, v)| v.power == PowerState::Halted && !s.busy.contains_key(&v.rref));
         let export_ok = self.export_ok(sel);
         // Move: running or off, nothing under way, its server there
         let move_ok = self.vm_of(sel).map_or(false, |(s, d, v)| matches!(v.power, PowerState::Running | PowerState::Halted) && !s.busy.contains_key(&v.rref) && d.host_down_for(v).is_none());
@@ -6553,17 +6629,16 @@ impl App {
                     }
                 }
                 ui.separator();
-                let not_now = "Not now: it's busy, or its server isn't there";
-                tools::tool_entries(ui, &pal, vec![("camera", "Take Snapshot…", Intent::TakeSnapshot(vsid, vref.clone()), snap_ok && !deleting, not_now)], out);
+                tools::tool_entries(ui, &pal, vec![("camera", "Take Snapshot…", Intent::TakeSnapshot(vsid, vref.clone()), snap_ok && !deleting, tip(NOT_NOW))], out);
                 if let Some((ok, targets)) = &migrate {
                     tools::submenu_row(ui, &pal, "move", "Migrate to Server", *ok, |ui| out.extend(tools::migrate_rows(ui, &pal, vsid, &vref, targets)));
                 }
                 let rows: Vec<tools::Entry> = vec![
-                    ("move", "Move…", Intent::MoveVm(vsid, vref.clone(), None), move_ok && !deleting, not_now),
-                    ("copy", "Copy VM…", Intent::CopyVm(vsid, vref.clone()), off && !deleting, SHUT_DOWN_FIRST),
-                    ("template", "Make Template…", Intent::MakeTemplate(vsid, vref.clone()), off && !deleting, SHUT_DOWN_FIRST),
-                    ("template", "Convert to Template…", Intent::ConvertToTemplate(vsid, vref.clone()), off && !deleting, SHUT_DOWN_FIRST),
-                    ("download", "Export to a File…", Intent::ExportVm(vsid, vref.clone()), export_ok && !deleting, CANT_EXPORT),
+                    ("move", "Move…", Intent::MoveVm(vsid, vref.clone(), None), move_ok && !deleting, NOT_NOW),
+                    ("copy", "Copy VM…", Intent::CopyVm(vsid, vref.clone()), off && !deleting, tip(SHUT_DOWN_FIRST)),
+                    ("template", "Make Template…", Intent::MakeTemplate(vsid, vref.clone()), off && !deleting, tip(SHUT_DOWN_FIRST)),
+                    ("template", "Convert to Template…", Intent::ConvertToTemplate(vsid, vref.clone()), off && !deleting, tip(SHUT_DOWN_FIRST)),
+                    ("download", "Export to a File…", Intent::ExportVm(vsid, vref.clone()), export_ok && !deleting, tip(CANT_EXPORT)),
                 ];
                 tools::tool_entries(ui, &pal, rows, out);
             }
@@ -8350,6 +8425,7 @@ impl App {
         let doing = s.busy.get(&v.rref).map(|b| b.0.clone());
         let gone = self.vm_of(sel).map_or(false, |(_, d, v)| d.host_down_for(v).is_some());
         let can_take = v.can_snapshot() && doing.is_none() && !gone;
+        let whole = v.whole_disk().is_some();
         // the snapshot schedule it's on (and its other VMs' names), and why the pool can't have
         // them, if it can't
         let (sched, others, sched_off) = self.vm_of(sel).map_or((None, vec![], None), |(_, d, v)| {
@@ -8377,6 +8453,10 @@ impl App {
                 ui.add_space(10.0);
                 if flat_button(ui, "camera", "Take Snapshot…", Some(pal.accent), can_take, false, &pal).clicked() {
                     out.push(Intent::TakeSnapshot(sid, vref.clone()));
+                }
+                if whole {
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new(egui::RichText::new(format!("{}.", WHOLE_DISK_TIP)).size(12.5).color(pal.ink_soft)).wrap());
                 }
             });
             return;
@@ -8434,6 +8514,8 @@ impl App {
                 format!("Wait until the VM is done: {}", doing.as_deref().unwrap_or_default())
             } else if gone {
                 "Not now: its server isn't there".into()
+            } else if whole {
+                WHOLE_DISK_TIP.into()
             } else if !can_take {
                 "This VM can't have a snapshot taken now".into()
             } else {
@@ -8443,7 +8525,10 @@ impl App {
                 out.push(Intent::TakeSnapshot(sid, vref.clone()));
             }
             hairline(ui);
-            if flat_button(ui, "revert", labels[1], Some(pal.orange), ok, false, &pal).on_hover_text(just_one("Put the VM back as it was when this snapshot was taken (it asks first)")).clicked() {
+            // (reverting deletes the disks the VM has now, which the pool can't do with a server's
+            // whole disk: it would stop halfway)
+            let revert_tip = if whole { "The VM has a server's whole disk: take it off first (its data stays), then revert".to_string() } else { just_one("Put the VM back as it was when this snapshot was taken (it asks first)") };
+            if flat_button(ui, "revert", labels[1], Some(pal.orange), ok && !whole, false, &pal).on_hover_text(revert_tip).clicked() {
                 out.extend(one.as_ref().map(|x| Intent::AskRevert(sid, x.rref.clone())));
             }
             if flat_button(ui, "newvm", labels[2], Some(pal.accent), disks, false, &pal).on_hover_text(memory("New VMs", "A new VM from this snapshot: its disks as they were then")).clicked() {
@@ -9227,6 +9312,12 @@ impl App {
             _ => None,
         };
         let mut reconnect_action = ReconnectAction::None;
+        // the whole disk dialog: its server's disks, and what's asked of it
+        let whole_view = match &self.dialog {
+            Dialog::WholeDisk(d) => Some(self.whole_view(d)),
+            _ => None,
+        };
+        let mut whole_action = WholeAction::None;
         let mut move_action: Option<(u32, MoveAction)> = None;
         let mut many_action: Option<(u32, MoveManyAction)> = None;
         // Move: the servers' load, read every few seconds while it's open, for its CPU bar
@@ -9342,6 +9433,11 @@ impl App {
             Dialog::Reconnect(d) => {
                 if let Some(v) = &reconnect_view {
                     reconnect_action = d.ui(ctx, &pal, v);
+                }
+            }
+            Dialog::WholeDisk(d) => {
+                if let Some(v) = &whole_view {
+                    whole_action = d.ui(ctx, &pal, v);
                 }
             }
             Dialog::None => {}
@@ -9565,6 +9661,8 @@ impl App {
                         ui.add_space(8.0);
                         ui.label("It's on: it's turned off first, the way pulling the plug would, without shutting its system down.");
                     }
+                    // (a server's whole disk isn't the VM's to delete)
+                    let (whole, disks): (Vec<&VmDisk>, Vec<&VmDisk>) = disks.iter().partition(|k| k.whole);
                     if !disks.is_empty() {
                         ui.add_space(8.0);
                         let size = fmt_bytes(disks.iter().map(|k| k.size).sum());
@@ -9574,6 +9672,10 @@ impl App {
                             many => format!("Delete its {} disks too ({} in all)", many.len(), size),
                         };
                         tick(ui, &pal, delete_disks, text);
+                    }
+                    for k in whole {
+                        ui.add_space(8.0);
+                        ui.add(egui::Label::new(format!("The whole disk {} ({}) stays in its server, with everything on it.", k.name, fmt_bytes(k.size))).wrap());
                     }
                     ui.add_space(8.0);
                     let mut rest = vec![];
@@ -10291,7 +10393,9 @@ impl App {
                         if dialog_button(ui, &pal, "close", "Cancel", Look::Plain, true) || ui.input(|i| i.key_pressed(Key::Escape)) {
                             close = true;
                         }
-                        if dialog_button(ui, &pal, "trash", "Remove", Look::Danger, true) {
+                        // (a whole disk isn't deleted, only taken off)
+                        let (glyph, label, look) = if matches!(change, VmChange::RemoveWhole { .. }) { ("check", "Take It Off", Look::Primary) } else { ("trash", "Remove", Look::Danger) };
+                        if dialog_button(ui, &pal, glyph, label, look, true) {
                             edit_now = Some((*sid, vm.clone(), change.clone()));
                         }
                     });
@@ -10452,6 +10556,21 @@ impl App {
                     _ => None,
                 } {
                     l.lock().unwrap().stop = true;
+                }
+            }
+        }
+        match whole_action {
+            WholeAction::None => {}
+            WholeAction::Close => close = true,
+            WholeAction::Look => {
+                if let Dialog::WholeDisk(d) = &self.dialog {
+                    let (sid, vm, host) = (d.sid, d.vm.clone(), d.host.clone());
+                    self.look_for_disks(sid, vm, host, ctx);
+                }
+            }
+            WholeAction::Give(vdi, name) => {
+                if let Dialog::WholeDisk(d) = &self.dialog {
+                    edit_now = Some((d.sid, d.vm.clone(), VmChange::AddWhole { vdi, name }));
                 }
             }
         }
@@ -10984,6 +11103,11 @@ impl eframe::App for App {
                 "status-report" => out.extend(sel.sid.map(|sid| Intent::StatusReport(sid, None))),
                 "root-password" => out.extend(sel.sid.map(Intent::ChangePassword)),
                 // Web Server's Add USB device, open
+                // Database's Add disk open on demo-host-01's whole disks; finding them; giving one
+                "whole-disk-add" => ctx.data_mut(|d| d.insert_temp(egui::Id::new(overview::SHOT_WHOLE_ADD), true)),
+                "whole-disk-look" => out.extend(sel.sid.map(|sid| Intent::AskWholeDisk(sid, "vm-web".into(), "host-a".into(), None))),
+                "whole-disk-give" => out.extend(sel.sid.map(|sid| Intent::AskWholeDisk(sid, "vm-web".into(), "host-a".into(), Some("sr-whole-host-a-1".into())))),
+                "whole-disk-delete" => out.extend(sel.sid.map(|sid| Intent::AskDeleteVm(sid, "vm-db".into()))),
                 "vm-usb-add" => ctx.data_mut(|d| d.insert_temp(egui::Id::new(overview::SHOT_USB_ADD), true)),
                 // a VM's Snapshots tab whose schedule's last run failed; one on no schedule
                 "snapshots-failed" => out.extend(sel.sid.map(|sid| Intent::OpenVmSnapshots(sid, "vm-db".into()))),
@@ -12655,6 +12779,9 @@ fn elide_middle(text: &str, max: usize) -> String {
 
 /// What Instant VM from Template does.
 const INSTANT_TIP: &str = "Instant VM: make a new VM from it as it is (its CPUs, memory, disks and cards) and start that VM, in one click. The template itself never runs";
+
+/// Why a snapshot or a move waits.
+const NOT_NOW: &str = "Not now: it's busy, or its server isn't there";
 
 /// Why Export waits: the VM is busy, its server is down, or it's in a state it can't be saved in.
 const CANT_EXPORT: &str = "It can't be exported right now (busy, or its server isn't answering)";

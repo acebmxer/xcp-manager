@@ -407,8 +407,8 @@ fn server_row(ui: &mut Ui, pal: &Pal, x: &LiveServer, freeing: bool, over: bool,
     }
 }
 
-/// A numbered step of how to free a server.
-fn step(ui: &mut Ui, pal: &Pal, n: u32, add: impl FnOnce(&mut Ui)) {
+/// A numbered step of what to do on a server's console.
+pub(crate) fn step(ui: &mut Ui, pal: &Pal, n: u32, add: impl FnOnce(&mut Ui)) {
     ui.horizontal(|ui| {
         ui.add_space(4.0);
         let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
@@ -420,7 +420,7 @@ fn step(ui: &mut Ui, pal: &Pal, n: u32, add: impl FnOnce(&mut Ui)) {
     });
 }
 
-fn soft(ui: &mut Ui, pal: &Pal, text: &str) {
+pub(crate) fn soft(ui: &mut Ui, pal: &Pal, text: &str) {
     ui.add(egui::Label::new(egui::RichText::new(text).color(pal.ink_soft)).wrap());
 }
 

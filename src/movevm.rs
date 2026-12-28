@@ -61,6 +61,18 @@ pub struct MoveSr {
     pub thin: bool,
 }
 
+/// Why no other server can take a VM with a whole disk of one (then that server's name).
+const HAS_WHOLE: &str = "the VM has a whole disk of ";
+
+/// Why the VM can't go to server `name`, as a sentence.
+fn cant_go(name: &str, why: &str) -> String {
+    if why.starts_with(HAS_WHOLE) {
+        format!("It can't go to {}: {}.", name, why)
+    } else {
+        format!("{} is {}.", name, why)
+    }
+}
+
 pub enum MoveAction {
     None,
     Close,
@@ -106,6 +118,8 @@ impl MoveDialog {
         };
         let mem = if v.mem_actual > 0 { v.mem_actual } else { v.mem_dyn_max };
         let here = v.home().map(String::from);
+        // a server's whole disk it has: it stays with that server (its other disks can move there)
+        let whole = v.whole_disk().and_then(|k| d.sr(&k.sr)).and_then(|x| x.host.clone());
         let mut hosts: Vec<MoveHost> = d
             .hosts
             .iter()
@@ -115,6 +129,8 @@ impl MoveDialog {
                     Some("off".to_string())
                 } else if !h.enabled {
                     Some("not taking VMs".to_string())
+                } else if let Some(w) = whole.as_ref().filter(|w| **w != h.rref) {
+                    Some(format!("{}{}", HAS_WHOLE, d.host(w).map_or("another server", |x| x.name.as_str())))
                 } else if running && !now && h.mem_free < mem {
                     Some(format!("only {} free", fmt_bytes(h.mem_free)))
                 } else {
@@ -124,7 +140,7 @@ impl MoveDialog {
             })
             .collect();
         hosts.sort_by_key(|h| (!h.now, h.name.to_lowercase()));
-        let disks: Vec<MoveDisk> = v.disks.iter().filter(|k| k.kind == "Disk" && !k.vdi.is_empty()).map(|k| MoveDisk { vdi: k.vdi.clone(), device: k.device.clone(), name: k.name.clone(), size: k.size, used: k.used, sr: k.sr.clone() }).collect();
+        let disks: Vec<MoveDisk> = v.disks.iter().filter(|k| k.kind == "Disk" && !k.vdi.is_empty() && !k.whole).map(|k| MoveDisk { vdi: k.vdi.clone(), device: k.device.clone(), name: k.name.clone(), size: k.size, used: k.used, sr: k.sr.clone() }).collect();
         let srs: Vec<MoveSr> = d
             .srs
             .iter()
@@ -266,7 +282,7 @@ impl MoveDialog {
         }
         let h = self.hosts.iter().find(|h| h.rref == self.host).ok_or("Choose a server.")?;
         if let Some(why) = &h.why_not {
-            return Err(format!("{} is {}.", h.name, why));
+            return Err(cant_go(&h.name, why));
         }
         let mut disks = vec![];
         let mut need: Vec<(String, i64)> = vec![];
@@ -620,7 +636,7 @@ impl MoveManyDialog {
     fn plan(&self) -> Result<Vec<MoveVm>, String> {
         let h = self.hosts.iter().find(|h| h.rref == self.to).ok_or("Choose a server.")?;
         if let Some(why) = &h.why_not {
-            return Err(format!("{} is {}.", h.name, why));
+            return Err(cant_go(&h.name, why));
         }
         let chosen = self.chosen();
         if chosen.is_empty() {
@@ -959,6 +975,16 @@ mod tests {
         assert!(t[1].go.is_none() && t[1].aside == "off");
         // busy: nowhere
         assert!(at("vm-web", true).iter().all(|x| x.go.is_none()));
+        // with a server's whole disk: nowhere else, and that disk isn't one to move
+        let mut d3 = d.clone();
+        d3.srs.push(SrInfo { rref: "sr-w".into(), kind: "udev".into(), host: Some("host-a".into()), ..Default::default() });
+        let v = d3.vms.iter_mut().find(|v| v.rref == "vm-web").unwrap();
+        v.disks.push(VmDisk { device: "1".into(), kind: "Disk".into(), vdi: "w".into(), sr: "sr-w".into(), whole: true, ..Default::default() });
+        let t = migrate_to(&d3, d3.vm("vm-web").unwrap(), false);
+        assert!(t[1].go.is_none() && t[1].aside == "the VM has a whole disk of demo-host-01", "{}", t[1].aside);
+        let m = MoveDialog::new(1, &d3, d3.vm("vm-web").unwrap(), Some("host-b"), false);
+        assert_eq!(m.disks.len(), 1);
+        assert_eq!(m.plan().err().as_deref(), Some("It can't go to demo-host-02: the VM has a whole disk of demo-host-01."));
     }
 
     #[test]

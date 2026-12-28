@@ -4,6 +4,7 @@
 use crate::alerts::{AlertSettings, XenMessage};
 use crate::history::{demo_host_records, demo_vm_records, read_records, Records, Span};
 use crate::model::*;
+use crate::wholedisk::{disk_name, parse_report, DiskState, FOLDER, REPORT_KEY, STORAGE};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -439,6 +440,10 @@ pub trait Connection: Send + Sync {
     fn delete_network(&self, net: &str) -> Result<(), ApiError>;
     /// Changes a network as Edit Network says (see model.rs's NetworkEdit).
     fn edit_network(&self, e: &NetworkEdit) -> Result<(), ApiError>;
+    /// Waits for what a look at the disks of server `host` (the command typed on its console,
+    /// see wholedisk.rs) reports, marked with `token`; then the pool is told of the disks that
+    /// were linked, so they can be given to a VM. Until `stop`.
+    fn find_disks(&self, host: &str, token: &str, stop: &AtomicBool) -> Result<(), ApiError>;
     /// Looks at the storage again for files added or removed (SR.scan).
     fn scan_sr(&self, sr_ref: &str) -> Result<(), ApiError>;
     /// Unplugs the storage from every server and forgets it; nothing on it is deleted.
@@ -1085,6 +1090,65 @@ type FakeServer = dyn Fn(&str, &[Value]) -> Result<Value, ApiError> + Send + Syn
 const SILENT_LOOKS: u32 = 2;
 
 impl RealConnection {
+    /// Gives a VM a server's whole disk (its VDI): a drive on it, plugged in now if the VM runs.
+    fn give_whole(&self, vm: &str, vdi: &str) -> Result<(), ApiError> {
+        let t = 60_000;
+        let r = self.call("VDI.get_record", vec![json!(vdi)], t)?;
+        // (two VMs writing on it would ruin what's there; the pool wouldn't refuse a second drive)
+        if !list(&r, "VBDs").is_empty() {
+            return Err(ApiError::other("A VM has this disk already."));
+        }
+        if n(&r, "virtual_size") <= 0 || b(&r, "missing") {
+            return Err(ApiError::other("The server doesn't find this disk any more. Look for its disks again."));
+        }
+        let label = s(&r, "name_label");
+        let name = disk_name(&s(&r, "location"), &label, &s(&r, "name_description"));
+        if name != label {
+            let _ = self.call("VDI.set_name_label", vec![json!(vdi), json!(name)], t);
+        }
+        let device = self.call("VM.get_allowed_VBD_devices", vec![json!(vm)], t)?.as_array().and_then(|a| a.first().cloned()).and_then(|d| d.as_str().map(String::from)).ok_or_else(|| ApiError::other("The VM has no room for another disk."))?;
+        // (no "owner" mark, as a disk made for a VM has: deleting the VM leaves this one alone)
+        let drive = json!({
+            "VM": vm, "VDI": vdi, "userdevice": device, "bootable": false, "mode": "RW", "type": "Disk", "unpluggable": true,
+            "empty": false, "other_config": {}, "qos_algorithm_type": "", "qos_algorithm_params": {}, "device": "", "currently_attached": false,
+        });
+        let vbd = self.call("VBD.create", vec![drive], t)?;
+        if self.call("VM.get_power_state", vec![json!(vm)], t)?.as_str() == Some("Running") {
+            // (a VM without its tools gets it at its next start; but a disk the server can't open
+            // would keep the VM from starting then: taken off again)
+            if let Err(e) = self.call("VBD.plug", vec![vbd.clone()], 120_000) {
+                if e.code.starts_with("SR_BACKEND_FAILURE") || e.code == "INTERNAL_ERROR" {
+                    let _ = self.call("VBD.destroy", vec![vbd], t);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The storage on FOLDER of server `host`, where its linked disks are the pool's to give: made
+    /// when there's none yet, mounted when it isn't, and read again.
+    fn read_whole_disks(&self, host: &str) -> Result<(), ApiError> {
+        let t = 60_000;
+        let here = self.all("PBD", t)?.into_iter().find(|(_, p)| s(p, "host") == host && p.get("device_config").map_or(false, |c| s(c, "location").trim_end_matches('/') == FOLDER));
+        let sr = match here {
+            Some((pbd, p)) => {
+                if !b(&p, "currently_attached") {
+                    self.call("PBD.plug", vec![json!(pbd)], 120_000)?;
+                }
+                s(&p, "SR")
+            }
+            None => {
+                let args = vec![
+                    json!(host), json!({ "location": FOLDER }), json!(0), json!(STORAGE), json!("The server's own disks that can be given to a VM whole"),
+                    json!("udev"), json!("disk"), json!(false), json!({}),
+                ];
+                val_str(&self.call("SR.create", args, 120_000)?)
+            }
+        };
+        self.scan_sr(&sr)
+    }
+
     /// Notes that template `tpl` was made now, which XenServer doesn't keep (a clone has its
     /// source's install date).
     fn mark_made_now(&self, tpl: &str) -> Result<(), ApiError> {
@@ -2635,6 +2699,7 @@ impl Connection for RealConnection {
                 maintenance: s(&other, MAINT).eq_ignore_ascii_case("true"),
                 maint_moved: uuids(MAINT_MOVED),
                 maint_stopped: uuids(MAINT_STOPPED),
+                disk_report: s(&other, REPORT_KEY),
             });
         }
         self.knock_hosts(&mut pd.hosts);
@@ -2701,6 +2766,7 @@ impl Connection for RealConnection {
                     .find(|v| v.name == "physical_utilisation")
                     .map(|v| (v.level.unwrap_or(0.8), v.period.unwrap_or(60))),
                 ops: vec![],
+                discs: s(&r, "type") == "udev" && s(&r, "content_type") == "iso",
             });
         }
         // each one's start, by this computer's clock (its task's, less how far the coordinator's
@@ -2830,6 +2896,16 @@ impl Connection for RealConnection {
                 .collect();
             x.files.sort_by_key(|f| f.name.to_lowercase());
         }
+        // the servers' own disks that can be given to a VM whole: the discs of their udev storage
+        // (a DVD drive's is an ISO's size: left out)
+        for x in pd.srs.iter().filter(|x| x.kind == "udev" && !x.discs) {
+            let Some(host) = &x.host else { continue };
+            for (k, v) in vdis.iter().filter(|(_, v)| s(v, "SR") == x.rref && n(v, "virtual_size") > 0 && !b(v, "missing")) {
+                let vm = list(v, "VBDs").iter().filter_map(|r| vbds.get(r)).map(|r| s(r, "VM")).find(|vm| vm_records.contains_key(vm));
+                pd.whole_disks.push(WholeDisk { vdi: k.clone(), sr: x.rref.clone(), host: host.clone(), path: s(v, "location"), name: disk_name(&s(v, "location"), &s(v, "name_label"), &s(v, "name_description")), size: n(v, "virtual_size"), vm });
+            }
+        }
+        pd.whole_disks.sort_by(|a, b| (&a.host, &a.path).cmp(&(&b.host, &b.path)));
         let vifs = self.all("VIF", t)?;
         let guests = self.all("VM_guest_metrics", t)?;
         let vm_metrics = self.all("VM_metrics", t)?;
@@ -2909,6 +2985,10 @@ impl Connection for RealConnection {
                     d.size = n(vdi, "virtual_size");
                     d.sr = s(vdi, "SR");
                     d.sr_name = sr_names.get(&d.sr).cloned().unwrap_or_default();
+                    d.whole = !cd && pd.srs.iter().any(|x| x.rref == d.sr && x.kind == "udev");
+                    if d.whole {
+                        d.name = disk_name(&s(vdi, "location"), &s(vdi, "name_label"), &s(vdi, "name_description"));
+                    }
                     if pd.srs.iter().any(|x| x.rref == d.sr && x.is_thin()) {
                         d.used = written(vdi, &vdi_by_uuid);
                     }
@@ -3151,6 +3231,20 @@ impl Connection for RealConnection {
                     Ok(found)
                 }
             }
+        }
+    }
+
+    fn find_disks(&self, host: &str, token: &str, stop: &AtomicBool) -> Result<(), ApiError> {
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return Err(ApiError { code: STOPPED.into(), details: vec![] });
+            }
+            let other = self.call("host.get_other_config", vec![json!(host)], 30_000)?;
+            if let Some((_, disks)) = parse_report(&s(&other, REPORT_KEY)).filter(|r| r.0 == token) {
+                // (none to give: no storage is made for nothing)
+                return if disks.iter().any(|x| matches!(x.state, DiskState::Linked(_))) { self.read_whole_disks(host) } else { Ok(()) };
+            }
+            std::thread::sleep(Duration::from_secs(2));
         }
     }
 
@@ -3479,6 +3573,11 @@ impl Connection for RealConnection {
                     self.call("VDI.destroy", vec![json!(vdi)], long)?;
                 }
                 Ok(())
+            }
+            VmChange::AddWhole { vdi, .. } => self.give_whole(vm, vdi),
+            VmChange::RemoveWhole { vbd, .. } => {
+                // (its drive only: the disk is the server's, and nothing on it is touched)
+                self.call("VBD.destroy", vec![json!(vbd)], t).map(|_| ())
             }
             VmChange::Dvd { vbd, iso } => {
                 if !self.call("VBD.get_empty", vec![json!(vbd)], t)?.as_bool().unwrap_or(true) {
@@ -4411,6 +4510,11 @@ impl Connection for RealConnection {
                     if s(&r, "type") != "Disk" || vdi.is_empty() || vdi == "OpaqueRef:NULL" || vdis.iter().any(|(v, _)| *v == vdi) {
                         continue;
                     }
+                    // (a server's whole disk stays in the server, as it is)
+                    let sr = self.call("VDI.get_SR", vec![json!(vdi)], t)?;
+                    if self.call("SR.get_type", vec![sr], t)?.as_str() == Some("udev") {
+                        continue;
+                    }
                     let mut shared = false;
                     for other in strings(self.call("VDI.get_VBDs", vec![json!(vdi)], t)?) {
                         let user = self.call("VBD.get_VM", vec![json!(other)], t)?;
@@ -5292,6 +5396,27 @@ fn demo_freed(vm: &str, uuid: &str) -> bool {
     DEMO_RAN.lock().unwrap().iter().any(|(v, l)| v == vm && l.starts_with("umount") && l.contains(uuid))
 }
 
+/// The demo server `host`'s disks found (see `find_disks`): two of them can be given to a VM.
+fn demo_look(d: &mut PoolData, host: &str, token: &str) {
+    let last = &host[host.len() - 1..];
+    let files = [format!("ata-WDC_WD80EFPX-68C4ZN0_WD-CA2{}K7TJ", last.to_uppercase()), format!("ata-WDC_WD80EFPX-68C4ZN0_WD-CA2{}M3XP", last.to_uppercase())];
+    let size = 8_001_563_222_016;
+    if let Some(h) = d.hosts.iter_mut().find(|h| h.rref == host) {
+        h.disk_report = format!(
+            "{}; sda 1000204886016 Samsung\\x20SSD\\x20870\\x20EVO\\x201TB disk:,part:ext3,part:LVM2_member, used; sdb {} WDC\\x20WD80EFPX-68C4ZN0 disk:, {}; sdc {} WDC\\x20WD80EFPX-68C4ZN0 disk:,part:,part:zfs_member, {}",
+            token, size, files[0], size, files[1]
+        );
+    }
+    let sr = format!("sr-whole-{}", host);
+    if d.sr(&sr).is_none() {
+        d.srs.push(SrInfo { rref: sr.clone(), uuid: demo_uuid(), name: STORAGE.into(), kind: "udev".into(), size: 2 * size, used: 2 * size, host: Some(host.into()), location: FOLDER.into(), links: vec![(host.into(), true)], ..Default::default() });
+        for (i, f) in files.iter().enumerate() {
+            let path = format!("{}/{}", FOLDER, f);
+            d.whole_disks.push(WholeDisk { vdi: format!("{}-{}", sr, i), sr: sr.clone(), host: host.into(), name: disk_name(&path, "", ""), path, size, vm: None });
+        }
+    }
+}
+
 impl DemoConnection {
     /// Reconnect, pretended (see `reconnect_sr`).
     fn demo_reconnect(&self, sr_ref: &str, address: Option<&str>, lv: &ReconnectLive) -> Result<Reconnected, ApiError> {
@@ -5459,6 +5584,7 @@ impl DemoConnection {
             maintenance: false,
             maint_moved: vec![],
             maint_stopped: vec![],
+            disk_report: String::new(),
         };
         d.hosts.push(host("host-a", "demo-host-01", "10.20.0.11", true));
         d.hosts.push(host("host-b", "demo-host-02", "10.20.0.12", false));
@@ -5477,10 +5603,10 @@ impl DemoConnection {
             ..Default::default()
         };
         d.srs.push(SrInfo { device: "/dev/disk/by-id/ata-Samsung_SSD_870_EVO_1TB_S6PTNX0T123456A-part3".into(), ..sr("sr-local1", "Local storage", "lvm", 900 * GB, 0, Some("host-a")) });
-        d.srs.push(sr("sr-dvd1", "DVD drives", "udev", 4_700_000_000, 4_700_000_000, Some("host-a"))); // a disc in it
+        d.srs.push(SrInfo { discs: true, ..sr("sr-dvd1", "DVD drives", "udev", 4_700_000_000, 4_700_000_000, Some("host-a")) }); // a disc in it
         // (demo-host-02's installed with thin provisioning: EXT, not LVM)
         d.srs.push(SrInfo { device: "/dev/sda3".into(), ..sr("sr-local2", "Local storage", "ext", 900 * GB, 0, Some("host-b")) });
-        d.srs.push(sr("sr-dvd2", "DVD drives", "udev", 0, 0, Some("host-b"))); // empty: not listed
+        d.srs.push(SrInfo { discs: true, ..sr("sr-dvd2", "DVD drives", "udev", 0, 0, Some("host-b")) }); // empty: not listed
         d.srs.push(sr("sr-usb2", "Removable storage", "udev", 0, 0, Some("host-b"))); // empty: not listed
         d.srs.push(SrInfo { location: "nas:/mnt/tank/vms".into(), share: "NFS (v3)".into(), ..sr("sr-nfs", "Shared NFS storage", "nfs", 4096 * GB, 0, None) });
         d.srs.push(SrInfo { location: "//nas/isos".into(), share: "Windows share (SMB 3.0)".into(), files: demo_isos("sr-iso"), ..sr("sr-iso", "ISO library", "iso", 250 * GB, 87 * GB, None) });
@@ -5638,6 +5764,17 @@ impl DemoConnection {
             d.usbs.push(usb("pusb-zigbee", "host-a", "1-3", "Silicon Labs", "CP2102N USB to UART Bridge", "10c4:ea60"));
             d.usbs.push(usb("pusb-stick", "host-a", "2-1", "SanDisk Corp.", "Ultra Fit", "0781:5583"));
             d.usbs.push(UsbInfo { passthrough: true, vm: Some("vm-mail".into()), vusb: Some("vusb-ups".into()), ..usb("pusb-ups", "host-b", "1-2", "American Power Conversion", "Back-UPS ES 700", "051d:0002") });
+        }
+        // SVM_DEMO_WHOLE_DISKS: demo-host-01's disks were looked at already, and Database has one
+        // of them whole
+        if std::env::var("SVM_DEMO_WHOLE_DISKS").is_ok() {
+            demo_look(&mut d, "host-a", "L1");
+            d.whole_disks[0].vm = Some("vm-db".into());
+            let w = d.whole_disks[0].clone();
+            if let Some(v) = d.vms.iter_mut().find(|v| v.rref == "vm-db") {
+                v.storage_host = Some(w.host);
+                v.disks.insert(1, VmDisk { name: w.name, device: "1".into(), vbd: "vm-db-vbd-1".into(), vdi: w.vdi, sr: w.sr, sr_name: STORAGE.into(), kind: "Disk".into(), size: w.size, whole: true, ..Default::default() });
+            }
         }
         // its coordinator's clock: this computer's (SVM_DEMO_UTC: on UTC, as many servers are)
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|t| t.as_secs() as i64).unwrap_or(0);
@@ -6604,6 +6741,21 @@ impl Connection for DemoConnection {
         }
         Ok(())
     }
+    /// The report comes from the pretend console, once the command ran there: the server's system
+    /// disk, a new one, and one that was in a NAS.
+    fn find_disks(&self, host: &str, token: &str, stop: &AtomicBool) -> Result<(), ApiError> {
+        let dom0 = self.data.lock().unwrap().host(host).map(|h| h.control_domain.clone()).unwrap_or_default();
+        while !DEMO_RAN.lock().unwrap().iter().any(|(v, l)| *v == dom0 && l.contains(&format!("r={};", token))) {
+            if stop.load(Ordering::Relaxed) {
+                return Err(ApiError { code: STOPPED.into(), details: vec![] });
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        said("SR.scan", &[json!(host)]);
+        std::thread::sleep(Duration::from_millis(1200));
+        demo_look(&mut self.data.lock().unwrap(), host, token);
+        Ok(())
+    }
     fn scan_sr(&self, _sr_ref: &str) -> Result<(), ApiError> {
         said("SR.scan", &[json!(_sr_ref)]);
         std::thread::sleep(Duration::from_millis(600));
@@ -6959,7 +7111,11 @@ impl Connection for DemoConnection {
             return Err(ApiError { code: "HANDLE_INVALID".into(), details: vec!["VM".into(), vm_ref.into()] });
         };
         std::thread::sleep(Duration::from_millis(if running { 1500 } else { 700 }));
-        self.data.lock().unwrap().vms.retain(|v| v.rref != vm_ref);
+        let mut d = self.data.lock().unwrap();
+        d.vms.retain(|v| v.rref != vm_ref);
+        for w in d.whole_disks.iter_mut().filter(|w| w.vm.as_deref() == Some(vm_ref)) {
+            w.vm = None; // (it stays in the server)
+        }
         Ok(vec![])
     }
     /// Its VMs on its own storage stop, the others move to another server, and it's off.
@@ -7105,7 +7261,8 @@ impl Connection for DemoConnection {
             VmChange::Resources { .. } => "VM.set_memory_limits",
             VmChange::AddDisk { .. } => "VDI.create",
             VmChange::GrowDisk { .. } => "VDI.resize",
-            VmChange::RemoveDisk { .. } => "VBD.destroy",
+            VmChange::RemoveDisk { .. } | VmChange::RemoveWhole { .. } => "VBD.destroy",
+            VmChange::AddWhole { .. } => "VBD.create",
             VmChange::Dvd { iso: Some(_), .. } => "VBD.insert",
             VmChange::Dvd { iso: None, .. } => "VBD.eject",
             VmChange::AddNic { .. } => "VIF.create",
@@ -7141,6 +7298,18 @@ impl Connection for DemoConnection {
         }
         let (nets, srs) = (d.networks.clone(), d.srs.clone());
         let pool = &mut *d;
+        // a server's whole disk: one VM has it at a time
+        let whole = match change {
+            VmChange::AddWhole { vdi, .. } => {
+                let w = pool.whole_disks.iter_mut().find(|w| w.vdi == *vdi).ok_or_else(|| ApiError { code: "HANDLE_INVALID".into(), details: vec!["VDI".into(), vdi.clone()] })?;
+                if w.vm.is_some() {
+                    return Err(ApiError::other("A VM has this disk already."));
+                }
+                w.vm = Some(vm.to_string());
+                Some(w.clone())
+            }
+            _ => None,
+        };
         let v = pool.vms.iter_mut().chain(pool.user_templates.iter_mut()).find(|v| v.rref == vm).ok_or_else(|| ApiError { code: "HANDLE_INVALID".into(), details: vec!["VM".into(), vm.into()] })?;
         let off = v.power == PowerState::Halted;
         let bad = || Err(ApiError { code: "VM_BAD_POWER_STATE".into(), details: vec![] });
@@ -7175,6 +7344,26 @@ impl Connection for DemoConnection {
                     return bad();
                 }
                 v.disks.retain(|k| k.vbd != *vbd);
+            }
+            VmChange::AddWhole { .. } => {
+                if let Some(w) = whole {
+                    let device = next(v.disks.iter().map(|k| k.device.as_str()).collect(), &["3"]);
+                    let sr_name = srs.iter().find(|x| x.rref == w.sr).map(|x| x.name.clone()).unwrap_or_default();
+                    v.storage_host = v.storage_host.take().or(Some(w.host));
+                    v.disks.push(VmDisk { name: w.name, device: device.clone(), vbd: format!("{}-vbd-{}", vm, device), vdi: w.vdi, sr: w.sr, sr_name, kind: "Disk".into(), size: w.size, whole: true, ..Default::default() });
+                    v.disks.sort_by(|a, b| a.device.cmp(&b.device));
+                }
+            }
+            VmChange::RemoveWhole { vbd, .. } => {
+                if !off {
+                    return bad();
+                }
+                let gone = v.disks.iter().find(|k| k.vbd == *vbd).map(|k| k.vdi.clone());
+                v.disks.retain(|k| k.vbd != *vbd);
+                v.storage_host = v.disks.iter().filter(|k| k.kind == "Disk").find_map(|k| srs.iter().find(|x| x.rref == k.sr).and_then(|x| x.host.clone()));
+                if let Some(w) = pool.whole_disks.iter_mut().find(|w| Some(&w.vdi) == gone.as_ref()) {
+                    w.vm = None;
+                }
             }
             VmChange::Dvd { vbd, iso } => {
                 let file = iso.as_deref().and_then(|i| srs.iter().find_map(|x| x.files.iter().find(|f| f.vdi == i).map(|f| (x.name.clone(), f.name.clone(), f.size))));
@@ -8283,6 +8472,130 @@ mod tests {
         assert_eq!(secrets.lock().unwrap()[0].1, None);
         assert!(!kept.contains(&format!("\"{}\":\"sec-1\"", CHANNELS_SECRET)));
         assert_eq!(Settings::parse(&c.helper_settings().unwrap()).telegram, x.telegram);
+    }
+
+    /// A server's disks found on its console, one given to a VM (once), taken off, and left where
+    /// it is when the VM is deleted.
+    #[test]
+    fn whole_disks_on_the_demo() {
+        let c = Arc::new(DemoConnection::new());
+        assert!(c.fetch(0).unwrap().whole_disks.is_empty());
+        // (closed before the command ran)
+        assert_eq!(c.find_disks("host-a", "Lx", &AtomicBool::new(true)).unwrap_err().code, STOPPED);
+        let (d, stop) = (c.clone(), Arc::new(AtomicBool::new(false)));
+        let job = std::thread::spawn(move || d.find_disks("host-a", "Ltest", &stop));
+        demo_console_ran("dom0-host-a", &crate::wholedisk::look_command("Ltest"));
+        job.join().unwrap().unwrap();
+        let d = c.fetch(0).unwrap();
+        assert_eq!((d.whole_disks.len(), d.used_disks("host-a").len(), d.used_disks("host-b").len()), (2, 1, 0));
+        assert_eq!(d.used_disks("host-a")[0].1, "in use by the server");
+        let w = d.whole_disks[0].clone();
+        assert_eq!((w.name.as_str(), d.whole_taken(&w, "vm-db")), ("WDC WD80EFPX-68C4ZN0", None));
+        assert!(!d.seen_of(&w).unwrap().parts && d.seen_of(&d.whole_disks[1]).unwrap().parts);
+        // given: that VM's only, and it stays with that server
+        let give = VmChange::AddWhole { vdi: w.vdi.clone(), name: w.name.clone() };
+        c.edit_vm("vm-backup", &give).unwrap();
+        assert!(c.edit_vm("vm-desk", &give).is_err());
+        let d = c.fetch(0).unwrap();
+        let v = d.vm("vm-backup").unwrap();
+        let k = v.whole_disk().unwrap().clone();
+        assert_eq!((k.size, v.storage_host.as_deref(), v.can_snapshot()), (w.size, Some("host-a"), false));
+        assert_eq!(d.whole_taken(&d.whole_disks[0], "vm-desk").as_deref(), Some("Backup Appliance's"));
+        // taken off (free again), given again, and its VM deleted
+        c.edit_vm("vm-backup", &VmChange::RemoveWhole { vbd: k.vbd, name: k.name }).unwrap();
+        assert!(c.fetch(0).unwrap().whole_disks[0].vm.is_none());
+        c.edit_vm("vm-backup", &give).unwrap();
+        c.delete_vm("vm-backup", true).unwrap();
+        let d = c.fetch(0).unwrap();
+        assert_eq!((d.whole_disks.len(), d.whole_disks[0].vm.clone()), (2, None));
+    }
+
+    /// The same on a pool: which calls are made, and that none ever touches the disk itself.
+    #[test]
+    fn whole_disks_on_a_pool() {
+        let c = RealConnection::new("127.0.0.1", "root", "x");
+        let log: Arc<Mutex<Vec<(String, Vec<Value>)>>> = Default::default();
+        // (its drives' VBDs, whether plugging one fails, and whether the storage is there already)
+        let state: Arc<Mutex<(Vec<String>, bool, bool)>> = Default::default();
+        let (l, st) = (log.clone(), state.clone());
+        let answer = move |method: &str, args: &[Value]| -> Result<Value, ApiError> {
+            l.lock().unwrap().push((method.to_string(), args.to_vec()));
+            let a0 = args.first().map(val_str).unwrap_or_default();
+            let mut st = st.lock().unwrap();
+            Ok(match method {
+                "host.get_other_config" => json!({ REPORT_KEY: "L2; sda 5 X disk:LVM2_member, used; sdb 9 WDC disk:, ata-WDC_WD80_VK0ABCDE1" }),
+                "PBD.get_all_records" if st.2 => json!({ "pbd-w": { "host": "h", "SR": "sr-w", "currently_attached": false, "device_config": { "location": FOLDER } } }),
+                "PBD.get_all_records" => json!({ "pbd-x": { "host": "other", "SR": "sr-x", "currently_attached": true, "device_config": { "location": FOLDER } } }),
+                "SR.create" => json!("sr-new"),
+                "VDI.get_record" => json!({ "VBDs": st.0, "virtual_size": "9", "missing": false, "location": format!("{}/ata-WDC_WD80_VK0ABCDE1", FOLDER), "name_label": "SCSI 1:0:0:0", "name_description": "" }),
+                "VM.get_allowed_VBD_devices" => json!(["1", "2"]),
+                "VM.get_power_state" => json!("Running"),
+                "VBD.create" => {
+                    st.0.push("vbd-1".into());
+                    json!("vbd-1")
+                }
+                "VBD.plug" if st.1 => return Err(ApiError { code: "SR_BACKEND_FAILURE_1200".into(), details: vec![] }),
+                "VBD.destroy" => {
+                    st.0.retain(|v| *v != a0);
+                    Value::Null
+                }
+                "VM.get_VBDs" => json!(["vbd-1"]),
+                "VBD.get_record" => json!({ "type": "Disk", "VDI": "vdi-w" }),
+                "VDI.get_VBDs" => json!(["vbd-1"]),
+                "VBD.get_VM" => json!("vm"),
+                "VM.get_snapshots" => json!([]),
+                "VDI.get_SR" => json!("sr-w"),
+                "SR.get_type" => json!("udev"),
+                _ => Value::Null,
+            })
+        };
+        // (a call that runs as a task: its answer is the task's result)
+        let tasks: Arc<Mutex<Vec<Result<Value, ApiError>>>> = Default::default();
+        *c.fake.lock().unwrap() = Some(Arc::new(move |method: &str, args: &[Value]| -> Result<Value, ApiError> {
+            if let Some(m) = method.strip_prefix("Async.") {
+                let r = answer(m, args);
+                let mut tasks = tasks.lock().unwrap();
+                tasks.push(r);
+                return Ok(json!(format!("task-{}", tasks.len() - 1)));
+            }
+            if method.starts_with("task.") {
+                let i: usize = val_str(&args[0]).trim_start_matches("task-").parse().unwrap();
+                return Ok(match (&tasks.lock().unwrap()[i], method) {
+                    (Ok(v), "task.get_record") => json!({ "status": "success", "result": format!("<value>{}</value>", val_str(v)) }),
+                    (Err(e), "task.get_record") => json!({ "status": "failure", "error_info": [e.code] }),
+                    _ => Value::Null,
+                });
+            }
+            answer(method, args)
+        }));
+        let calls = || -> Vec<String> { std::mem::take(&mut *log.lock().unwrap()).into_iter().map(|(m, _)| m).collect() };
+        // found: its storage made on that server, then read; the next time only mounted and read
+        c.find_disks("h", "L2", &AtomicBool::new(false)).unwrap();
+        let made = log.lock().unwrap().iter().find(|(m, _)| m == "SR.create").map(|(_, a)| a.clone()).unwrap();
+        assert_eq!((&made[0], &made[1], &made[5], &made[7]), (&json!("h"), &json!({ "location": FOLDER }), &json!("udev"), &json!(false)));
+        assert!(calls().iter().any(|m| m == "SR.scan"));
+        state.lock().unwrap().2 = true;
+        c.find_disks("h", "L2", &AtomicBool::new(false)).unwrap();
+        let did = calls();
+        assert!(did.iter().any(|m| m == "PBD.plug") && did.iter().any(|m| m == "SR.scan") && !did.iter().any(|m| m == "SR.create"), "{:?}", did);
+        // given: named, a drive without the mark that deletes a disk with its VM; not given twice
+        let give = VmChange::AddWhole { vdi: "vdi-w".into(), name: "x".into() };
+        c.edit_vm("vm", &give).unwrap();
+        let drive = log.lock().unwrap().iter().find(|(m, _)| m == "VBD.create").map(|(_, a)| a[0].clone()).unwrap();
+        assert_eq!((&drive["VDI"], &drive["userdevice"], &drive["mode"], &drive["other_config"]), (&json!("vdi-w"), &json!("1"), &json!("RW"), &json!({})));
+        assert!(log.lock().unwrap().iter().any(|(m, a)| m == "VDI.set_name_label" && a[1] == json!("WDC WD80")));
+        calls();
+        assert!(c.edit_vm("vm", &give).is_err());
+        assert!(!calls().iter().any(|m| m == "VBD.create"));
+        // taken off: its drive only; the VM deleted "with its disks": not this one
+        c.edit_vm("vm", &VmChange::RemoveWhole { vbd: "vbd-1".into(), name: "x".into() }).unwrap();
+        c.delete_vm("vm", true).unwrap();
+        // one the server can't open: taken off again, and said
+        state.lock().unwrap().1 = true;
+        assert!(c.edit_vm("vm", &give).is_err());
+        assert!(state.lock().unwrap().0.is_empty());
+        let did = calls();
+        assert!(did.iter().any(|m| m == "VM.destroy") && !did.iter().any(|m| m.starts_with("VDI.destroy") || m == "SR.destroy" || m == "SR.forget"), "{:?}", did);
     }
 
     #[test]
