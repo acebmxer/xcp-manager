@@ -148,7 +148,13 @@ to XenCenter, feature by feature: [Simple VM Manager and XenCenter](docs/xencent
   shut down for their server's restart and started again after. Each step shows as it goes (how long it's been), with every
   call to the servers and their answers below it, as in a terminal (with Copy); a server's restart
   is waited for quietly (going down, then starting up again), and the end says plainly anything
-  left to do by hand.
+  left to do by hand. *Schedule update…* has it start by itself at a day and time you choose (the
+  next night at 03:00, to begin with), with the same choices about restarts and VMs that can't
+  move; the dialog then says for when, with *Change* and *Cancel it*. The app starts it, as
+  XenServer only installs updates when told to: leave it open on a computer that's on (it's kept
+  from going to sleep till then, unless you untick that; closing the app within a day of it asks
+  first). It installs what's waiting at that time. If it can't start within half an hour (the app
+  closed, the pool not answering…), it doesn't start late: *Updates* says why, and nothing changed.
 - **Rolling Pool Upgrade** — a pool's *Rolling Pool Upgrade…* (in its Actions, or the link at the
   foot of *Updates*) takes every server to a new major version of XenServer (8.4 to 9, say), one at
   a time, the coordinator first, as XenCenter's does. Two ways: *by itself*, from the new version's

@@ -3,6 +3,7 @@
 //! an update needs restarted is emptied first (its VMs moved to the others), restarted, and back
 //! before the next. VMs that can't move (on its own storage…) are never shut down unless asked:
 //! the update stops before that server instead, checked for every server before anything starts.
+//! It starts when told to, or at a day and time chosen here (update_schedule.rs).
 
 use crate::app::{dialog_button, dialog_buttons, dialog_window, Look};
 use crate::conn::{Connection, Said, Trace};
@@ -10,6 +11,7 @@ use crate::newvm::{alert, transcript};
 use crate::icons::paint_glyph;
 use crate::model::*;
 use crate::theme::Pal;
+use crate::update_schedule::{Form, Scheduled};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Rect, Rounding, Sense, Ui};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -566,9 +568,18 @@ pub struct PoolView {
     pub checking: bool,
     pub check_error: Option<String>,
     pub run: Option<Arc<UpdateRun>>,
+    /// Its update to come at a day and time of its own, or that didn't start then.
+    pub schedule: Option<Scheduled>,
+    /// Its time has come: what it's waiting for.
+    pub waiting: Option<String>,
 }
 
 impl PoolView {
+    /// Whether its update is to come at a time of its own (one that didn't start then isn't).
+    pub fn to_come(&self) -> bool {
+        self.schedule.as_ref().map_or(false, |x| x.missed.is_none())
+    }
+
     /// What installing would do now (None when there's nothing to: no list, nothing lacking and
     /// no server to restart).
     /// The running VMs that can't move off a server that restarts ("Mail Relay (on demo-host-02)"),
@@ -604,6 +615,11 @@ pub enum PoolUpdateAction {
     /// Read its list again (after it failed).
     Reread,
     Install(Plan),
+    /// Install them at a time of its own (instead of the one it had): when, whether servers restart,
+    /// what becomes of the VMs that can't move, whether this computer is kept awake.
+    Schedule { at: i64, restart: bool, stuck: Stuck, awake: bool },
+    /// Forget the one it had.
+    Unschedule,
     /// Open its Rolling Pool Upgrade, to a new version.
     Upgrade,
 }
@@ -613,13 +629,22 @@ pub struct PoolUpdateDialog {
     /// Restart the servers that need it; shut down the VMs that can't move off them (else stop).
     restart: bool,
     stuck: Stuck,
+    /// The day and time being chosen, in place of the lists.
+    form: Option<Form>,
     /// When the update's calls were last copied.
     copied: Option<Instant>,
 }
 
 impl PoolUpdateDialog {
-    pub fn new(sid: u32) -> PoolUpdateDialog {
-        PoolUpdateDialog { sid, restart: true, stuck: Stuck::Keep, copied: None }
+    /// (With the pool's update to come, if any: its choices are the ones shown.)
+    pub fn new(sid: u32, schedule: Option<&Scheduled>) -> PoolUpdateDialog {
+        PoolUpdateDialog { sid, restart: schedule.map_or(true, |x| x.restart), stuck: schedule.map_or(Stuck::Keep, |x| x.stuck), form: None, copied: None }
+    }
+
+    /// With the day and time being chosen (a check's screenshot).
+    pub fn scheduling(mut self) -> PoolUpdateDialog {
+        self.form = Some(Form::new(None, now()));
+        self
     }
 
     pub fn ui(&mut self, ctx: &egui::Context, pal: &Pal, v: &PoolView) -> PoolUpdateAction {
@@ -654,7 +679,7 @@ impl PoolUpdateDialog {
                 ui.label(egui::RichText::new("XCP-ng pools update through their own tools (yum on each server, or Xen Orchestra), not from here yet.").color(pal.ink_soft));
             } else if v.channel.is_none() {
                 ui.label(egui::RichText::new("This pool has no update channel. Set one up in XenCenter (Pool → Configure Updates) or with xe repository-introduce, then come back here.").color(pal.ink_soft));
-            } else {
+            } else if self.form.is_none() {
                 ui.horizontal(|ui| {
                     let channel = v.channel.clone().unwrap_or_default();
                     let how = if v.bundle { format!("Update channel: {} (an offline bundle, uploaded with XenCenter)", channel) } else { format!("Update channel: {}", channel) };
@@ -672,13 +697,29 @@ impl PoolUpdateDialog {
                     alert(ui, pal, false, "Couldn't fetch from the channel.", e, None);
                 }
             }
+            // (nothing to choose a time for any more: installed meanwhile, or by hand)
+            let ready = v.run.is_none() && v.channel.is_some() && !v.xcp;
+            let nothing = matches!(v.found, Some(Ok(_))) && v.plan(self.restart, self.stuck).is_none();
+            if !ready || nothing {
+                self.form = None;
+            }
+            if let (Some(x), None, true) = (&v.schedule, &self.form, ready) {
+                self.scheduled(ui, pal, v, x, &mut action);
+            }
             ui.add_space(4.0);
-            match &v.run {
-                Some(run) => steps(ui, pal, run, &mut self.copied, "Updating"),
-                None => self.lists(ui, pal, v, &mut action),
+            match (&v.run, &mut self.form) {
+                (Some(run), _) => steps(ui, pal, run, &mut self.copied, "Updating"),
+                (None, None) => self.lists(ui, pal, v, &mut action),
+                (None, Some(f)) => {
+                    head(ui, pal, "When to install them");
+                    f.when_row(ui, pal, now());
+                    f.computer(ui, pal);
+                    ui.add_space(4.0);
+                    self.restarts(ui, pal, v);
+                }
             }
             // (a new version isn't an update: the other way)
-            if v.run.is_none() && !v.xcp {
+            if v.run.is_none() && !v.xcp && self.form.is_none() {
                 ui.add_space(2.0);
                 let link = ui.link(egui::RichText::new("A new version of XenServer (8.4 to 9, say)? Rolling Pool Upgrade  ›").size(12.5).color(pal.link));
                 if link.on_hover_text("Reinstalls each server with the new version, one at a time, its VMs moved to the others meanwhile").clicked() {
@@ -686,19 +727,41 @@ impl PoolUpdateDialog {
                 }
             }
             ui.add_space(6.0);
+            let mut back = false;
+            // (Esc shuts an open list of days or hours first)
+            let listing = self.form.as_ref().map_or(false, |f| f.listing);
             dialog_buttons(ui, |ui| {
                 let plan = v.plan(self.restart, self.stuck);
                 let off: Vec<&str> = v.hosts.iter().filter(|h| !h.2).map(|h| h.1.as_str()).collect();
-                if v.run.is_none() && v.channel.is_some() && !v.xcp {
+                let blocked = self.restart && self.stuck == Stuck::Keep && !v.stuck_now().is_empty();
+                if let Some(f) = &self.form {
+                    // (a server that's off now may be on by then: checked again as it starts)
+                    let can = f.ahead(now()) && !blocked;
+                    let resp = ui.add_enabled_ui(can, |ui| dialog_button(ui, pal, "clock", "Schedule update", Look::Primary, can));
+                    if resp.inner {
+                        action = PoolUpdateAction::Schedule { at: f.at(), restart: self.restart, stuck: self.stuck, awake: f.awake };
+                    }
+                    if blocked {
+                        resp.response.on_disabled_hover_text("Some VMs can't move off their server: see above");
+                    } else if !can {
+                        resp.response.on_disabled_hover_text("That time has already passed");
+                    }
+                    if dialog_button(ui, pal, "back", "Back", Look::Plain, true) || (!listing && ui.input(|i| i.key_pressed(egui::Key::Escape))) {
+                        back = true;
+                    }
+                    return;
+                }
+                // (one to come already: changed, or cancelled, where it's said)
+                if ready && !v.to_come() {
                     let n = plan.as_ref().map_or(0, |p| p.hosts.iter().map(|h| h.updates).max().unwrap_or(0));
                     let what = match (&plan, n) {
                         (None, _) => "Install".to_string(),
                         (Some(_), 0) => "Restart servers".to_string(),
                         (Some(_), n) => format!("Install {} update{}", n, if n == 1 { "" } else { "s" }),
                     };
-                    let blocked = self.restart && self.stuck == Stuck::Keep && !v.stuck_now().is_empty();
                     let can = plan.is_some() && off.is_empty() && !v.checking && !blocked;
                     let resp = ui.add_enabled_ui(can, |ui| dialog_button(ui, pal, "download", &what, Look::Primary, can));
+                    let some = plan.is_some();
                     if resp.inner {
                         if let Some(p) = plan {
                             action = PoolUpdateAction::Install(p);
@@ -709,14 +772,65 @@ impl PoolUpdateDialog {
                     } else if blocked {
                         resp.response.on_disabled_hover_text("Some VMs can't move off their server: see above");
                     }
+                    if some && dialog_button(ui, pal, "clock", "Schedule update…", Look::Plain, true) {
+                        self.form = Some(Form::new(v.schedule.as_ref(), now()));
+                    }
                 }
                 let close = if running { "Close (it carries on)" } else { "Close" };
                 if dialog_button(ui, pal, "close", close, Look::Plain, true) || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     action = PoolUpdateAction::Close;
                 }
             });
+            if back || matches!(action, PoolUpdateAction::Schedule { .. }) {
+                self.form = None;
+            }
         });
         action
+    }
+
+    /// The pool's update to come: when, and changing or cancelling it. One whose time passed
+    /// without it: why.
+    fn scheduled(&mut self, ui: &mut Ui, pal: &Pal, v: &PoolView, x: &Scheduled, action: &mut PoolUpdateAction) {
+        let when = crate::update_schedule::when(x.at, now());
+        if let Some(why) = &x.missed {
+            if alert(ui, pal, false, &format!("The update scheduled for {} didn't start.", when), &format!("{}. Nothing was changed.", sentence(why)), Some(("close", "Dismiss"))) {
+                *action = PoolUpdateAction::Unschedule;
+            }
+            return;
+        }
+        egui::Frame::none().fill(pal.surface).stroke(egui::Stroke::new(1.0_f32, pal.border)).rounding(Rounding::same(8.0)).inner_margin(egui::Margin::symmetric(10.0, 7.0)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                paint_glyph(ui.painter(), r, "clock", pal.blue);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(egui::RichText::new(format!("Scheduled for {}", when)).color(pal.ink));
+                    let how = match (x.restart, x.stuck) {
+                        (false, _) => "Servers aren't restarted.",
+                        (true, Stuck::Keep) => "Servers restart if they need it. If a VM can't move, nothing is updated.",
+                        (true, Stuck::Carry) => "Servers restart if they need it. VMs that can't move go with their disks.",
+                        (true, Stuck::ShutDown) => "Servers restart if they need it. VMs that can't move shut down meanwhile.",
+                    };
+                    let more = match &v.waiting {
+                        Some(why) => format!("It hasn't started yet: {}.", why),
+                        None => "Leave this app open on this computer: it starts the update.".into(),
+                    };
+                    for text in [how, more.as_str()] {
+                        ui.label(egui::RichText::new(text).size(12.0).color(pal.ink_faint));
+                    }
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 14.0;
+                    if ui.link(egui::RichText::new("Cancel it").size(13.0).color(pal.link)).clicked() {
+                        *action = PoolUpdateAction::Unschedule;
+                    }
+                    if ui.link(egui::RichText::new("Change").size(13.0).color(pal.link)).clicked() {
+                        (self.restart, self.stuck) = (x.restart, x.stuck);
+                        self.form = Some(Form::new(Some(x), now()));
+                    }
+                });
+            });
+        });
     }
 
     /// The updates waiting, then each server's, then whether to restart them.
@@ -759,7 +873,7 @@ impl PoolUpdateDialog {
         } else {
             head(ui, pal, &format!("{} update{}", wanted.len(), if wanted.len() == 1 { "" } else { "s" }));
             egui::Frame::none().fill(pal.surface).stroke(egui::Stroke::new(1.0_f32, pal.border)).rounding(Rounding::same(8.0)).show(ui, |ui| {
-                egui::ScrollArea::vertical().id_salt("updates").max_height(200.0).auto_shrink([false, true]).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("updates").max_height(if v.schedule.is_some() { 150.0 } else { 200.0 }).auto_shrink([false, true]).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     for (i, u) in wanted.iter().enumerate() {
                         update_row(ui, pal, u, i + 1 == wanted.len());
@@ -788,6 +902,15 @@ impl PoolUpdateDialog {
             });
         });
         ui.add_space(4.0);
+        if !v.to_come() {
+            self.restarts(ui, pal, v);
+        }
+    }
+
+    /// Whether the servers that need it restart, and what becomes of the VMs that can't move off
+    /// them then (nothing, when none needs it).
+    fn restarts(&mut self, ui: &mut Ui, pal: &Pal, v: &PoolView) {
+        let Some(Ok(found)) = &v.found else { return };
         let needs = found.hosts.iter().any(|h| h.needs_restart()) || v.hosts.iter().any(|h| h.3);
         if needs {
             crate::app::tick(ui, pal, &mut self.restart, "Restart the servers that need it, one at a time, the coordinator first");

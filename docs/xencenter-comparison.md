@@ -28,6 +28,7 @@ Spotted a mistake? [Open an issue](https://github.com/jpaferreira-git/simple-vm-
 | Connect to a pool (its other servers lead to the coordinator) | ✅ | ✅ |
 | Overview: servers, VMs, load, capacity, license | ✅ | ✅ |
 | Install updates, server by server | ✅ | ✅ |
+| Schedule them for a day and time | ✅ | ❌ |
 | Change every server's root password | ✅ | ✅ |
 | Server status report, for support | ✅ | ✅ |
 | Create a pool; add or remove a server | ❌ | ✅ |
