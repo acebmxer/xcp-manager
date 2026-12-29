@@ -15,6 +15,7 @@ use crate::newsr::{Guest, StorageAction, StorageDialog};
 use crate::newvm::{NewVmAction, NewVmDialog};
 use crate::movevm::{migrate_to, MoveAction, MoveDialog, MoveManyAction, MoveManyDialog};
 use crate::pool_update::{PlanSr, PlanVm, PoolUpdateAction, PoolUpdateDialog, PoolView, UpdateRun};
+use crate::update_schedule::{self, Scheduled, Turn};
 use crate::pool_upgrade::{UpHost, UpgradeAction, UpgradeDialog, UpgradeRun, UpgradeView};
 use crate::upload::{UploadAction, UploadDialog};
 use crate::xva::{ExportAction, ExportDialog, ExportManyAction, ExportManyDialog, Exported};
@@ -659,8 +660,9 @@ enum Dialog {
     /// server with its answers; when the Copy button was last used.
     LogDetail { index: usize, copied: Option<Instant> },
     /// Closing the app while jobs would be left half done: each one's line and what's left; the
-    /// dialog that was open, back if the app stays open.
-    ConfirmClose { items: Vec<(String, String)>, back: Box<Dialog> },
+    /// dialog that was open, back if the app stays open. Also while an update scheduled for soon
+    /// needs it open (`soon`: each one's line and why).
+    ConfirmClose { items: Vec<(String, String)>, soon: Vec<(String, String)>, back: Box<Dialog> },
     /// A server's tools (see tools.rs): Back Up or Restore From Backup, the Server Status
     /// Report, a pool's Change Root Password.
     Backup(Box<crate::hosttools::BackupDialog>),
@@ -1029,6 +1031,16 @@ pub struct App {
     pool_syncing: HashSet<u32>,
     pool_sync_error: HashMap<u32, String>,
     pool_runs: HashMap<u32, Arc<UpdateRun>>,
+    /// Updates to come at a day and time of their own (update_schedule.rs); of those whose time
+    /// has come, when that was first seen and what they're waiting for (by server).
+    update_schedules: Vec<Scheduled>,
+    updates_due: HashMap<String, (i64, String)>,
+    /// The pool whose update started by itself, or didn't: shown once no other dialog is open.
+    show_scheduled: Option<u32>,
+    /// Scheduled updates' runs not seen yet since they ended.
+    unseen_runs: HashSet<u32>,
+    /// Keeps the computer awake for them.
+    awake: Option<crate::awake::Awake>,
     /// Rolling Pool Upgrades under way (or ended, till their dialog's opened again), and the last
     /// question one asked that its dialog showed.
     pool_upgrades: HashMap<u32, Arc<UpgradeRun>>,
@@ -1181,6 +1193,11 @@ impl App {
             pool_syncing: HashSet::new(),
             pool_sync_error: HashMap::new(),
             pool_runs: HashMap::new(),
+            update_schedules: if shot { vec![] } else { update_schedule::load() },
+            updates_due: HashMap::new(),
+            show_scheduled: None,
+            unseen_runs: HashSet::new(),
+            awake: None,
             pool_upgrades: HashMap::new(),
             upgrade_asked: None,
             host_enabling: HashSet::new(),
@@ -2104,7 +2121,121 @@ impl App {
             checking: self.pool_syncing.contains(&sid),
             check_error: self.pool_sync_error.get(&sid).cloned(),
             run: self.pool_runs.get(&sid).cloned(),
+            schedule: self.schedule_of(sid).cloned(),
+            waiting: s.and_then(|s| self.updates_due.get(&s.conn.hostname().to_lowercase())).map(|w| w.1.clone()),
         }
+    }
+
+    /// A pool's update to come at a day and time of its own (or that didn't start then).
+    fn schedule_of(&self, sid: u32) -> Option<&Scheduled> {
+        let host = self.server(sid)?.conn.hostname();
+        self.update_schedules.iter().find(|x| x.is_for(&host))
+    }
+
+    /// Sets a server's update to come, or forgets it (None). The demo's is only for this session.
+    fn set_schedule(&mut self, host: &str, to: Option<Scheduled>) {
+        self.update_schedules.retain(|x| !x.is_for(host));
+        self.update_schedules.extend(to);
+        self.updates_due.remove(&host.to_lowercase());
+        if self.shot_path.is_some() {
+            return;
+        }
+        let demo: Vec<String> = self.servers.iter().filter(|s| s.conn.is_demo()).map(|s| s.conn.hostname()).collect();
+        let kept: Vec<Scheduled> = self.update_schedules.iter().filter(|x| !demo.iter().any(|h| x.is_for(h))).cloned().collect();
+        if let Err(e) = update_schedule::save(&kept) {
+            eprintln!("Couldn't keep the scheduled updates: {}", e);
+            if matches!(self.dialog, Dialog::None | Dialog::PoolUpdate(_)) {
+                self.dialog = Dialog::Message { title: "Schedule Update".into(), text: format!("The change couldn't be written to this computer's settings, so it's lost if the app closes.\n\n{}", e) };
+            }
+        }
+    }
+
+    /// Schedules a pool's update, as chosen in its Updates dialog.
+    fn schedule_update(&mut self, sid: u32, x: Scheduled) {
+        let Some(server) = self.server(sid).map(|s| s.name()) else { return };
+        let text = format!("Scheduled {}'s update for {}", server, update_schedule::when(x.at, unix_now()));
+        self.add_log(sid, &server, None, &server, &text, "Done");
+        self.set_schedule(&x.host.clone(), Some(x));
+    }
+
+    /// Starts the updates whose time has come, each once its pool is connected and its list has
+    /// been read since; one that can't start in time is given up on, and says why. And keeps the
+    /// computer awake for them (and while any pool's being updated).
+    fn run_schedules(&mut self, ctx: &egui::Context) {
+        let now = unix_now();
+        // (as the app starts: once the saved servers are being connected to)
+        let ready = self.keychain.is_some();
+        let due: Vec<Scheduled> = self.update_schedules.iter().filter(|x| ready && x.within(0, now)).cloned().collect();
+        for x in due {
+            let key = x.host.to_lowercase();
+            let (since, why) = self.updates_due.entry(key.clone()).or_insert_with(|| (now, "the app was closed, or this computer was asleep".into())).clone();
+            let sid = self.servers.iter().find(|s| x.is_for(&s.conn.hostname())).map(|s| s.id);
+            if update_schedule::turn(x.at, since, now) == Turn::Missed {
+                let server = sid.and_then(|sid| self.server(sid)).map_or(x.host.clone(), |s| s.name());
+                self.notice(sid.unwrap_or_default(), &server, None, &server, &format!("{}'s update, scheduled for {}, didn't start: {}", server, update_schedule::when(x.at, now), why), "Failed");
+                self.set_schedule(&x.host.clone(), Some(Scheduled { missed: Some(why), ..x }));
+                self.show_scheduled = sid;
+                continue;
+            }
+            match self.start_scheduled(&x, sid, since, ctx) {
+                Ok(()) => self.set_schedule(&x.host, None),
+                Err(why) => {
+                    self.updates_due.insert(key, (since, why));
+                    crate::shown::repaint_after(ctx, Duration::from_secs(2));
+                }
+            }
+        }
+        // (its steps, or why it didn't start, in the Updates dialog: seen without looking for it)
+        if let Some(sid) = self.show_scheduled.filter(|_| matches!(self.dialog, Dialog::None) && self.console.is_none()) {
+            if self.server(sid).map_or(true, |s| s.data.is_some()) {
+                self.show_scheduled = None;
+                if self.server(sid).is_some() {
+                    self.dialog = Dialog::PoolUpdate(Box::new(PoolUpdateDialog::new(sid, self.schedule_of(sid))));
+                }
+            }
+        }
+        let updating = self.pool_runs.values().any(|r| r.ended().is_none());
+        let stay = updating || self.update_schedules.iter().any(|x| x.awake && x.missed.is_none());
+        if stay != self.awake.is_some() && self.shot_path.is_none() {
+            self.awake = stay.then(|| crate::awake::Awake::new(if updating { "A pool is being updated" } else { "A pool's update is scheduled" }));
+        }
+    }
+
+    /// Starts an update whose time has come (`since`: when that was first seen), or says what it's
+    /// waiting for.
+    fn start_scheduled(&mut self, x: &Scheduled, sid: Option<u32>, since: i64, ctx: &egui::Context) -> Result<(), String> {
+        let sid = sid.ok_or("the app wasn't connected to the pool")?;
+        let s = self.server(sid).filter(|s| s.state == ConnState::Connected).ok_or("the pool didn't answer")?;
+        let (server, d) = (s.name(), s.data.as_ref().ok_or("the pool didn't answer")?);
+        if d.update_channel.is_none() || d.last_update_sync.is_none() {
+            return Err("the pool has no updates fetched from its channel".into());
+        }
+        if self.pool_syncing.contains(&sid) {
+            return Err("the pool was still fetching updates from its channel".into());
+        }
+        if self.pool_runs.get(&sid).map_or(false, |r| r.ended().is_none()) || self.pool_upgrades.get(&sid).map_or(false, |r| r.steps.ended().is_none()) {
+            return Err("another update of the pool was under way".into());
+        }
+        // its list as it is now: one read before is read again (see poll_pool_updates); one that
+        // couldn't be read, again a minute later
+        let read = self.pool_updates.get(&sid).map(|(t, r)| (t.elapsed(), r.as_ref().err().cloned()));
+        match read {
+            Some((ago, None)) if (ago.as_secs() as i64) <= unix_now() - since => {}
+            Some((ago, Some(e))) if ago < Duration::from_secs(60) => return Err(format!("its updates couldn't be read ({})", e)),
+            _ => {
+                self.pool_updates.remove(&sid);
+                return Err("its updates were still being read".into());
+            }
+        }
+        match self.pool_view(sid).plan(x.restart, x.stuck) {
+            Some(plan) => {
+                self.unseen_runs.insert(sid);
+                self.update_pool(sid, plan, ctx);
+            }
+            None => self.notice(sid, &server, None, &server, &format!("{}'s scheduled update had nothing to install: every server is up to date", server), "Done"),
+        }
+        self.show_scheduled = Some(sid);
+        Ok(())
     }
 
     /// Fetches a pool's latest updates from its channel, in the background.
@@ -2985,6 +3116,19 @@ impl App {
         out
     }
 
+    /// The updates to come within a day, which closing the app would keep from starting.
+    fn needed_soon(&self) -> Vec<(String, String)> {
+        let now = unix_now();
+        self.update_schedules
+            .iter()
+            .filter(|x| x.within(86_400, now))
+            .map(|x| {
+                let server = self.servers.iter().find(|s| x.is_for(&s.conn.hostname())).map_or(x.host.clone(), |s| s.name());
+                (format!("{}'s update is scheduled for {}.", server, update_schedule::when(x.at, now)), "It starts only if the app is open then.".to_string())
+            })
+            .collect()
+    }
+
     /// Something worth seeing under Activities that wasn't a job (a server gone, or back).
     fn notice(&mut self, sid: u32, server: &str, obj_ref: Option<&str>, obj: &str, text: &str, status: &str) {
         let i = self.add_log(sid, server, obj_ref, obj, text, status);
@@ -3160,6 +3304,11 @@ impl App {
         let mut wait = if hidden { crate::shown::HIDDEN_TICK } else { LOOK_EVERY };
         if let Some(d) = due {
             wait = wait.min(d);
+        }
+        // (an update to come; one whose time has come asks for its own looks)
+        let clock = unix_now();
+        if let Some(at) = self.update_schedules.iter().filter(|x| x.missed.is_none() && x.at > clock).map(|x| x.at).min() {
+            wait = wait.min(Duration::from_secs((at - clock) as u64));
         }
         // frames that can't be drawn (the screen off): looked at again once they'd have stopped
         if let Some(d) = crate::gpu::cant_draw_for() {
@@ -4492,7 +4641,7 @@ impl App {
                     if shot && is_demo {
                         match self.shot_show.as_str() {
                             "home" | "iso-library" | "vm-storage" | "new-storage" | "new-storage-inside" | "new-storage-error" => self.select("root".into()),
-                            "storage" | "pool" | "pool-details" | "pool-updates" | "pool-updating" | "pool-update-stopped" | "pool-upgrade" | "pool-upgrade-checked" | "pool-upgrade-blocked" | "pool-upgrading" | "pool-upgrade-by-hand" | "status-report" | "root-password" | "pool-actions" | "helper" | "license" | "license-renewed" | "license-changed" | "license-details" | "license-change" => self.select(format!("srv:{}", id)),
+                            "storage" | "pool" | "pool-details" | "pool-updates" | "pool-updating" | "pool-update-stopped" | "pool-update-schedule" | "pool-update-scheduled" | "pool-update-missed" | "pool-upgrade" | "pool-upgrade-checked" | "pool-upgrade-blocked" | "pool-upgrading" | "pool-upgrade-by-hand" | "status-report" | "root-password" | "pool-actions" | "helper" | "license" | "license-renewed" | "license-changed" | "license-details" | "license-change" => self.select(format!("srv:{}", id)),
                             "isos" | "iso-disconnect" | "iso-delete" | "iso-describe" | "iso-upload" | "iso-upload-choose" | "iso-upload-web" | "iso-upload-done" | "sr-unmounted" | "sr-detached" | "sr-auto-repair" | "sr-repair-failed" => self.select(format!("sr:{}:sr-iso", id)),
                             "search" | "logs" => self.select("root".into()),
                             "host-down" => self.select(format!("host:{}:host-b", id)),
@@ -5204,11 +5353,12 @@ impl App {
                 Intent::PoolUpdates(sid) => {
                     let pools: Vec<u32> = self.servers.iter().filter(|s| s.data.is_some()).map(|s| s.id).collect();
                     if let Some(sid) = sid.or(sel.sid).filter(|id| pools.contains(id)).or(pools.first().copied()) {
-                        // an update that ended is behind it: the list again
-                        if self.pool_runs.get(&sid).map_or(false, |r| r.ended().is_some()) {
+                        // an update that ended is behind it: the list again (a scheduled one's shown
+                        // once first: it ran by itself)
+                        if self.pool_runs.get(&sid).map_or(false, |r| r.ended().is_some()) && !self.unseen_runs.remove(&sid) {
                             self.pool_runs.remove(&sid);
                         }
-                        self.dialog = Dialog::PoolUpdate(Box::new(PoolUpdateDialog::new(sid)));
+                        self.dialog = Dialog::PoolUpdate(Box::new(PoolUpdateDialog::new(sid, self.schedule_of(sid))));
                     }
                 }
                 Intent::PoolUpgrade(sid) => {
@@ -9556,19 +9706,23 @@ impl App {
                     });
                 });
             }
-            Dialog::ConfirmClose { items, .. } => {
+            Dialog::ConfirmClose { items, soon, .. } => {
                 dialog_window(ctx, "Close Simple VM Manager?").show(ctx, |ui| {
                     ui.set_width(480.0);
                     ui.spacing_mut().item_spacing.y = 8.0;
-                    let intro = if items.len() == 1 { "This stops halfway if the app closes now:" } else { "These stop halfway if the app closes now:" };
-                    ui.add(egui::Label::new(intro).wrap());
+                    if !items.is_empty() {
+                        let intro = if items.len() == 1 { "This stops halfway if the app closes now:" } else { "These stop halfway if the app closes now:" };
+                        ui.add(egui::Label::new(intro).wrap());
+                    }
                     egui::ScrollArea::vertical().max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 8.0;
-                        for (what, left) in items.iter() {
+                        for (what, left) in items.iter().chain(soon.iter()) {
                             crate::newvm::alert(ui, &pal, false, what, left, None);
                         }
                     });
-                    ui.add(egui::Label::new(egui::RichText::new("Anything else under way goes on on the servers by itself.").size(12.5).color(pal.ink_soft)).wrap());
+                    if !items.is_empty() {
+                        ui.add(egui::Label::new(egui::RichText::new("Anything else under way goes on on the servers by itself.").size(12.5).color(pal.ink_soft)).wrap());
+                    }
                     ui.add_space(4.0);
                     dialog_buttons(ui, |ui| {
                         if dialog_button(ui, &pal, "close", "Close anyway", Look::Danger, true) {
@@ -10612,8 +10766,16 @@ impl App {
         }
         match pool_action {
             PoolUpdateAction::None => {}
-            PoolUpdateAction::Close => close = true,
-            PoolUpdateAction::Pick(sid) => self.dialog = Dialog::PoolUpdate(Box::new(PoolUpdateDialog::new(sid))),
+            PoolUpdateAction::Close => {
+                close = true;
+                if let Dialog::PoolUpdate(d) = &self.dialog {
+                    let sid = d.sid;
+                    if self.pool_runs.get(&sid).map_or(false, |r| r.ended().is_some()) {
+                        self.unseen_runs.remove(&sid);
+                    }
+                }
+            }
+            PoolUpdateAction::Pick(sid) => self.dialog = Dialog::PoolUpdate(Box::new(PoolUpdateDialog::new(sid, self.schedule_of(sid)))),
             PoolUpdateAction::Reread => {
                 if let Dialog::PoolUpdate(d) = &self.dialog {
                     let sid = d.sid;
@@ -10629,7 +10791,32 @@ impl App {
             PoolUpdateAction::Install(plan) => {
                 if let Dialog::PoolUpdate(d) = &self.dialog {
                     let sid = d.sid;
+                    // (done by hand: not again at its time)
+                    if let Some(host) = self.schedule_of(sid).map(|x| x.host.clone()) {
+                        self.set_schedule(&host, None);
+                    }
+                    self.unseen_runs.remove(&sid);
                     self.update_pool(sid, plan, ctx);
+                }
+            }
+            PoolUpdateAction::Schedule { at, restart, stuck, awake } => {
+                if let Dialog::PoolUpdate(d) = &self.dialog {
+                    let sid = d.sid;
+                    if let Some(host) = self.server(sid).map(|s| s.conn.hostname()) {
+                        self.schedule_update(sid, Scheduled { host, at, restart, stuck, awake, missed: None });
+                    }
+                }
+            }
+            PoolUpdateAction::Unschedule => {
+                if let Dialog::PoolUpdate(d) = &self.dialog {
+                    let sid = d.sid;
+                    if let Some(x) = self.schedule_of(sid).cloned() {
+                        if x.missed.is_none() {
+                            let server = self.server(sid).map(|s| s.name()).unwrap_or_default();
+                            self.add_log(sid, &server, None, &server, &format!("Cancelled {}'s update scheduled for {}", server, update_schedule::when(x.at, unix_now())), "Done");
+                        }
+                        self.set_schedule(&x.host, None);
+                    }
                 }
             }
             PoolUpdateAction::Upgrade => {
@@ -11011,6 +11198,7 @@ impl eframe::App for App {
         }
         self.was_hidden = hidden;
         self.tick(ctx);
+        self.run_schedules(ctx);
         self.poll_pool_updates(ctx);
         self.poll_messages(ctx);
         self.note_app_alerts();
@@ -11050,14 +11238,14 @@ impl eframe::App for App {
         // closing while a job would be left half done (an upload, a VM being made, a pool's
         // update…): asked first; what's one task on the server goes on by itself, unasked
         if !self.closing && self.shot_path.is_none() && ctx.input(|i| i.viewport().close_requested()) {
-            let items = self.halfway();
-            if !items.is_empty() {
+            let (items, soon) = (self.halfway(), self.needed_soon());
+            if !items.is_empty() || !soon.is_empty() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 let back = match std::mem::replace(&mut self.dialog, Dialog::None) {
                     Dialog::ConfirmClose { back, .. } => back,
                     other => Box::new(other),
                 };
-                self.dialog = Dialog::ConfirmClose { items, back };
+                self.dialog = Dialog::ConfirmClose { items, soon, back };
             }
         }
         // --show add-server | confirm | about: a check's screenshot with that dialog open.
@@ -11226,6 +11414,16 @@ impl eframe::App for App {
                     self.details_search = "memory".into();
                 }
                 "pool-updates" | "pool-updating" | "pool-update-stopped" => out.push(Intent::PoolUpdates(sel.sid)),
+                // its update being scheduled, scheduled, and one that didn't start
+                "pool-update-schedule" => self.dialog = Dialog::PoolUpdate(Box::new(PoolUpdateDialog::new(sel.sid.unwrap_or_default(), None).scheduling())),
+                "pool-update-scheduled" | "pool-update-missed" => {
+                    if let Some((sid, host)) = sel.sid.and_then(|sid| self.server(sid)).map(|s| (s.id, s.conn.hostname())) {
+                        let missed = (self.shot_show == "pool-update-missed").then(|| "the app was closed, or this computer was asleep".to_string());
+                        let at = unix_now() + if missed.is_some() { -5 * 3600 } else { 16 * 3600 };
+                        self.set_schedule(&host, Some(Scheduled { host: host.clone(), at: at - at.rem_euclid(3600), restart: true, stuck: crate::pool_update::Stuck::Carry, awake: true, missed }));
+                        out.push(Intent::PoolUpdates(Some(sid)));
+                    }
+                }
                 // Rolling Pool Upgrade: the address typed; checked (a VM that can't move stopping it,
                 // or to be shut down for it); under way by itself; by hand, waiting on its question
                 "pool-upgrade" | "pool-upgrade-checked" | "pool-upgrade-blocked" | "pool-upgrading" | "pool-upgrade-by-hand" => {
@@ -11349,7 +11547,7 @@ impl eframe::App for App {
                         }
                         self.revert(sid, "vm-web-snap-2".into(), false, ctx);
                         let items = self.halfway();
-                        self.dialog = Dialog::ConfirmClose { items, back: Box::new(Dialog::None) };
+                        self.dialog = Dialog::ConfirmClose { items, soon: self.needed_soon(), back: Box::new(Dialog::None) };
                     }
                 }
                 "activities-moving" => {
@@ -13134,7 +13332,7 @@ fn snapshot_problem(e: &ApiError) -> String {
 /// where its time zone can't be had.
 fn clock_text() -> String {
     let now = unix_now();
-    fmt_clock(now, local_offset(now), !cfg!(unix))
+    fmt_clock(now, local_offset(now), !LOCAL_TIME)
 }
 
 /// The box a VM's name is typed in, in the header: room for the name and some more.

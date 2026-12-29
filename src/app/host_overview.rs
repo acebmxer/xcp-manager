@@ -461,6 +461,10 @@ impl App {
         if let Some((text, st)) = this.pool_update_status(s.id) {
             let (short, when) = text.split_once("  ·  ").map_or((text.clone(), String::new()), |(a, b)| (a.to_string(), b.to_string()));
             let tip = if when.is_empty() { "Click to see them".to_string() } else { format!("{}{}; click to see them", when[..1].to_uppercase(), &when[1..]) };
+            let tip = match this.schedule_of(s.id).filter(|x| x.missed.is_none()) {
+                Some(x) => format!("Scheduled for {}\n{}", crate::update_schedule::when(x.at, now), tip),
+                None => tip,
+            };
             line.push(Fact { dot: Some(tone(st)), link: true, tip, ..Fact::new("Updates", short) });
         }
 
