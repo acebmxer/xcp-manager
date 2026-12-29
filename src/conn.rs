@@ -287,6 +287,12 @@ fn note(text: impl Into<String>) {
     }
 }
 
+/// Whether a VM wasn't started because it runs already (VM_BAD_POWER_STATE: the VM, the state it
+/// had to be in, the one it's in).
+fn started_already(e: &ApiError) -> bool {
+    e.code == "VM_BAD_POWER_STATE" && e.details.len() == 3 && e.details[2].eq_ignore_ascii_case("running")
+}
+
 /// Minutes and seconds, "4 min 12 s".
 fn took_text(d: Duration) -> String {
     let s = d.as_secs();
@@ -584,8 +590,9 @@ pub trait Connection: Send + Sync {
     /// it fails before anything when there are any), the rest moved to the other servers. The VMs
     /// it stopped, and how many it moved. (Taking VMs again if a step fails.)
     fn empty_host(&self, host_ref: &str, stop: bool) -> Result<(Vec<String>, usize), ApiError>;
-    /// Restarts a server (emptied first) and waits, up to `limit`, till it answers again.
-    fn restart_host_and_wait(&self, host_ref: &str, limit: Duration) -> Result<(), ApiError>;
+    /// Restarts a server (emptied first) and waits till it answers again. Past `limit`, `late`
+    /// says at each look whether to go on waiting.
+    fn restart_host_and_wait(&self, host_ref: &str, limit: Duration, late: &dyn Fn() -> bool) -> Result<(), ApiError>;
     /// Restarts a server's toolstack and waits till it answers again.
     fn restart_toolstack(&self, host_ref: &str) -> Result<(), ApiError>;
     /// The server takes VMs again: asked till it does (one that's just restarted may not at
@@ -617,7 +624,7 @@ pub trait Connection: Send + Sync {
     /// or the one it was set to start from by hand, and waits, up to `limit`, till it answers
     /// again (as `restart_host_and_wait`; the demo pretends it upgraded).
     fn reinstall_host_and_wait(&self, host_ref: &str, limit: Duration) -> Result<(), ApiError> {
-        self.restart_host_and_wait(host_ref, limit)
+        self.restart_host_and_wait(host_ref, limit, &|| false)
     }
     /// Has the pool turn on a server that's off (host.power_on: its coordinator sends it a
     /// Wake-on-LAN signal), set to Wake-on-LAN first when it has no way set. Done once the pool
@@ -644,7 +651,8 @@ pub trait Connection: Send + Sync {
     /// VMs maintenance moved off it come back (live) and those it shut down start on it again.
     /// Those that couldn't, each with why.
     fn exit_maintenance(&self, host_ref: &str, back: bool) -> Result<Vec<String>, ApiError>;
-    /// Starts a VM on a server.
+    /// Starts a VM on a server. One running already is left so, and that's no failure: set to
+    /// start with its server, it may be up before it's asked.
     fn start_vm_on(&self, vm_ref: &str, host_ref: &str) -> Result<(), ApiError>;
     /// Moves a VM (see `MoveVm`). Running, it goes live: to the server (VM.pool_migrate), with its
     /// disks when they change storage (VM.migrate_send), or only its disks (VDI.pool_migrate). Off,
@@ -3871,7 +3879,7 @@ impl Connection for RealConnection {
         self.emptied(host, stop, false).map(|(stopped, moved)| (stopped, moved.len()))
     }
 
-    fn restart_host_and_wait(&self, host: &str, limit: Duration) -> Result<(), ApiError> {
+    fn restart_host_and_wait(&self, host: &str, limit: Duration, late: &dyn Fn() -> bool) -> Result<(), ApiError> {
         let t = 30_000;
         let boot = || self.call("host.get_other_config", vec![json!(host)], t).map(|o| s(&o, "boot_time"));
         let before = boot().unwrap_or_default();
@@ -3883,8 +3891,10 @@ impl Connection for RealConnection {
         note("restarting: it doesn't answer for a few minutes, as expected; waiting for it to come back…");
         let quiet = |m: &str, args: Vec<Value>| self.call_raw(m, args, t);
         let end = began + limit;
-        let mut gone = false;
-        std::thread::sleep(Duration::from_secs(20));
+        let (mut gone, mut overdue) = (false, false);
+        // (a check's pretend server is back at once)
+        let pause = |secs: u64| std::thread::sleep(if cfg!(test) { Duration::from_millis(1) } else { Duration::from_secs(secs) });
+        pause(20);
         loop {
             let live = (|| -> Result<bool, ApiError> {
                 let started = s(&quiet("host.get_other_config", vec![json!(host)])?, "boot_time");
@@ -3899,6 +3909,8 @@ impl Connection for RealConnection {
                     return Ok(());
                 }
                 Ok(false) => gone |= quiet("host.get_metrics", vec![json!(host)]).and_then(|m| quiet("host_metrics.get_live", vec![m])).map_or(true, |l| l.as_bool() == Some(false)),
+                // (given up on, and taken out of the pool)
+                Err(e) if overdue && e.code == "HANDLE_INVALID" => return Err(ApiError::other("it isn't in the pool any more")),
                 Err(_) => gone = true,
             }
             // its two halves: going down (it's still seen live), then starting up again
@@ -3906,9 +3918,16 @@ impl Connection for RealConnection {
                 note(format!("went down after {}; now waiting for it to start up again (its console shows how that goes)", took_text(began.elapsed())));
             }
             if Instant::now() >= end {
-                return Err(ApiError::other(format!("it didn't answer again within {} minutes", limit.as_secs() / 60)));
+                if !late() {
+                    let mins = began.elapsed().max(limit).as_secs() / 60;
+                    return Err(ApiError::other(if mins < 120 { format!("it didn't answer again within {} minutes", mins) } else { format!("it didn't answer again within {} hours", mins / 60) }));
+                }
+                if !overdue {
+                    note(format!("it didn't answer again within {} minutes; still waiting for it", limit.as_secs() / 60));
+                    overdue = true;
+                }
             }
-            std::thread::sleep(Duration::from_secs(15));
+            pause(15);
         }
     }
 
@@ -4091,7 +4110,18 @@ impl Connection for RealConnection {
     }
 
     fn start_vm_on(&self, vm: &str, host: &str) -> Result<(), ApiError> {
-        self.call("VM.start_on", vec![json!(vm), json!(host), json!(false), json!(false)], ACTION_TIMEOUT_MS).map(|_| ())
+        if self.call("VM.get_power_state", vec![json!(vm)], 60_000).map_or(false, |v| val_str(&v) == "Running") {
+            note("it's running already");
+            return Ok(());
+        }
+        match self.call("VM.start_on", vec![json!(vm), json!(host), json!(false), json!(false)], ACTION_TIMEOUT_MS) {
+            // (it started by itself between the two)
+            Err(e) if started_already(&e) => {
+                note("it's running already");
+                Ok(())
+            }
+            r => r.map(|_| ()),
+        }
     }
 
     fn make_default_sr(&self, sr: &str) -> Result<(), ApiError> {
@@ -5408,6 +5438,8 @@ pub struct DemoConnection {
     copies: Mutex<HashMap<String, Instant>>,
     /// The servers made ready to install its pretend new version (Rolling Pool Upgrade).
     upgrade_ready: Mutex<Vec<String>>,
+    /// The servers that take longer than they may to restart (for the checks).
+    pub late: Mutex<Vec<String>>,
 }
 
 /// What was run on the demo's pretend server consoles: (the console's VM, the line), so a server
@@ -5935,7 +5967,7 @@ impl DemoConnection {
         let advice = if helped { demo_advice(&d, 0, "") } else { String::new() };
         let version = if std::env::var("SVM_DEMO_HELPER_OLD").is_ok() { "2.2.0".to_string() } else { crate::helper::LATEST.to_string() };
         let helper = DemoHelper { vm: helped, version, settings: helper_settings, advice, test: None, notes: String::new(), checking: None };
-        DemoConnection { data: Mutex::new(d), helper: Mutex::new(helper), updates: Mutex::new(found), alerts: Mutex::new(alerts), copies: Mutex::new(HashMap::new()), upgrade_ready: Mutex::new(vec![]) }
+        DemoConnection { data: Mutex::new(d), helper: Mutex::new(helper), updates: Mutex::new(found), alerts: Mutex::new(alerts), copies: Mutex::new(HashMap::new()), upgrade_ready: Mutex::new(vec![]), late: Mutex::new(vec![]) }
     }
 
     /// New VM from one of the user's templates: the calls a real server gets, with made-up answers.
@@ -7688,8 +7720,11 @@ impl Connection for DemoConnection {
         Ok(())
     }
     /// A few seconds off, then back with a new start time.
-    fn restart_host_and_wait(&self, host: &str, _limit: Duration) -> Result<(), ApiError> {
+    fn restart_host_and_wait(&self, host: &str, _limit: Duration, late: &dyn Fn() -> bool) -> Result<(), ApiError> {
         said("host.reboot", &[json!(host)]);
+        if self.late.lock().unwrap().iter().any(|h| h == host) && !late() {
+            return Err(ApiError::other("it didn't answer again within 40 minutes"));
+        }
         let set = |live: bool| {
             let mut d = self.data.lock().unwrap();
             if let Some(h) = d.hosts.iter_mut().find(|h| h.rref == host) {
@@ -8222,7 +8257,7 @@ mod tests {
         let power = |c: &DemoConnection, vm: &str| c.data.lock().unwrap().vm(vm).map(|v| (v.power, v.host.clone()));
         let (stopped, moved) = c.empty_host("host-a", true).unwrap();
         assert!(stopped.is_empty() && moved == 2, "{:?} {}", stopped, moved);
-        c.restart_host_and_wait("host-a", Duration::from_secs(60)).unwrap();
+        c.restart_host_and_wait("host-a", Duration::from_secs(60), &|| false).unwrap();
         c.enable_host("host-a").unwrap();
         let (stopped, _) = c.empty_host("host-b", true).unwrap();
         assert_eq!(stopped, vec!["vm-mail".to_string()]);
@@ -8456,6 +8491,70 @@ mod tests {
         crate::pins::trust(&host, &new);
         assert!(c.call("VM.get_uuid", vec![json!("OpaqueRef:vm")], 10_000).is_ok());
         crate::pins::forget("127.0.0.1");
+    }
+
+    #[test]
+    fn a_vm_running_already_is_started() {
+        let c = RealConnection::new("127.0.0.1", "root", "x");
+        // (what it says it is when looked at, and how starting it goes)
+        let starts = |state: &'static str, now: Option<&'static str>| {
+            let asked: Arc<Mutex<Vec<String>>> = Default::default();
+            let a = asked.clone();
+            *c.fake.lock().unwrap() = Some(Arc::new(move |method: &str, args: &[Value]| -> Result<Value, ApiError> {
+                a.lock().unwrap().push(method.to_string());
+                Ok(match method {
+                    "VM.get_power_state" => json!(state),
+                    "Async.VM.start_on" | "VM.start_on" => match now {
+                        Some(now) => return Err(ApiError { code: "VM_BAD_POWER_STATE".into(), details: vec![val_str(&args[0]), "halted".into(), now.into()] }),
+                        None => json!("OpaqueRef:task"),
+                    },
+                    "task.get_status" => json!("success"),
+                    _ => json!(""),
+                })
+            }));
+            let r = c.start_vm_on("OpaqueRef:vm", "OpaqueRef:host");
+            let tried = asked.lock().unwrap().iter().any(|m| m.ends_with("VM.start_on"));
+            (r.map_err(|e| e.code), tried)
+        };
+        // up by itself with its server: before it's asked, or as it is
+        assert_eq!(starts("Running", None), (Ok(()), false));
+        assert_eq!(starts("Halted", Some("running")), (Ok(()), true));
+        // any other state is still a failure
+        assert_eq!(starts("Halted", Some("paused")), (Err("VM_BAD_POWER_STATE".into()), true));
+    }
+
+    #[test]
+    fn a_server_late_from_its_restart_is_waited_for() {
+        // (dead for its first ten looks, then back with a new start time)
+        let c = RealConnection::new("127.0.0.1", "root", "x");
+        let looks = Arc::new(AtomicU64::new(0));
+        let l = looks.clone();
+        *c.fake.lock().unwrap() = Some(Arc::new(move |method: &str, _: &[Value]| -> Result<Value, ApiError> {
+            let back = l.load(Ordering::Relaxed) > 10;
+            Ok(match method {
+                "host.get_other_config" => {
+                    l.fetch_add(1, Ordering::Relaxed);
+                    json!({ "boot_time": if back { "200" } else { "100" } })
+                }
+                "host_metrics.get_live" => json!(back),
+                _ => json!("OpaqueRef:x"),
+            })
+        }));
+        assert!(c.restart_host_and_wait("OpaqueRef:h", Duration::ZERO, &|| false).is_err());
+        looks.store(0, Ordering::Relaxed);
+        let asked = std::cell::Cell::new(0);
+        c.restart_host_and_wait("OpaqueRef:h", Duration::ZERO, &|| {
+            asked.set(asked.get() + 1);
+            true
+        })
+        .unwrap();
+        assert!(asked.get() > 1);
+        // one taken out of the pool meanwhile isn't waited for
+        *c.fake.lock().unwrap() = Some(Arc::new(|method: &str, _: &[Value]| match method {
+            "host.reboot" => Ok(json!("")),
+            _ => Err(ApiError { code: "HANDLE_INVALID".into(), details: vec!["host".into(), "OpaqueRef:h".into()] }),
+        }));
+        assert!(c.restart_host_and_wait("OpaqueRef:h", Duration::ZERO, &|| true).unwrap_err().message().contains("isn't in the pool"));
     }
 
     #[test]

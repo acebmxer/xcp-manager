@@ -18,8 +18,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const STEPS_HEIGHT: f32 = 170.0;
 const SHELL_HEIGHT: f32 = 180.0;
 
-/// How long a server may take to come back from a restart.
+/// How long a server may take to come back from a restart; and, once it's taken longer, how long
+/// it's still waited for, to take VMs again and start its own (the servers after it are left).
 const BACK_WITHIN: Duration = Duration::from_secs(40 * 60);
+const GIVE_UP_AFTER: Duration = Duration::from_secs(12 * 3600);
 
 /// How a step of an update went.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -295,7 +297,10 @@ pub fn run(conn: &dyn Connection, plan: &Plan, r: &UpdateRun, restarting: &dyn F
     // as XenServer does it, and nothing starts it again; a restart may.)
     let took: std::collections::HashMap<String, bool> = plan.hosts.iter().map(|h| (h.rref.clone(), conn.host_enabled(&h.rref).unwrap_or(true))).collect();
     let (mut updated, mut restarted, mut later): (usize, usize, Vec<String>) = (0, 0, vec![]);
-    for h in plan.hosts.iter().filter(|h| h.updates > 0 || (h.pending_restart && plan.restart)) {
+    let todo: Vec<&PlanHost> = plan.hosts.iter().filter(|h| h.updates > 0 || (h.pending_restart && plan.restart)).collect();
+    for (n, h) in todo.iter().copied().enumerate() {
+        // back from its restart later than it should
+        let late = std::cell::Cell::new(false);
         let took = took.get(&h.rref).copied().unwrap_or(true);
         // it takes VMs again, as it did before (a step only when it doesn't now)
         let take_again = || {
@@ -445,14 +450,30 @@ pub fn run(conn: &dyn Connection, plan: &Plan, r: &UpdateRun, restarting: &dyn F
             }
             restarting(&h.rref, false);
             let i = r.begin(format!("{}: restarting (back in a few minutes)", h.name));
-            if let Err(e) = conn.restart_host_and_wait(&h.rref, BACK_WITHIN) {
+            let since = Instant::now();
+            let wait_on = || {
+                if !late.replace(true) {
+                    r.rename(i, format!("{}: restarting (not back after {} minutes: look at its screen; still waiting, to start its VMs once it is)", h.name, BACK_WITHIN.as_secs() / 60));
+                }
+                since.elapsed() < GIVE_UP_AFTER
+            };
+            if let Err(e) = conn.restart_host_and_wait(&h.rref, BACK_WITHIN, &wait_on) {
+                if !stopped.is_empty() {
+                    let names: Vec<&str> = stopped.iter().map(|v| plan.vm_name(v)).collect();
+                    r.leave(format!("start {} on {} once it's back (shut down for the restart)", names.join(", "), h.name));
+                }
                 for (vm, _) in &carried {
                     r.leave(format!("move {} back to {} once it's back (Move, on its page)", plan.vm_name(vm), h.name));
                 }
                 return fail(i, e.message());
             }
             restarting(&h.rref, true);
-            r.end(i, StepState::Done, "");
+            if late.get() {
+                r.rename(i, format!("{}: restarting", h.name));
+                r.end(i, StepState::Done, format!("Back after {} minutes, longer than it should take", since.elapsed().as_secs() / 60));
+            } else {
+                r.end(i, StepState::Done, "");
+            }
             restarted += 1;
             // (one that didn't take VMs before, in maintenance, is left so)
             if took {
@@ -480,6 +501,13 @@ pub fn run(conn: &dyn Connection, plan: &Plan, r: &UpdateRun, restarting: &dyn F
         }
         start_again(conn, r, plan, h, &stopped);
         bring_back(&carried);
+        // (it may be hours later, or something's wrong with the pool: the others aren't restarted
+        // then without being asked)
+        let rest: Vec<&str> = todo[n + 1..].iter().map(|h| h.name.as_str()).collect();
+        if late.get() && !rest.is_empty() {
+            r.leave(format!("update {} (Updates again: only the servers that still need it are updated)", rest.join(", ")));
+            return Err(format!("{} is updated and back, but took more than {} minutes to restart, so it stopped before {}", h.name, BACK_WITHIN.as_secs() / 60, rest.join(", ")));
+        }
     }
     let mut said = match (updated, restarted) {
         (0, 0) => "Nothing to install".to_string(),
@@ -942,7 +970,9 @@ pub(crate) fn steps(ui: &mut Ui, pal: &Pal, run: &UpdateRun, copied: &mut Option
             }
         }
         Some(Err(why)) => {
-            alert(ui, pal, false, "Stopped:", &why, None);
+            let left = run.left();
+            let text = if left.is_empty() { why } else { format!("{}.\n\nLeft to do: {}.", why, left.join("; ")) };
+            alert(ui, pal, false, "Stopped:", &text, None);
         }
     }
 }
@@ -984,6 +1014,33 @@ mod tests {
         run(&conn, &plan, &r, &|_, _| {}).unwrap();
         let after: Vec<bool> = hosts.iter().map(|h| conn.host_enabled(&h.rref).unwrap()).collect();
         assert_eq!(after, took, "{:?}", r.left());
+    }
+
+    /// The demo's servers and VMs as the app would plan them, those that can't move shut down.
+    fn demo_plan(conn: &crate::conn::DemoConnection) -> Plan {
+        let found = conn.pool_updates().unwrap();
+        let d = conn.fetch(0).unwrap();
+        let hosts = d.hosts.iter().map(|h| PlanHost { rref: h.rref.clone(), name: h.name.clone(), updates: found.hosts.iter().find(|x| x.host == h.rref).map_or(0, |x| x.updates.len()).max(1), restart: true, pending_restart: false }).collect();
+        Plan { hash: found.hash.clone(), restart: true, stuck: Stuck::ShutDown, hosts, vm_names: d.vms.iter().map(|v| (v.rref.clone(), v.name.clone())).collect(), vms: vec![], srs: vec![], room: vec![] }
+    }
+
+    #[test]
+    fn a_late_server_gets_its_vms_back_and_the_next_waits() {
+        // host-b (it holds Mail Relay on its own storage) takes too long: once back it's finished
+        // with, and the server after it isn't touched
+        let conn = crate::conn::DemoConnection::new();
+        let mut plan = demo_plan(&conn);
+        plan.hosts.sort_by_key(|h| h.rref != "host-b");
+        assert!(plan.hosts.len() > 1);
+        conn.late.lock().unwrap().push("host-b".into());
+        let r = UpdateRun::new(Arc::new(Trace::default()));
+        let why = run(&conn, &plan, &r, &|_, _| {}).unwrap_err();
+        assert!(why.contains("stopped before"), "{}", why);
+        let d = conn.fetch(0).unwrap();
+        assert_eq!(d.vm("vm-mail").map(|v| (v.power, v.host.clone())), Some((PowerState::Running, Some("host-b".into()))));
+        assert!(conn.host_enabled("host-b").unwrap());
+        assert!(!r.steps().iter().any(|s| s.0.starts_with(&format!("{}:", plan.hosts[1].name))), "{:?}", r.steps().iter().map(|s| s.0.clone()).collect::<Vec<_>>());
+        assert_eq!(r.left().len(), 1, "{:?}", r.left());
     }
 
     #[test]

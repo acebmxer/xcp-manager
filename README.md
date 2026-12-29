@@ -153,7 +153,8 @@ to XenCenter, feature by feature: [Simple VM Manager and XenCenter](docs/xencent
   its page), each server's share, and *Check now* to fetch the latest from the channel. *Install*
   goes server by server, the coordinator first: the pool checked for readiness, the server's VMs
   moved to the others, the updates installed, the server restarted when they need it (or only its
-  toolstack) and back before the next. VMs that can't move (on a server's own storage, no room
+  toolstack) and back before the next (one that takes over 40 minutes is still waited for, up to 12
+  hours, to start its VMs again; the servers after it are then left for you to update). VMs that can't move (on a server's own storage, no room
   elsewhere…) are never shut down unless you choose so: the update then won't start, every server
   checked first, saying which VMs and why; or, if you choose, they're moved with their disks to
   another server and brought back after (slower: their disks are copied twice, but none stops), or
