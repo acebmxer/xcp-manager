@@ -402,7 +402,8 @@ jobs:
           path: package
 
       # The runner has docker; podman there has its own setup quirks.
-      - run: scripts/smoke_test.sh "${{ matrix.distro }}" package/*
+      # (an RPM artifact keeps its arch folder, so the file is looked for, not named)
+      - run: scripts/smoke_test.sh "${{ matrix.distro }}" "$(find package -type f)"
 
   release:
     needs: [version, linux, windows, rpm, deb, arch, smoke]
