@@ -82,7 +82,7 @@ fn ask_to_show(dir: &Path) {
     if let Ok(mut f) = File::create(dir.join(SHOW_FILE)) {
         let _ = writeln!(f, "{:?}", SystemTime::now());
     }
-    eprintln!("Simple VM Manager is already open; showing its window instead of opening another");
+    eprintln!("xcp-manager is already open; showing its window instead of opening another");
 }
 
 /// Once the window is up: watches for another copy asking to show it.

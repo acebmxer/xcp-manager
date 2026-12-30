@@ -1,10 +1,14 @@
-"""Tests of the Helper VM (helper-vm/svm-helper.py): its logic against a pretend pool, and its
-connection against a pretend XAPI server over HTTPS. Run: python3 helper-vm/tests/test_helper_vm.py
-(the connection tests need the XenAPI package and openssl; they're skipped without them)."""
+"""Tests of svm-vmhelper: its logic against a pretend pool, and its connection against a pretend
+XAPI server over HTTPS. Run: python3 tests/test_svm_vmhelper.py  (needs the packages of
+requirements.txt, openssl, ssh-keygen and gpg; CI runs them all).
+
+Adapted from helper-vm/tests of Simple VM Manager 1.33.0.
+Copyright (c) 2026 The Simple VM Manager authors. MIT license (see LICENSE)."""
 
 import calendar
 import datetime
 import hashlib
+import http.client
 import http.server
 import importlib.machinery
 import importlib.util
@@ -26,13 +30,13 @@ import xmlrpc.client
 import xmlrpc.server
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TMP = tempfile.mkdtemp(prefix="svm-helper-test-")
-os.environ["SVM_HELPER_STATE"] = os.path.join(TMP, "state")
-os.environ["SVM_HELPER_CONF"] = os.path.join(TMP, "conf")
-os.makedirs(os.environ["SVM_HELPER_STATE"])
-os.makedirs(os.environ["SVM_HELPER_CONF"])
+TMP = tempfile.mkdtemp(prefix="svm-vmhelper-test-")
+os.environ["SVM_VMHELPER_STATE"] = os.path.join(TMP, "state")
+os.environ["SVM_VMHELPER_CONF"] = os.path.join(TMP, "conf")
+os.makedirs(os.environ["SVM_VMHELPER_STATE"])
+os.makedirs(os.environ["SVM_VMHELPER_CONF"])
 sys.dont_write_bytecode = True
-loader = importlib.machinery.SourceFileLoader("svm_helper_vm", os.path.join(HERE, "..", "svm-helper.py"))
+loader = importlib.machinery.SourceFileLoader("svm_helper_vm", os.path.join(HERE, "..", "svm-vmhelper.py"))
 spec = importlib.util.spec_from_loader("svm_helper_vm", loader)
 h = importlib.util.module_from_spec(spec)
 loader.exec_module(h)
@@ -85,6 +89,7 @@ class FakePool:
         x.pool.get_other_config = lambda p: o.other_config
         x.pool.remove_from_other_config = lambda p, k: o.other_config.pop(k, None)
         x.pool.add_to_other_config = lambda p, k, v: o.other_config.__setitem__(k, v)
+        x.pool.set_other_config = lambda p, m: (o.other_config.clear(), o.other_config.update(m))
         x.host = NS()
         x.host.get_all_records = lambda: o.hosts
         x.host.get_servertime = lambda r: xmlrpc.client.DateTime(xd(time.time()))
@@ -190,22 +195,34 @@ class Source(http.server.BaseHTTPRequestHandler):
         pass
 
 
+def tls_source(handler=None):
+    """A source over HTTPS: (server, port, the sources that approve it)."""
+    key, crt, fp = make_cert(TMP)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(crt, key)
+    srv, port = serve(handler or Source, ctx)
+    return srv, port, {"https:127.0.0.1:%d" % port: {"fingerprint": fp}}
+
+
+SSH_SOURCES = {"ssh:pve.lan:22": {"keys": ["pve.lan ssh-ed25519 AAAATEST"]}}
+
+
 class Copies(unittest.TestCase):
-    """The disk copies Simple VM Manager hands over (VM Conversion)."""
+    """The disk copies xcp-manager hands over (VM Conversion)."""
 
     def test_an_http_source(self):
-        srv, port = serve(Source)
+        srv, port, sources = tls_source()
         try:
-            job = {"kind": "http", "url": "http://127.0.0.1:%d/folder/dc01/dc01-flat.vmdk?dcPath=ha-datacenter&dsName=datastore1" % port, "user": "root", "size": len(Source.data)}
-            src, size, end = h.open_source(job, "secret")
+            job = {"kind": "http", "url": "https://127.0.0.1:%d/folder/dc01/dc01-flat.vmdk?dcPath=ha-datacenter&dsName=datastore1" % port, "user": "root", "size": len(Source.data)}
+            src, size, end = h.open_source(job, "secret", sources)
             self.assertEqual(size, len(Source.data))
             self.assertEqual(src.read(size), Source.data)
             end()
             with self.assertRaises(h.PoolError) as e:
-                h.open_source(job, "wrong")
+                h.open_source(job, "wrong", sources)
             self.assertIn("401", str(e.exception))
             with self.assertRaises(h.PoolError) as e:
-                h.open_source(dict(job, size=5), "secret")
+                h.open_source(dict(job, size=5), "secret", sources)
             self.assertIn("for a disk of 5", str(e.exception))
         finally:
             srv.shutdown()
@@ -223,11 +240,11 @@ class Copies(unittest.TestCase):
         os.environ["PATH"] = bin_dir + os.pathsep + old
         try:
             job = {"kind": "ssh", "host": "pve.lan", "port": 22, "user": "root", "command": "printf '5\\nhello'", "size": 5}
-            src, size, end = h.open_source(job, "secret")
+            src, size, end = h.open_source(job, "secret", SSH_SOURCES)
             self.assertEqual((size, src.read(5)), (5, b"hello"))
             end()
             with self.assertRaises(h.PoolError) as e:
-                h.open_source(job, "wrong")
+                h.open_source(job, "wrong", SSH_SOURCES)
             self.assertIn("Permission denied", str(e.exception))
         finally:
             os.environ["PATH"] = old
@@ -257,7 +274,7 @@ class Copies(unittest.TestCase):
 
     @staticmethod
     def asked(task_uuid, job):
-        """A task as Simple VM Manager makes it: its job, and the job's secret naming the task and
+        """A task as xcp-manager makes it: its job, and the job's secret naming the task and
         holding the job word for word."""
         text = json.dumps(job)
         return {"uuid": task_uuid, "status": "pending", "other_config": {"svm-copy": text}}, {"svm-copy-task": task_uuid, "svm-copy": text}
@@ -331,13 +348,15 @@ class Copies(unittest.TestCase):
         old = os.environ["PATH"]
         os.environ["PATH"] = bin_dir + os.pathsep + old
         try:
-            src, size, end = h.open_source(dict(self.JOB, size=0), "secret")
+            src, size, end = h.open_source(dict(self.JOB, size=0), "secret", SSH_SOURCES)
             end()
         finally:
             os.environ["PATH"] = old
         with open(said) as f:
             args = f.read().splitlines()
         self.assertEqual(args[-3:], ["--", "pve.lan", "cat /dev/x"])
+        self.assertIn("StrictHostKeyChecking=yes", args)
+        self.assertNotIn("StrictHostKeyChecking=accept-new", args)
 
 
 class Logic(unittest.TestCase):
@@ -428,7 +447,7 @@ class Logic(unittest.TestCase):
             self.assertTrue(any(t.startswith("Home Assistant isn't answering") for t in titles))
             h.heartbeat(lk, time.time() - 60, force=True)
             beat = json.loads(fp.other_config[h.STATUS_KEY])
-            self.assertEqual((beat["version"], beat["claude"]), (h.VERSION, False))
+            self.assertEqual((beat["version"], beat["claude"]), (h.APP_VERSION, False))
         finally:
             srv.shutdown()
 
@@ -496,7 +515,8 @@ class Logic(unittest.TestCase):
             c = h.Claude({"claude": {"auth": "subscription"}, "language": "pt-BR"}, {"claude_oauth_token": "sk-ant-oat01-x"})
             self.assertEqual((c.ready(), c.how()), (True, "your Claude subscription"))
             self.assertEqual(c.explain("tico isn't answering", "", "SVM_HOST_UNREACHABLE", {"pool": "home"}), "Tudo certo.")
-            got = json.load(open(seen))
+            with open(seen) as f:
+                got = json.load(f)
             self.assertEqual((got["token"], got["key"]), ("sk-ant-oat01-x", None))
             a = got["args"]
             self.assertEqual(a[:3], ["-p", "--output-format", "json"])
@@ -633,35 +653,48 @@ class Advisor(unittest.TestCase):
         self.assertEqual(old["last_started_days_ago"], 200)
         json.dumps(snap)  # (it goes to Claude as JSON)
 
-    def test_an_update_asked_by_the_app(self):
+    def test_an_update_asked_by_the_app_is_left_for_root(self):
         fp = advisor_pool()
-        real = h.UPDATER
-        h.UPDATER = os.path.join(TMP, "update.sh")
-        with open(h.UPDATER, "w") as f:
-            f.write("#!/bin/sh\n")
-        os.chmod(h.UPDATER, 0o755)
-        request = h.state_path("update").replace(".json", ".request")
-        try:
-            self.assertFalse(h.ask_update("v1.30.0; rm -rf /"))
-            self.assertFalse(os.path.exists(request))
-            fp.other_config[h.REQUEST_KEY] = json.dumps({"update": 77, "update_ref": "v1.30.0"})
-            record = fp.x.pool.get_record
-            fp.x.pool.get_record = lambda p: dict(record(p), other_config=fp.other_config)
-            helper = h.Helper(jobs=True)
-            helper.spawn = lambda name, fn: True
-            helper.pool = FakeConn(fp.x)
-            state = {}
-            done = helper.look(state, time.time())
-            self.assertIn("updating to v1.30.0, as the app asked", done)
-            self.assertEqual(open(request).read(), "v1.30.0\n")
-            self.assertEqual(json.loads(fp.other_config[h.STATUS_KEY])["updates"], 1)
-            os.remove(request)
-            helper.look(state, time.time())
-            self.assertFalse(os.path.exists(request))  # answered once
-        finally:
-            h.UPDATER = real
-            if os.path.exists(request):
-                os.remove(request)
+        fp.other_config[h.REQUEST_KEY] = json.dumps({"update": 77, "update_ref": "v9.9.9"})
+        record = fp.x.pool.get_record
+        fp.x.pool.get_record = lambda p: dict(record(p), other_config=fp.other_config)
+        helper = h.Helper(jobs=True)
+        spawned = []
+        helper.spawn = lambda name, fn: spawned.append(name) or True
+        helper.pool = FakeConn(fp.x)
+        before = set(os.listdir(h.STATE_DIR))
+        state = {}
+        helper.look(state, time.time())
+        self.assertNotIn("update", " ".join(spawned))  # the service installs nothing itself
+        self.assertEqual([f for f in set(os.listdir(h.STATE_DIR)) - before if "update" in f], [h.UPDATE_REQUEST])
+        os.unlink(os.path.join(h.STATE_DIR, h.UPDATE_REQUEST))
+        beat = json.loads(fp.other_config[h.STATUS_KEY])
+        self.assertEqual((beat["updates"], beat["version"]), (0, "1000.0.0"))
+
+    def test_an_asked_update_says_how_it_went(self):
+        saved = h.cmd_update, h.UPDATES_DIR, h.shutil.chown, h.APP_DIR
+        with tempfile.TemporaryDirectory() as folder:
+            h.UPDATES_DIR, h.shutil.chown, h.APP_DIR = folder, lambda *a, **k: None, folder
+            with open(os.path.join(folder, "VERSION"), "w") as f:
+                f.write(h.VERSION)  # the release brought nothing newer
+            request = os.path.join(h.STATE_DIR, h.UPDATE_REQUEST)
+            try:
+                h.cmd_update = lambda args: self.fail("nothing was asked")
+                h.asked_update()
+                for code, error in ((1, "journalctl"), (None, "no newer")):
+                    def update(args, code=code):
+                        self.assertEqual(args, [])
+                        if code:
+                            sys.exit(code)
+                    h.cmd_update = update
+                    open(request, "w").close()
+                    h.asked_update()
+                    done = h.load_json(os.path.join(folder, "update.json"), {})
+                    self.assertFalse(os.path.exists(request))
+                    self.assertFalse(done["ok"])
+                    self.assertIn(error, done["error"])
+            finally:
+                h.cmd_update, h.UPDATES_DIR, h.shutil.chown, h.APP_DIR = saved
 
     def test_where_alerts_go_is_kept_in_a_secret(self):
         # any user of the pool reads its other_config: tokens and addresses go in a XAPI secret
@@ -688,24 +721,6 @@ class Advisor(unittest.TestCase):
         # a secret that can't be read: the channels are there, without their tokens
         fp.secrets.clear()
         self.assertEqual(h.read_settings(fp.x, "POOL")["channels"]["telegram"], {"on": True})
-
-    def test_an_update_is_a_release_and_root_answers_in_its_own_folder(self):
-        self.assertIsNone(h.UPDATE_REF.fullmatch("main"))  # a branch moves: only a tag
-        real = h.UPDATE_DONE
-        h.UPDATE_DONE = os.path.join(TMP, "updates", "update.json")
-        os.makedirs(os.path.dirname(h.UPDATE_DONE), exist_ok=True)
-        old = h.state_path("update")
-        try:
-            self.assertEqual(h.update_result(), {})
-            h.save_json(old, {"ref": "v1.32.1", "at": 100, "ok": True})  # by update.sh before 2.5.0
-            self.assertEqual(h.update_result()["ref"], "v1.32.1")
-            h.save_json(h.UPDATE_DONE, {"ref": "v1.33.0", "at": 200, "ok": False})
-            self.assertEqual(h.update_result()["ref"], "v1.33.0")
-        finally:
-            h.UPDATE_DONE = real
-            for p in (old, os.path.join(TMP, "updates", "update.json")):
-                if os.path.exists(p):
-                    os.remove(p)
 
     def test_no_write_goes_through_a_link_in_the_helpers_folder(self):
         # setup runs as root and writes in this folder too: a link the helper's user left there
@@ -857,6 +872,8 @@ class FakeXapi:
             return ok("")
         if method == "pool.get_all":
             return ok(["OpaqueRef:pool"])
+        if method == "pool.get_other_config":
+            return ok({})
         if method == "pool.get_name_label":
             return ok("home")
         if method == "task.create":
@@ -1006,17 +1023,19 @@ class Connection(unittest.TestCase):
         self.assertEqual(name, "home")
 
     def test_a_disk_copy_goes_into_its_vdi(self):
-        srv, port = serve(Source)
+        srv, port, sources = tls_source()
+        h.save_config(h.merged(h.load_config(), {"sources": sources}))
         try:
             p = h.Pool(self.conf(self.caddr), {"pool_password": "secret"}).connect()
             task = p.x.task.create("Write a converted disk", "dc01 disk")
-            job = {"kind": "http", "url": "http://127.0.0.1:%d/folder/x-flat.vmdk" % port, "user": "root", "size": len(Source.data), "vdi": "u-vdi1", "format": "raw"}
+            job = {"kind": "http", "url": "https://127.0.0.1:%d/folder/x-flat.vmdk" % port, "user": "root", "size": len(Source.data), "vdi": "u-vdi1", "format": "raw"}
             self.assertEqual(h.copy_disk(p, task, job, "secret"), len(Source.data))
             self.assertEqual(self.coord_api.imported["OpaqueRef:vdi1"], Source.data)
             self.assertEqual(p.x.task.get_status(task), "success")
             p.close()
         finally:
             srv.shutdown()
+            os.remove(h.CONFIG)
 
 
 HAVE_SEGNO = importlib.util.find_spec("segno") is not None
@@ -1096,20 +1115,24 @@ class PhoneSignIn(unittest.TestCase):
         link = sign_in.start(timeout=20)
         self.assertTrue(link.startswith("https://claude.ai/oauth/authorize?FAKE"))
         page = h.PhonePage(sign_in, link, address="127.0.0.1")
-        url = "http://127.0.0.1:%d/%s" % (page.port, page.key)
+        url = "https://127.0.0.1:%d/%s" % (page.port, page.key)
+        context = h.unverified_context()
 
         def fetch(path=url, given=None, lang="pt-BR,pt;q=0.9"):
             data = urllib.parse.urlencode({"code": given}).encode() if given is not None else None
             req = urllib.request.Request(path, data=data, headers={"Accept-Language": lang})
             try:
-                with urllib.request.urlopen(req, timeout=30) as r:
+                with urllib.request.urlopen(req, timeout=30, context=context) as r:
                     return r.status, r.read().decode()
             except urllib.error.HTTPError as e:
                 return e.code, ""
 
         try:
-            self.assertEqual(fetch("http://127.0.0.1:%d/wrong" % page.port)[0], 404)
-            self.assertEqual(fetch(url.upper().replace("HTTP://", "http://"))[0], 200)  # as the QR code has it
+            with self.assertRaises((OSError, http.client.HTTPException)):  # plain HTTP gets nothing
+                urllib.request.urlopen(url.replace("https://", "http://"), timeout=10)
+            self.assertEqual(h.cert_fingerprint("127.0.0.1", page.port), page.fingerprint)
+            self.assertEqual(fetch("https://127.0.0.1:%d/wrong" % page.port)[0], 404)
+            self.assertEqual(fetch(url.upper().replace("HTTPS://", "https://"))[0], 200)  # as the QR code has it
             status, body = fetch()
             self.assertEqual(status, 200)
             self.assertIn("Entrar no Claude", body)
@@ -1132,6 +1155,375 @@ class PhoneSignIn(unittest.TestCase):
         finally:
             page.close()
             sign_in.stop()
+
+
+class FakeSend:
+    """Stands in for send(): the channels in `down` fail; what went out is kept."""
+
+    def __init__(self):
+        self.down, self.out = set(), []
+
+    def __call__(self, settings, title, text, priority, pool_name, extra=None, only=None):
+        res = {}
+        for k, c in settings["channels"].items():
+            if c.get("on") and (only is None or k in only):
+                res[k] = "no network" if k in self.down else "ok"
+                if res[k] == "ok":
+                    self.out.append((k, title))
+        return res
+
+
+TWO = {"channels": {"ntfy": {"on": True, "url": "https://ntfy.example/secret-topic"}, "webhook": {"on": True, "url": "https://hook.example/abcdef"}}, "min_priority": 3}
+
+
+class Alerts(unittest.TestCase):
+    """Issues 9, 10, 11: nothing is lost."""
+
+    def setUp(self):
+        self.real = h.send
+        self.send = h.send = FakeSend()
+
+    def tearDown(self):
+        h.send = self.real
+
+    def test_a_failed_channel_is_tried_again_and_only_it(self):
+        state, now = {}, time.time()
+        self.send.down = {"webhook"}
+        h.queue_alert(state, "A VM crashed", "", 2)
+        h.flush(state, TWO, "home", now)
+        self.assertEqual(self.send.out, [("ntfy", "A VM crashed")])
+        h.flush(state, TWO, "home", now + 1)  # not yet
+        self.send.down = set()
+        h.flush(state, TWO, "home", now + 120)
+        self.assertEqual(self.send.out, [("ntfy", "A VM crashed"), ("webhook", "A VM crashed")])
+        self.assertEqual(state["outbox"], [])
+
+    def test_it_gives_up_after_a_day(self):
+        state, now = {}, time.time()
+        self.send.down = {"ntfy", "webhook"}
+        h.queue_alert(state, "x", "", 2)
+        h.flush(state, TWO, "home", now)
+        h.flush(state, TWO, "home", now + h.GIVE_UP_AFTER + 10)
+        self.assertEqual(state["outbox"], [])
+
+    def test_quiet_hours_hold_and_send_after(self):
+        now = time.time()
+        quiet = dict(TWO, quiet={"on": True, "from": time.strftime("%H:%M", time.localtime(now - 3600)), "to": time.strftime("%H:%M", time.localtime(now + 3600))})
+        state = {}
+        h.queue_alert(state, "a warning", "", 3)
+        h.queue_alert(state, "critical", "", 1)
+        h.flush(state, quiet, "home", now)
+        self.assertEqual(sorted(set(t for _, t in self.send.out)), ["critical"])
+        h.flush(state, quiet, "home", now + 2 * 3600)
+        self.assertIn("a warning", [t for _, t in self.send.out])
+        self.assertEqual(state["outbox"], [])
+
+    def test_more_than_ten_all_go_out(self):
+        state, now = {}, time.time()
+        for i in range(23):
+            h.queue_alert(state, "alert %d" % i, "", 3)
+        for minute in range(3):
+            h.flush(state, TWO, "home", now + 60 * minute)
+        self.assertEqual(len(set(t for _, t in self.send.out)), 23)
+
+    def test_two_alerts_in_the_same_second(self):
+        fp = FakePool()
+        fp.other_config[h.SETTINGS_KEY] = json.dumps(TWO)
+        state = {}
+        lk = look_at(fp, state=state)
+        h.forward(lk)  # starts the clock
+        stamp = xmlrpc.client.DateTime(xd(time.time() + 1))
+        msg = lambda uid, name: {"uuid": uid, "name": name, "priority": "2", "cls": "VM", "obj_uuid": "u-x", "body": "", "timestamp": stamp}
+        fp.messages.append(msg("m1", "VM_CRASHED"))
+        h.forward(lk)
+        fp.messages.append(msg("m2", "PBD_PLUG_FAILED_ON_SERVER_START"))
+        h.forward(lk)
+        h.forward(lk)
+        self.assertEqual(len([1 for k, _ in self.send.out if k == "ntfy"]), 2)
+
+
+class Kept(unittest.TestCase):
+    """Issues 1, 8 and 12."""
+
+    def test_the_state_file_has_no_token(self):
+        from cryptography.fernet import Fernet
+        secrets_ = {"state_key": Fernet.generate_key().decode()}
+        h.save_state({"settings": TWO, "pool_name": "home"}, secrets_)
+        with open(h.state_path("state")) as f:
+            text = f.read()
+        self.assertNotIn("secret-topic", text)
+        self.assertNotIn("abcdef", text)
+        back = h.load_state(secrets_)
+        self.assertEqual(back["settings"], TWO)
+        self.assertEqual(back["channels_on"], ["ntfy", "webhook"])
+        self.assertEqual(os.stat(h.state_path("state")).st_mode & 0o777, 0o600)
+
+    def test_the_log_has_no_token(self):
+        h.hide(TWO)
+        h.log("could not reach https://ntfy.example/secret-topic")
+        self.assertNotIn("secret-topic", h.log_tail(1)[0])
+
+    def test_secrets_go_through_systemd_creds_and_the_tpm_when_there_is_one(self):
+        ran = []
+
+        def fake(*args, data=None):
+            ran.append(args)
+            if args[0] == "encrypt":
+                with open(args[-1], "wb") as f:
+                    f.write(data[::-1])
+                return subprocess.CompletedProcess(args, 0, b"", b"")
+            with open(args[-2], "rb") as f:
+                return subprocess.CompletedProcess(args, 0, f.read()[::-1], b"")
+
+        real = h.creds, h.tpm_device
+        h.creds = fake
+        try:
+            for tpm in (True, False):
+                h.tpm_device = lambda: tpm
+                h.SECRET_CACHE = None
+                self.assertEqual(h.save_secrets({"pool_password": "hunter2hunter2"}), tpm)
+                with open(h.SECRETS, "rb") as f:
+                    self.assertNotIn(b"hunter2", f.read())
+                self.assertEqual("--with-key=host+tpm2" in ran[-1], tpm)
+                h.SECRET_CACHE = None
+                self.assertEqual(h.load_secrets(), {"pool_password": "hunter2hunter2"})
+        finally:
+            h.creds, h.tpm_device = real
+            h.SECRET_CACHE = None
+            os.remove(h.SECRETS)
+
+    def test_a_failed_write_keeps_the_old_settings(self):
+        fp = FakePool()
+        fp.other_config["svm-helper"] = "old"
+
+        def fail(ref, m):
+            raise OSError("connection lost")
+
+        fp.x.pool.set_other_config = fail
+        with self.assertRaises(OSError):
+            h.write_other_config(fp.x, "pool", "POOL", "svm-helper", "new")
+        self.assertEqual(fp.other_config["svm-helper"], "old")
+
+
+class Sources(unittest.TestCase):
+    """Issue 4 and the redirect: the password goes only to an approved server."""
+
+    def job(self, port):
+        return {"kind": "http", "url": "https://127.0.0.1:%d/folder/a-flat.vmdk" % port, "user": "root", "size": 0}
+
+    def handler(self, seen, redirect=None):
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append(self.headers.get("Authorization"))
+                self.send_response(302 if redirect else 200)
+                if redirect:
+                    self.send_header("Location", redirect)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+
+        return H
+
+    def test_not_approved_and_changed_certificate_send_nothing(self):
+        seen = []
+        srv, port, sources = tls_source(self.handler(seen))
+        try:
+            for given in ({}, {k: {"fingerprint": "00" * 32} for k in sources}):
+                with self.assertRaises(h.PoolError) as e:
+                    h.open_source(self.job(port), "secret", given)
+                self.assertIn("approve", str(e.exception))
+            self.assertEqual(seen, [])
+        finally:
+            srv.shutdown()
+
+    def test_a_redirect_is_not_followed(self):
+        elsewhere, seen = [], []
+        other, oport = serve(self.handler(elsewhere))
+        srv, port, sources = tls_source(self.handler(seen, "http://127.0.0.1:%d/x" % oport))
+        try:
+            with self.assertRaises(h.PoolError) as e:
+                h.open_source(self.job(port), "secret", sources)
+            self.assertIn("302", str(e.exception))
+            self.assertEqual((len(seen), elsewhere), (1, []))
+        finally:
+            srv.shutdown()
+            other.shutdown()
+
+
+class Updates(unittest.TestCase):
+    """Issues 2 and 3: only a signed, newer release."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(dir=TMP)
+
+    def key(self, name):
+        path = os.path.join(self.dir, name)
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", path], check=True)
+        return path
+
+    def signers(self, key):
+        path = os.path.join(self.dir, "signers")
+        with open(path, "w") as f, open(key + ".pub") as pub:
+            f.write("# keys\nsvm-vmhelper-release " + pub.read())
+        return path
+
+    def release(self, version, key=None):
+        tree = tempfile.mkdtemp(dir=self.dir)
+        os.makedirs(os.path.join(tree, "svm-vmhelper"))
+        with open(os.path.join(tree, "svm-vmhelper", "VERSION"), "w") as f:
+            f.write(version + "\n")
+        archive = os.path.join(tree, "svm-vmhelper.tar.gz")
+        subprocess.run(["tar", "-czf", archive, "-C", tree, "svm-vmhelper"], check=True)
+        if key:
+            subprocess.run(["ssh-keygen", "-Y", "sign", "-f", key, "-n", h.SIGNER, archive], check=True, capture_output=True)
+        return archive
+
+    def check(self, archive, signers, installed="0.2.0"):
+        return h.checked_release(archive, archive + ".sig", signers, installed, tempfile.mkdtemp(dir=self.dir))[1]
+
+    def test_signed_and_newer(self):
+        key = self.key("mine")
+        self.assertEqual(self.check(self.release("0.10.0", key), self.signers(key)), "0.10.0")
+
+    def test_refused(self):
+        key, other = self.key("mine"), self.key("other")
+        signers = self.signers(key)
+        unsigned = self.release("0.3.0")
+        changed = self.release("0.3.0", key)
+        with open(changed, "ab") as f:
+            f.write(b"x")
+        empty = os.path.join(self.dir, "empty")
+        with open(empty, "w") as f:
+            f.write("# no key yet\n")
+        for archive, keys in ((unsigned, signers), (changed, signers), (self.release("0.3.0", other), signers), (self.release("0.3.0", key), empty)):
+            with self.assertRaises(h.PoolError) as e:
+                self.check(archive, keys)
+            self.assertIn("isn't signed", str(e.exception))
+        with self.assertRaises(h.PoolError) as e:
+            self.check(self.release("0.1.9", key), signers)
+        self.assertIn("older", str(e.exception))
+
+
+class Checked(unittest.TestCase):
+    """Issues 6 and 7, and one helper per pool."""
+
+    @unittest.skipUnless(shutil.which("gpg"), "needs gpg")
+    def test_a_signature_by_the_right_key_only(self):
+        home = tempfile.mkdtemp(dir=TMP)
+        gpg = ["gpg", "--homedir", home, "--batch", "--pinentry-mode", "loopback", "--passphrase", ""]
+        subprocess.run(gpg + ["--quick-generate-key", "t@example.invalid", "ed25519", "sign", "never"], check=True, capture_output=True)
+        data = os.path.join(home, "m")
+        with open(data, "wb") as f:
+            f.write(b'{"version": "1.2.3"}')
+        subprocess.run(gpg + ["--output", data + ".sig", "--detach-sign", data], check=True, capture_output=True)
+        key = subprocess.run(gpg + ["--armor", "--export"], check=True, capture_output=True).stdout
+        listed = subprocess.run(gpg + ["--with-colons", "--fingerprint"], check=True, capture_output=True, text=True).stdout
+        fpr = [l.split(":")[9] for l in listed.splitlines() if l.startswith("fpr:")][0]
+        with open(data, "rb") as f, open(data + ".sig", "rb") as s:
+            manifest, sig = f.read(), s.read()
+        self.assertTrue(h.signed_by(manifest, sig, key, fpr))
+        self.assertFalse(h.signed_by(manifest, sig, key, h.CC_FINGERPRINT))
+        self.assertFalse(h.signed_by(manifest + b" ", sig, key, fpr))
+        subprocess.run(["gpgconf", "--homedir", home, "--kill", "all"], capture_output=True)
+
+    def test_claude_code_is_installed_only_when_it_matches(self):
+        import io
+        good = b"#!/bin/sh\necho claude\n"
+        arch = {"x86_64": "x64", "aarch64": "arm64"}[os.uname().machine]
+        manifest = json.dumps({"version": "1.2.3", "platforms": {"linux-" + arch: {"checksum": hashlib.sha256(good).hexdigest(), "size": len(good)}}}).encode()
+        real = h.web_bytes, h.signed_by, urllib.request.urlopen
+        h.web_bytes = lambda url, most=0: b"1.2.3" if url.endswith("latest") else manifest
+        dest = os.path.join(tempfile.mkdtemp(dir=TMP), "bin", "claude")
+        try:
+            for signed, sent, ok in ((False, good, False), (True, b"x" * len(good), False), (True, good, True)):
+                h.signed_by = lambda *a: signed
+                urllib.request.urlopen = lambda *a, **k: io.BytesIO(sent)
+                if ok:
+                    h.fetch_claude_code(dest)
+                    self.assertEqual(open(dest, "rb").read(), good)
+                else:
+                    with self.assertRaises(h.PoolError):
+                        h.fetch_claude_code(dest)
+                    self.assertFalse(os.path.exists(dest))
+        finally:
+            h.web_bytes, h.signed_by, urllib.request.urlopen = real
+
+    def test_every_package_is_pinned_and_hashed(self):
+        for name in ("requirements.txt", "requirements-build.txt"):
+            with open(os.path.join(HERE, "..", name)) as f:
+                text = f.read().replace("\\\n", " ")
+            lines = [l for l in text.splitlines() if l.strip() and not l.strip().startswith("#")]
+            self.assertTrue(lines)
+            for line in lines:
+                self.assertIn("==", line)
+                self.assertIn("--hash=sha256:", line)
+
+    def test_commands_are_shown_with_sudo(self):
+        import ast
+        import re
+        with open(os.path.join(HERE, "..", "svm-vmhelper.py")) as f:
+            tree = ast.parse(f.read())
+        docs = {id(n.body[0].value) for n in ast.walk(tree) if getattr(n, "body", None) and isinstance(n.body, list) and isinstance(n.body[0], ast.Expr)}
+        names = "|".join(k for k in h.COMMANDS if k not in ("version", "run", "fetch-claude"))
+        shown = [n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in docs]
+        bare = [s for s in shown if re.search(r"(?<!sudo )(?<!by )svm-vmhelper (%s)\b" % names, s)]
+        self.assertEqual(bare, [])
+        self.assertTrue([s for s in shown if "sudo svm-vmhelper status" in s])
+
+    def test_setup_keeps_the_curl_that_is_there(self):
+        # the full curl can't be installed beside Rocky and Alma 9's curl-minimal
+        with open(os.path.join(HERE, "..", "setup.sh")) as f:
+            block = f.read().split("\n  dnf)\n", 1)[1].split("\n    ;;", 1)[0]
+        bash = shutil.which("bash")
+        for has, before in ((True, "curl() { :; }; "), (False, "")):
+            script = before + 'run() { shift; echo "$*"; }; systemctl() { :; }; tpm=""; LOG=/dev/null; PATH=/nonexistent\n' + block
+            done = subprocess.run([bash, "-euo", "pipefail", "-c", script], capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("python3", done.stdout.split())
+            self.assertEqual("curl" in done.stdout.split(), not has)
+
+    def test_the_package_list_keeps_its_versions(self):
+        # scripts/lock.sh had its own copy of them, and put updated packages back
+        root = tempfile.mkdtemp(dir=TMP)
+        os.makedirs(os.path.join(root, "scripts"))
+        shutil.copy(os.path.join(HERE, "..", "scripts", "lock.sh"), os.path.join(root, "scripts"))
+        listed = os.path.join(root, "requirements.txt")
+        podman = os.path.join(root, "podman")  # a pretend one: it keeps what it was asked
+        with open(podman, "w") as f:
+            f.write('#!/bin/sh\n{ printf "%s\\n" "$@"; cat; } >"$ASKED"\nprintf "===R\\nnew==1\\n===B\\nbuild==1\\n"\n')
+        os.chmod(podman, 0o755)
+        env = dict(os.environ, DOCKER=podman, ASKED=os.path.join(root, "asked"))
+        run = lambda: subprocess.run(["bash", os.path.join(root, "scripts", "lock.sh")], env=env, capture_output=True, text=True)
+        pins = ["xenapi==99.1.0", "anthropic==99.2.0", "segno==99.3.0", "cryptography==99.4.0"]
+        with open(listed, "w") as f:
+            f.write("".join(p + " \\\n    --hash=sha256:00\n" for p in pins))
+        done = run()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        with open(env["ASKED"]) as f:
+            asked = f.read()
+        self.assertEqual([l for l in asked.splitlines() if l in pins], pins)
+        with open(listed) as f:
+            self.assertIn("new==1", f.read())
+        with open(listed, "w") as f:
+            f.write("xenapi==99.1.0 \\\n    --hash=sha256:00\n")
+        done = run()
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("No version of anthropic", done.stderr)
+        with open(listed) as f:
+            self.assertIn("xenapi==99.1.0", f.read())  # left as it was
+
+    def test_another_helper(self):
+        now = time.time()
+        conf = {"helper_id": "me", "self_vm": "u-me"}
+        beat = lambda **k: {h.STATUS_KEY: json.dumps(dict({"machine": "svm-helper", "last_look": now - 60}, **k))}
+        self.assertEqual(h.other_helper(beat(), conf, now), "svm-helper")  # the original's
+        self.assertEqual(h.other_helper(beat(id="you"), conf, now), "svm-helper")
+        self.assertEqual(h.other_helper(beat(id="me"), conf, now), "")
+        self.assertEqual(h.other_helper(beat(vm="u-me"), conf, now), "")
+        self.assertEqual(h.other_helper(beat(last_look=now - 3600), conf, now), "")
+        self.assertEqual(h.other_helper({}, conf, now), "")
 
 
 if __name__ == "__main__":

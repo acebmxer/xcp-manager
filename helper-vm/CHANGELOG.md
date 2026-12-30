@@ -1,0 +1,45 @@
+# Changelog
+
+## [Unreleased]
+
+### Added
+
+- The app's "Update it" button installs the newest signed release on the VM. Install this version
+  by hand once; the button works from then on.
+- Its releases are now attached to xcp-manager's releases.
+
+## [0.1.1] - 2026-12-28
+
+### Fixed
+
+- `sudo svm-vmhelper` works on Rocky and Alma. It answered "command not found", because `sudo`
+  there doesn't look in `/usr/local/bin` (#8).
+- The commands setup lists when it is done, and four other messages, show the `sudo` they need
+  (#9).
+- Setup no longer stops on Rocky and Alma 9 systems that have `curl-minimal`: it uses the `curl`
+  that is there (#10).
+
+## [0.1.0] - 2026-12-28
+
+### Added
+
+- First version: a helper VM for Simple VM Manager, adapted from the helper in Simple VM Manager
+  1.33.0 (helper 2.5.0). It does what that one does: alerts, server and service checks, storage
+  warnings, missed snapshot schedules, shared storage, VM start order, clocks, the Advisor, the
+  weekly review, disk copies for VMware and Proxmox conversions, and Claude by subscription or
+  API key.
+
+### Security
+
+- The pool's password and Claude's token or key are encrypted on the VM, and tied to its TPM when
+  it has one. Alert tokens kept on the VM are encrypted too.
+- Releases are signed. Nothing updates unless `sudo svm-vmhelper update` is run, and an unsigned
+  or older release is refused.
+- A VMware or Proxmox server's password is sent only after that server was approved on the VM.
+- The sign-in page for Claude on a phone is encrypted.
+- The service's commands need `sudo`.
+
+### Fixed
+
+- The problems found in the original helper are listed, with what was done about each, in
+  [docs/original-issues.md](docs/original-issues.md).

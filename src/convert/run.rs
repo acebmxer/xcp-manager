@@ -281,7 +281,7 @@ fn one(conn: &dyn Connection, plan: &Plan, job: &Job, vp: &VmPlan, nets: &[(Stri
     job.set(|s| s.doing = "Making the VM on the pool".into());
     let target = Target {
         name: vp.name.clone(),
-        description: format!("Converted from '{}' on {} ({}), {}, by Simple VM Manager", vm.name, plan.from, plan.kind, today()),
+        description: format!("Converted from '{}' on {} ({}), {}, by xcp-manager", vm.name, plan.from, plan.kind, today()),
         template: vp.template.clone(),
         vcpus: vm.cpus.max(1),
         cores: if vm.cores > 0 && vm.cpus % vm.cores == 0 { vm.cores } else { 1 },

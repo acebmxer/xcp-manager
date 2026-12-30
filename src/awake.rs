@@ -39,7 +39,7 @@ impl Drop for Awake {
 fn command(why: &str) -> Option<Command> {
     if cfg!(target_os = "linux") {
         let mut c = Command::new("systemd-inhibit");
-        c.args(["--what=sleep", "--mode=block", "--who=Simple VM Manager", &format!("--why={}", why), "cat"]);
+        c.args(["--what=sleep", "--mode=block", "--who=xcp-manager", &format!("--why={}", why), "cat"]);
         Some(c)
     } else if cfg!(target_os = "macos") {
         let mut c = Command::new("caffeinate");

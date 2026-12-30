@@ -1294,7 +1294,7 @@ impl App {
 
     fn save_settings(&self) {
         if self.shot_path.is_none() {
-            save_settings(&Settings { theme: self.theme_mode, sidebar_open: self.sidebar_open, zoom: self.zoom, updates: self.check_updates, repair: self.auto_repair, clipboard: self.share_clipboard });
+            save_settings(&Settings { theme: self.theme_mode, sidebar_open: self.sidebar_open, zoom: self.zoom, updates: self.check_updates, repair: self.auto_repair, clipboard: self.share_clipboard, view_only: crate::conn::view_only() });
         }
     }
 
@@ -4546,7 +4546,7 @@ impl App {
             Ok(d) => {
                 // storage found unmounted is mounted again, once while it stays so (not the
                 // detached kind: that needs to be told where it is)
-                if self.auto_repair && (!shot || self.shot_show == "sr-auto-repair") {
+                if self.auto_repair && !crate::conn::view_only() && (!shot || self.shot_show == "sr-auto-repair") {
                     for x in &d.srs {
                         let key = (id, x.rref.clone());
                         match d.sr_trouble(x) {
@@ -4563,7 +4563,7 @@ impl App {
                 }
                 // a VM whose mouse is a PS/2 mouse (no USB tablet) gets a USB tablet, from its next
                 // start, once: its pointer then follows yours and the console never holds the mouse
-                if !shot {
+                if !shot && !crate::conn::view_only() {
                     for v in d.vms.iter().filter(|v| v.virt_mode == "HVM" && !v.usb_tablet) {
                         if self.tablet_tried.insert(v.rref.clone()) {
                             self.tablet_queue.push((id, v.rref.clone()));
@@ -5614,7 +5614,7 @@ impl App {
                 Intent::About => {
                     self.dialog = Dialog::Message {
                         title: "About".into(),
-                        text: format!("Simple VM Manager {}\n\n{}", env!("CARGO_PKG_VERSION"), "A simpler console for virtualization servers: add servers, browse their pools, servers, virtual machines, storage and networks, and start, stop, restart, suspend or resume virtual machines.\n\nRuns on Windows, Linux and macOS, in a light or dark theme. It talks to servers over HTTPS (port 443) and accepts their certificates without asking."),
+                        text: format!("xcp-manager {}\n\nBased on Simple VM Manager (MIT).\n\n{}", env!("CARGO_PKG_VERSION"), "A simpler console for virtualization servers: add servers, browse their pools, servers, virtual machines, storage and networks, and start, stop, restart, suspend or resume virtual machines.\n\nRuns on Windows, Linux and macOS, in a light or dark theme. It talks to servers over HTTPS (port 443) and accepts their certificates without asking."),
                     }
                 }
             }
@@ -5640,7 +5640,7 @@ impl App {
         let fits = |level: u8, name: bool| {
             let w = |l: &str, rank: u8| if level >= rank { 32.0 } else { tool_width(ui, l) } + 2.0;
             let buttons: f32 = w("Connect", 3) + w("New VM", 2) + w("Convert", 2) + w("ISO Library", 2) + w("VM Storage", 2) + w("Templates", 2) + w("Snapshots", 2) + w("Networks", 2) + w("Updates", 2) + w("Advisor", 1) + w("Alerts", 2);
-            36.0 + 40.0 + 10.0 + 16.0 + buttons + if name { 160.0 } else { 0.0 } <= ui.available_width() // 160: the app's name
+            36.0 + 40.0 + 10.0 + 16.0 + buttons + if name { 160.0 } else { 0.0 } + if crate::conn::view_only() { 80.0 } else { 0.0 } <= ui.available_width() // 160: the app's name, 80: View only
         };
         let (level, with_name) = [(0, true), (0, false), (1, false), (2, true), (2, false), (3, true)].into_iter().find(|&(l, n)| fits(l, n)).unwrap_or((3, false));
         let compact = |rank: u8| level >= rank;
@@ -5739,17 +5739,24 @@ impl App {
             if resp.on_hover_text(tip).clicked() {
                 out.push(Intent::Alerts);
             }
-            // the app's name in the right corner (when there's room); a click shows About
-            if !with_name {
+            // the app's name in the right corner (when there's room); a click shows About. View
+            // only is said there whatever the room.
+            if !with_name && !crate::conn::view_only() {
                 return;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(8.0);
-                let font = FontId::new(15.5, FontFamily::Name("bold".into()));
-                let text = egui::RichText::new("Simple VM Manager").font(font).color(pal.ink);
-                let name = ui.add(egui::Label::new(text).sense(Sense::click())).on_hover_text("About Simple VM Manager").on_hover_cursor(egui::CursorIcon::PointingHand);
-                if name.clicked() {
-                    out.push(Intent::About);
+                if with_name {
+                    let font = FontId::new(15.5, FontFamily::Name("bold".into()));
+                    let text = egui::RichText::new("xcp-manager").font(font).color(pal.ink);
+                    let name = ui.add(egui::Label::new(text).sense(Sense::click())).on_hover_text("About xcp-manager").on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if name.clicked() {
+                        out.push(Intent::About);
+                    }
+                }
+                if crate::conn::view_only() {
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new("View only").size(12.5).color(pal.ink_soft)).on_hover_text("Nothing is changed on your servers. Turn this off in Settings.");
                 }
             });
         });
@@ -7315,7 +7322,7 @@ impl App {
         let (art, _) = ui.allocate_exact_size(vec2(172.0, 182.0), Sense::hover());
         paint_cloud(ui.painter(), art.min + vec2(-1.0, -4.0), &pal);
         ui.add_space(12.0);
-        ui.label(egui::RichText::new("Welcome to Simple VM Manager").font(FontId::new(20.0, FontFamily::Name("bold".into()))).color(pal.ink));
+        ui.label(egui::RichText::new("Welcome to xcp-manager").font(FontId::new(20.0, FontFamily::Name("bold".into()))).color(pal.ink));
         ui.add_space(8.0);
         ui.label(egui::RichText::new("Connect to a XenServer or XCP-ng server to see its pools, servers, virtual machines, storage and networks, and to use your VMs' consoles.").color(pal.ink_soft));
         ui.add_space(20.0);
@@ -9386,6 +9393,7 @@ impl App {
         let mut updates_on = self.check_updates;
         let mut repair_on = self.auto_repair;
         let mut clipboard_on = self.share_clipboard;
+        let mut view_only_on = crate::conn::view_only();
         let mut check_now = false;
         let mut start_update = false;
         let (update_checking, update_note, blocked) = (self.update_checking, self.update_note.clone(), self.update_blocked());
@@ -9707,7 +9715,7 @@ impl App {
                 });
             }
             Dialog::ConfirmClose { items, soon, .. } => {
-                dialog_window(ctx, "Close Simple VM Manager?").show(ctx, |ui| {
+                dialog_window(ctx, "Close xcp-manager?").show(ctx, |ui| {
                     ui.set_width(480.0);
                     ui.spacing_mut().item_spacing.y = 8.0;
                     if !items.is_empty() {
@@ -10315,7 +10323,7 @@ impl App {
                 let current = env!("CARGO_PKG_VERSION");
                 dialog_window(ctx, "Update").show(ctx, |ui| {
                     ui.set_width(420.0);
-                    ui.label(egui::RichText::new(format!("Simple VM Manager {} is out", d.release.version)).font(FontId::new(15.0, FontFamily::Name("bold".into()))).color(pal.ink));
+                    ui.label(egui::RichText::new(format!("xcp-manager {} is out", d.release.version)).font(FontId::new(15.0, FontFamily::Name("bold".into()))).color(pal.ink));
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(format!("You have {}.", current)).color(pal.ink_soft));
@@ -10468,6 +10476,12 @@ impl App {
                     }
                     ui.add_space(6.0);
                     ui.label(egui::RichText::new("Passwords are kept in your system's keychain, never in the app's own files.").size(12.0).color(pal.ink_soft));
+                    ui.add_space(18.0);
+
+                    heading(ui, "View only");
+                    tick(ui, &pal, &mut view_only_on, "Look, but change nothing");
+                    ui.add_space(2.0);
+                    ui.add(egui::Label::new(egui::RichText::new("Nothing that changes a server or a VM is sent, and consoles take no keys or clicks.").size(12.0).color(pal.ink_soft)).wrap());
                     ui.add_space(18.0);
 
                     heading(ui, "Storage");
@@ -10964,6 +10978,10 @@ impl App {
         if repair_on != self.auto_repair {
             self.auto_repair = repair_on;
             self.auto_tried.clear();
+            self.save_settings();
+        }
+        if view_only_on != crate::conn::view_only() {
+            crate::conn::VIEW_ONLY.store(view_only_on, std::sync::atomic::Ordering::Relaxed);
             self.save_settings();
         }
         if clipboard_on != self.share_clipboard {
@@ -11615,14 +11633,14 @@ impl eframe::App for App {
                 // (and its Actions open over it)
                 "console" | "console-actions" | "console-actions-windows" => out.push(Intent::Tab(Tab::Console)),
                 "update" | "update-progress" => {
-                    let release = update::Release { version: "9.9.0".into(), page: "https://github.com/jpaferreira-git/simple-vm-manager/releases".into(), download: Some(("https://example.invalid/a.tar.gz".into(), 9_540_306)), signature: Some("https://example.invalid/a.tar.gz.minisig".into()) };
+                    let release = update::Release { version: "9.9.0".into(), page: "https://github.com/acebmxer/xcp-manager/releases".into(), download: Some(("https://example.invalid/a.tar.gz".into(), 9_540_306)), signature: Some("https://example.invalid/a.tar.gz.minisig".into()) };
                     let transfer = (self.shot_show == "update-progress").then(|| {
                         let t = Arc::new(Transfer::default());
                         t.total.store(9_540_306, Ordering::Relaxed);
                         t.sent.store(4_100_000, Ordering::Relaxed);
                         t
                     });
-                    self.dialog = Dialog::Update(Box::new(UpdateDialog { release, exe: Some(PathBuf::from("/tmp/simple-vm-manager")), transfer, error: None }));
+                    self.dialog = Dialog::Update(Box::new(UpdateDialog { release, exe: Some(PathBuf::from("/tmp/xcp-manager")), transfer, error: None }));
                 }
                 "settings" => {
                     // two made-up saved passwords, one connecting at startup
@@ -12839,7 +12857,7 @@ const SHUT_DOWN_FIRST: &str = "Shut it down first: a copy of a running VM is lik
 /// where people can improve them): Make Template shows the command that downloads and runs the
 /// one for the VM's system. Copies of the app out there use these paths: keep them.
 fn generalize_page() -> String {
-    format!("https://github.com/{}/tree/main/generalize", crate::update::REPO)
+    format!("https://github.com/{}/tree/main/generalize", crate::update::UPSTREAM_REPO)
 }
 
 /// The command to paste in the VM: Windows' (for a Command Prompt or PowerShell as administrator;
@@ -12848,7 +12866,7 @@ fn generalize_page() -> String {
 fn generalize_command(windows: bool) -> String {
     // (from this version's tag, which doesn't move, not from main: what's run as root is what this
     // version was released with)
-    let raw = format!("https://raw.githubusercontent.com/{}/v{}/generalize", crate::update::REPO, env!("CARGO_PKG_VERSION"));
+    let raw = format!("https://raw.githubusercontent.com/{}/v{}/generalize", crate::update::UPSTREAM_REPO, env!("CARGO_PKG_VERSION"));
     if windows {
         format!("powershell -NoProfile -Command \"[Net.ServicePointManager]::SecurityProtocol='Tls12'; irm -UseBasicParsing {}/windows.ps1 | iex\"", raw)
     } else {
@@ -13346,14 +13364,7 @@ pub(crate) fn config_dir() -> Option<std::path::PathBuf> {
     } else {
         std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))
     }?;
-    let dir = base.join("SimpleVMManager");
-    // while the app was briefly called XenCraft, its settings, servers and sessions lived there:
-    // they move back once
-    let old = base.join("XenCraft");
-    if !dir.exists() && old.is_dir() {
-        let _ = std::fs::rename(&old, &dir);
-    }
-    Some(dir)
+    Some(base.join("xcp-manager"))
 }
 
 struct Settings {
@@ -13368,12 +13379,19 @@ struct Settings {
     /// The consoles share the clipboard with this computer (copies come here; a Windows VM gets
     /// this computer's).
     clipboard: bool,
+    /// Nothing that changes a server or a VM is sent.
+    view_only: bool,
 }
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { theme: ThemeMode::System, sidebar_open: true, zoom: 1.0, updates: true, repair: true, clipboard: true }
+        Settings { theme: ThemeMode::System, sidebar_open: true, zoom: 1.0, updates: true, repair: true, clipboard: true, view_only: true }
     }
+}
+
+/// The saved View only choice (on until it's turned off).
+pub(crate) fn saved_view_only() -> bool {
+    load_settings().view_only
 }
 
 fn load_settings() -> Settings {
@@ -13387,6 +13405,7 @@ fn load_settings() -> Settings {
                 "updates" => s.updates = v.trim() != "off",
                 "repair" => s.repair = v.trim() != "off",
                 "clipboard" => s.clipboard = v.trim() != "off",
+                "view_only" => s.view_only = v.trim() != "off",
                 "zoom" => s.zoom = v.trim().parse::<f32>().ok().filter(|z| (0.5..=3.0).contains(z)).unwrap_or(1.0),
                 _ => {}
             }
@@ -13399,7 +13418,7 @@ fn save_settings(s: &Settings) {
     let Some(dir) = config_dir() else { return };
     let _ = std::fs::create_dir_all(&dir);
     let on = |b: bool| if b { "on" } else { "off" };
-    let text = format!("theme={}\nsidebar={}\nzoom={:.2}\nupdates={}\nrepair={}\nclipboard={}\n", s.theme.as_str(), if s.sidebar_open { "open" } else { "folded" }, s.zoom, on(s.updates), on(s.repair), on(s.clipboard));
+    let text = format!("theme={}\nsidebar={}\nzoom={:.2}\nupdates={}\nrepair={}\nclipboard={}\nview_only={}\n", s.theme.as_str(), if s.sidebar_open { "open" } else { "folded" }, s.zoom, on(s.updates), on(s.repair), on(s.clipboard), on(s.view_only));
     let _ = std::fs::write(dir.join("settings.txt"), text);
 }
 

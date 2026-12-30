@@ -214,7 +214,7 @@ impl App {
         };
         let now = unix_now();
         let sub = format!("{} details  ·  {}  ·  {}", what, server, fmt_date_time(now, local_offset(now)));
-        let producer = format!("Simple VM Manager {}", env!("CARGO_PKG_VERSION"));
+        let producer = format!("xcp-manager {}", env!("CARGO_PKG_VERSION"));
         let (bytes, ext, kind) = if pdf { (dt::pdf(&title, &sub, &producer, &secs), "pdf", "PDF") } else { (dt::csv(&secs).into_bytes(), "csv", "CSV (spreadsheet)") };
         let name = format!("{} details.{}", file_name(&title), ext);
         let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);

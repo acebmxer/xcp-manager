@@ -77,7 +77,7 @@ fn save(s: &Store) {
     let Some(f) = file() else { return };
     let mut rows: Vec<_> = s.pins.iter().collect();
     rows.sort();
-    let mut text = String::from("# Simple VM Manager: each server's certificate (SHA-256) as first seen; a different one stops the connection.\n");
+    let mut text = String::from("# xcp-manager: each server's certificate (SHA-256) as first seen; a different one stops the connection.\n");
     for (h, fp) in rows {
         text.push_str(&format!("{} {}\n", h, fp));
     }

@@ -311,6 +311,10 @@ impl Remote {
     }
 
     fn send(&self, i: Input) {
+        // View only: the screen is shown, and no key, click or clipboard goes to the VM
+        if crate::conn::view_only() {
+            return;
+        }
         if pressed(&i) {
             self.shared.lock().unwrap().pressed_at = Some(Instant::now());
         }
@@ -609,7 +613,7 @@ pub fn snapshot(conn: &dyn Connection, vm_ref: &str, max_w: usize, wake: bool) -
     let shared = Mutex::new(Shared::new(Status::Connected, Some(Screen::new(w as usize, h as usize))));
     s.write_all(&set_pixel_format()).map_err(io_err)?;
     s.write_all(&set_encodings()).map_err(io_err)?;
-    if wake {
+    if wake && !crate::conn::view_only() {
         for down in [true, false] {
             s.write_all(&encode_input(Input::Key { down, keysym: CTRL.0, scancode: CTRL.1 }, false)).map_err(io_err)?;
         }

@@ -7,18 +7,18 @@
 #
 # It needs gh (signed in) and minisign (pacman -S minisign; or rsign, from cargo install
 # rsign2: the same keys and signatures). The key is
-# ~/.minisign/simple-vm-manager.key (or $SVM_SIGNING_KEY): keep a copy of it somewhere safe,
+# ~/.minisign/xcp-manager.key (or $SVM_SIGNING_KEY): keep a copy of it somewhere safe,
 # because without it no new version can be installed by the app's updater.
 set -euo pipefail
 
 tag="${1:-}"
 [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "usage: $0 vX.Y.Z" >&2; exit 2; }
-REPO=jpaferreira-git/simple-vm-manager
-ASSET=simple-vm-manager-linux-x86_64.tar.gz
-KEY="${SVM_SIGNING_KEY:-$HOME/.minisign/simple-vm-manager.key}"
+REPO=acebmxer/xcp-manager
+ASSET=xcp-manager-linux-x86_64.tar.gz
+KEY="${SVM_SIGNING_KEY:-$HOME/.minisign/xcp-manager.key}"
 PUB="${KEY%.key}.pub"
 # what the app checks: this name, this version, this file (src/update.rs, signed_for)
-COMMENT="simple-vm-manager $tag $ASSET"
+COMMENT="xcp-manager $tag $ASSET"
 
 [[ -f "$KEY" ]] || { echo "No signing key at $KEY" >&2; exit 1; }
 if command -v minisign >/dev/null; then

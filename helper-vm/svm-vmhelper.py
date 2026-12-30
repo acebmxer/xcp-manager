@@ -1,36 +1,28 @@
 #!/usr/bin/env python3
-# Helper VM for Simple VM Manager (https://github.com/jpaferreira-git/simple-vm-manager)
+# svm-vmhelper: a helper VM for xcp-manager.
 #
-# Free software under the MIT license, given as it is, with no warranty: read it before you run it.
+# Adapted from the Helper VM of Simple VM Manager 1.33.0 (helper-vm/svm-helper.py, 2.5.0):
+# https://github.com/jpaferreira-git/simple-vm-manager
+# Copyright (c) 2026 The Simple VM Manager authors. MIT license (see LICENSE), no warranty.
 #
-# It runs on a small Linux VM (or any Linux machine on the pool's network) and looks after a
-# XenServer / XCP-ng pool from outside it, through the pool's own API (XAPI over HTTPS, the
-# servers' certificates pinned at setup). Nothing is installed on the servers.
+# It runs on a small Linux VM and looks after a XenServer / XCP-ng pool from outside it, through
+# the pool's own API (XAPI over HTTPS, the servers' certificates pinned at setup). Nothing is
+# installed on the servers.
 #
-#   helper-vm/setup.sh       prepares the machine, then runs "svm-helper setup"
-#   svm-helper setup         the questions (run it again any time to change the answers)
-#   svm-helper.service       the service, as the unprivileged user svm-helper
+#   setup.sh                  prepares the machine, then runs "svm-vmhelper setup"
+#   svm-vmhelper.service      the service, as the unprivileged user svm-vmhelper
 #
-# Each minute it:
-#  - sends the pool's new alerts to Telegram, ntfy, Discord, Home Assistant or any webhook,
-#    explained in plain words by Claude when they're serious (with an Anthropic API key);
-#  - knocks on each server, and says when one stops answering, and when it's back;
-#  - says when it can't reach the pool at all (straight to your phone: the pool can't);
-#  - watches the services you name (Home Assistant, the NAS...) and says when one is down;
-#  - raises an alert when a storage is fuller than its limit (any kind of storage);
-#  - makes up a snapshot schedule's run that was missed (XenServer's plugin never does);
-#  - mounts shared storage again on a server that started before the NAS was there;
-#  - starts the VMs on its list in order, once, after the pool starts.
-# Each hour it compares the servers' clocks with the right time.
-# When Simple VM Manager converts VMs from VMware or Proxmox, it copies their disks straight from
-# the source into the pool (a few seconds after the app asks), so they don't pass through the
-# computer the app runs on.
-# On its schedule it backs up VMs (.xva) and the pool's database to a NAS share, and writes a
-# weekly health review of the pool (by Claude, or a plain summary without a key).
+# Each minute: the pool's new alerts to Telegram, ntfy, Discord, Home Assistant or a webhook; each
+# server checked; an unreachable pool reported; named services watched; full storage; a missed
+# snapshot schedule run once; shared storage mounted again; VMs started in order after the pool
+# starts. Hourly: the servers' clocks. Daily: the Advisor's checklist. Weekly: a health review.
+# When the app asks: a check, a test alert, disk copies for VMware / Proxmox conversions.
+# It updates on "sudo svm-vmhelper update" or the app's "Update it", and only to a newer release
+# signed with the release key.
 #
-# Its settings: /etc/svm-helper/config.json and secrets.json (the pool's password, the API key),
-# plus the pool's other_config "svm-helper" (where alerts go, and what the app's Helper tab
-# sets). Its heartbeat goes in the pool's other_config "svm-helper-vm", for the app to show.
+# Its settings are in /etc/svm-vmhelper: config.json, and secrets.cred (the pool's password and
+# Claude's token or key, encrypted by systemd-creds, with the VM's TPM when it has one). The pool's
+# other_config keys are the ones the desktop app reads, unchanged.
 
 import base64
 import calendar
@@ -67,15 +59,29 @@ import urllib.parse
 import urllib.request
 import xmlrpc.client
 
-VERSION = "2.5.0"
-REPO = "jpaferreira-git/simple-vm-manager"
-CONF_DIR = os.environ.get("SVM_HELPER_CONF", "/etc/svm-helper")
+# What the desktop app is told: above the original's numbers, so the app never offers to install
+# the original over this one. VERSION is this project's own release number.
+APP_VERSION = "1000.0.0"
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def read_version(folder=SCRIPT_DIR):
+    try:
+        with open(os.path.join(folder, "VERSION")) as f:
+            return f.read().strip()
+    except OSError:
+        return "0.0.0"
+
+
+VERSION = read_version()
+CONF_DIR = os.environ.get("SVM_VMHELPER_CONF", "/etc/svm-vmhelper")
 CONFIG = os.path.join(CONF_DIR, "config.json")
-SECRETS = os.path.join(CONF_DIR, "secrets.json")
-STATE_DIR = os.environ.get("SVM_HELPER_STATE", "/var/lib/svm-helper")
-APP_DIR = os.environ.get("SVM_HELPER_APP", "/opt/svm-helper")
-USER = "svm-helper"
-SERVICE = "svm-helper"
+SECRETS = os.path.join(CONF_DIR, "secrets.cred")
+STATE_DIR = os.environ.get("SVM_VMHELPER_STATE", "/var/lib/svm-vmhelper")
+APP_DIR = os.environ.get("SVM_VMHELPER_APP", "/opt/svm-vmhelper")
+USER = "svm-vmhelper"
+SERVICE = "svm-vmhelper"
+# The pool's other_config keys the desktop app uses: these keep the original's names.
 SETTINGS_KEY = "svm-helper"
 STATUS_KEY = "svm-helper-vm"
 MODEL = "claude-opus-5-5"
@@ -91,6 +97,8 @@ DEFAULT_CONFIG = {
     "language": "en",
     "self_vm": "",
     "watch": {"hosts": True, "clocks": True, "services": []},
+    "helper_id": "",
+    "sources": {},
     "claude": {"auth": "", "model": MODEL, "cli_model": "", "explain": True, "explain_priority": 2, "explain_per_day": 10, "review": {"on": True, "day": "Monday", "at": "08:00"}, "advice": {"on": True, "at": "07:00"}},
 }
 
@@ -271,9 +279,28 @@ ui = UI()
 
 # ---------------------------------------------------------------- small things
 
+HIDDEN = set()  # tokens and addresses that must never reach the log or the pool
+
+
+def hide(settings):
+    for c in (settings.get("channels") or {}).values():
+        for k in ("token", "url"):
+            v = str((c or {}).get(k) or "").strip() if isinstance(c, dict) else ""
+            if len(v) >= 8:
+                HIDDEN.add(v)
+
+
+def redact(text):
+    text = str(text)
+    for v in sorted(HIDDEN, key=len, reverse=True):
+        text = text.replace(v, "***")
+    return text
+
+
 def log(text):
     """One line in the log (and on the service's output); the log is cut to its newer half past
     a megabyte."""
+    text = redact(text)
     line = "%s %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), text)
     if AS_SERVICE:
         print(text, flush=True)
@@ -314,7 +341,7 @@ def load_json(path, default):
         return default
 
 
-def save_json(path, data, mode=0o660):
+def save_json(path, data, mode=0o600):
     tmp = path + ".new"
     with open_here(tmp, "w") as f:
         json.dump(data, f, indent=1, sort_keys=True)
@@ -334,12 +361,97 @@ def load_config():
     return merged(DEFAULT_CONFIG, load_json(CONFIG, {}))
 
 
+def tpm_device():
+    return os.path.exists("/dev/tpmrm0")
+
+
+def creds(*args, data=None):
+    """systemd-creds, which only root can use (the host key and the TPM are root's)."""
+    return subprocess.run(["systemd-creds"] + list(args), input=data, capture_output=True, timeout=120)
+
+
+SECRET_CACHE = None
+
+
 def load_secrets():
-    return load_json(SECRETS, {})
+    """The pool's password, Claude's token or key and the key that seals the state. The service
+    gets them decrypted from systemd (LoadCredentialEncrypted); root decrypts the file itself.
+    {} when there are none yet."""
+    global SECRET_CACHE
+    if SECRET_CACHE is not None:
+        return dict(SECRET_CACHE)
+    given = os.path.join(os.environ.get("CREDENTIALS_DIRECTORY") or "/nonexistent", "secrets")
+    if os.path.exists(given):
+        with open(given, "rb") as f:
+            raw = f.read()
+    elif os.path.exists(SECRETS):
+        r = creds("decrypt", "--name=secrets", SECRETS, "-")
+        if r.returncode != 0:
+            raise PoolError("couldn't unlock %s (run with sudo): %s" % (SECRETS, r.stderr.decode(errors="replace").strip()[-200:]))
+        raw = r.stdout
+    else:
+        return {}
+    v = json.loads(raw.decode("utf-8"))
+    SECRET_CACHE = v if isinstance(v, dict) else {}
+    return dict(SECRET_CACHE)
+
+
+def save_secrets(data):
+    """Encrypted into secrets.cred, bound to the TPM too when there is one. Whether it was."""
+    global SECRET_CACHE
+    os.makedirs(CONF_DIR, exist_ok=True)
+    tmp = SECRETS + ".new"
+    raw = json.dumps(data, sort_keys=True).encode()
+    ways = [("--with-key=host+tpm2", "--tpm2-pcrs=")] if tpm_device() else []
+    ways.append(("--with-key=host",))
+    said = ""
+    for way in ways:
+        r = creds("encrypt", "--name=secrets", *way, "-", tmp, data=raw)
+        if r.returncode == 0:
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, SECRETS)
+            SECRET_CACHE = dict(data)
+            return "--with-key=host+tpm2" in way
+        said = r.stderr.decode(errors="replace").strip()[-300:]
+    raise PoolError("couldn't encrypt the secrets: %s" % said)
 
 
 def state_path(name):
     return os.path.join(STATE_DIR, name + ".json")
+
+
+def sealer(secrets_):
+    key = secrets_.get("state_key")
+    if not key:
+        return None
+    from cryptography.fernet import Fernet
+    return Fernet(key.encode())
+
+
+def load_state(secrets_=None):
+    """state.json, with the settings (they hold the channels' tokens) unsealed."""
+    state = load_json(state_path("state"), {})
+    sealed = state.pop("settings_sealed", None)
+    if sealed:
+        try:
+            box = sealer(secrets_ if secrets_ is not None else load_secrets())
+            state["settings"] = json.loads(box.decrypt(sealed.encode()))
+            hide(state["settings"])
+        except Exception as e:
+            log("couldn't read where alerts go from its state: %s" % e.__class__.__name__)
+    return state
+
+
+def save_state(state, secrets_=None):
+    """state.json, never with a token in plain text."""
+    out = {k: v for k, v in state.items() if k != "settings"}
+    settings = state.get("settings")
+    if settings is not None:
+        out["channels_on"] = sorted(k for k, v in (settings.get("channels") or {}).items() if (v or {}).get("on"))
+        box = sealer(secrets_ if secrets_ is not None else load_secrets())
+        if box:
+            out["settings_sealed"] = box.encrypt(json.dumps(settings).encode()).decode()
+    save_json(state_path("state"), out)
 
 
 def on(cfg, *path, default=False):
@@ -474,7 +586,7 @@ def due(slot_at, days, last, now, window=6 * 3600):
 
 class CertificateChanged(Exception):
     def __init__(self, host, fingerprint):
-        Exception.__init__(self, "%s answered with a certificate this helper doesn't know (%s...): run 'sudo svm-helper trust' if you changed it" % (host, fingerprint[:16]))
+        Exception.__init__(self, "%s answered with a certificate this helper doesn't know (%s...): run 'sudo svm-vmhelper trust' if you changed it" % (host, fingerprint[:16]))
         self.host = host
         self.fingerprint = fingerprint
 
@@ -566,7 +678,7 @@ class Pool:
             tried.add(a)
             s = XenAPI.Session("https://" + bracket(a), transport=PinnedTransport(self.pins))
             try:
-                s.xenapi.login_with_password(self.user, self.password, "1.0", "svm-helper/" + VERSION)
+                s.xenapi.login_with_password(self.user, self.password, "1.0", "svm-vmhelper/" + VERSION)
             except XenAPI.Failure as f:
                 d = list(f.details or [])
                 if d and d[0] == "HOST_IS_SLAVE" and len(d) > 1:
@@ -605,7 +717,7 @@ class Pool:
         """A small HTTP GET of `path` from the coordinator (or `address`): its body."""
         conn = PinnedConnection(bracket(address or self.address), self.pins, timeout=timeout)
         try:
-            conn.request("GET", path + "?" + urllib.parse.urlencode(dict(query, session_id=self.sid)), headers={"User-Agent": "svm-helper/" + VERSION})
+            conn.request("GET", path + "?" + urllib.parse.urlencode(dict(query, session_id=self.sid)), headers={"User-Agent": "svm-vmhelper/" + VERSION})
             r = conn.getresponse()
             body = r.read()
             if r.status != 200:
@@ -622,7 +734,7 @@ class Pool:
         try:
             conn.putrequest("PUT", path + "?" + urllib.parse.urlencode(q))
             conn.putheader("Content-Length", str(size))
-            conn.putheader("User-Agent", "svm-helper/" + VERSION)
+            conn.putheader("User-Agent", "svm-vmhelper/" + VERSION)
             conn.endheaders()
             left = size
             while left > 0:
@@ -665,6 +777,7 @@ def read_settings(x, pool_ref):
             log("couldn't read where alerts go (its secret): %s" % short_error(e))
             hidden = {}
         v["channels"] = with_hidden(v.get("channels"), hidden)
+    hide(v)
     return v
 
 
@@ -717,12 +830,12 @@ def write_settings(x, pool_ref, settings):
 
 
 def write_other_config(x, cls, ref, key, value):
+    """One key of an object's other_config, in one call: the original removed it and then added it,
+    and lost it when the second call failed."""
     api = getattr(x, cls)
-    try:
-        api.remove_from_other_config(ref, key)
-    except Exception:
-        pass
-    api.add_to_other_config(ref, key, value)
+    oc = dict(api.get_other_config(ref))
+    oc[key] = value
+    api.set_other_config(ref, oc)
 
 
 def create_message(x, name, priority, cls, obj_uuid, body):
@@ -740,7 +853,7 @@ def post(url, payload, headers=None, timeout=15):
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=data, method="POST")
     req.add_header("Content-Type", "application/json")
-    req.add_header("User-Agent", "svm-helper/" + VERSION)
+    req.add_header("User-Agent", "svm-vmhelper/" + VERSION)
     for k, v in (headers or {}).items():
         req.add_header(k, v)
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -748,7 +861,7 @@ def post(url, payload, headers=None, timeout=15):
 
 
 def get_json(url, timeout=15):
-    req = urllib.request.Request(url, headers={"User-Agent": "svm-helper/" + VERSION})
+    req = urllib.request.Request(url, headers={"User-Agent": "svm-vmhelper/" + VERSION})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode("utf-8"))
 
@@ -757,12 +870,16 @@ def sends(settings):
     return any((c or {}).get("on") for c in (settings.get("channels") or {}).values())
 
 
-def send(settings, title, text, priority, pool_name, extra=None):
-    """Sends one alert to every channel that's on; what each said back ("ok" or why not)."""
+def send(settings, title, text, priority, pool_name, extra=None, only=None):
+    """Sends one alert to every channel that's on (or those of `only`); what each said back ("ok"
+    or why not)."""
+    hide(settings)
     channels = settings.get("channels", {}) or {}
+    if only is not None:
+        channels = {k: v for k, v in channels.items() if k in only}
     results = {}
     mark = PRIORITY_MARK.get(priority, "🔵")
-    payload = {"title": title, "message": text, "severity": PRIORITY_WORDS.get(priority, "Info").lower(), "priority": priority, "pool": pool_name, "source": "svm-helper"}
+    payload = {"title": title, "message": text, "severity": PRIORITY_WORDS.get(priority, "Info").lower(), "priority": priority, "pool": pool_name, "source": "svm-vmhelper"}
     payload.update(extra or {})
 
     def attempt(name, fn):
@@ -770,7 +887,7 @@ def send(settings, title, text, priority, pool_name, extra=None):
             fn()
             results[name] = "ok"
         except Exception as e:
-            results[name] = short_error(e)
+            results[name] = redact(short_error(e))
             log("couldn't send to %s: %s" % (name, short_error(e)))
 
     def body(head):
@@ -799,8 +916,8 @@ def send(settings, title, text, priority, pool_name, extra=None):
     return results
 
 
-def send_long(settings, title, text, pool_name):
-    """A long text (the weekly review) in pieces short enough for every channel."""
+def split_long(title, text):
+    """A long text (the weekly review) in pieces short enough for every channel: (title, piece)."""
     pieces, cur = [], ""
     for para in text.split("\n"):
         if len(cur) + len(para) + 1 > 3500 and cur:
@@ -809,11 +926,52 @@ def send_long(settings, title, text, pool_name):
         cur += para + "\n"
     if cur.strip():
         pieces.append(cur)
-    results = {}
-    for i, p in enumerate(pieces):
-        head = title if len(pieces) == 1 else "%s (%d/%d)" % (title, i + 1, len(pieces))
-        results = send(settings, head, p.strip(), 5, pool_name, {"name": "SVM_REVIEW"})
-    return results
+    return [(title if len(pieces) == 1 else "%s (%d/%d)" % (title, i + 1, len(pieces)), p.strip()) for i, p in enumerate(pieces)]
+
+
+# Alerts wait in state["outbox"] until every channel has taken them.
+OUTBOX_MOST = 500
+GIVE_UP_AFTER = 24 * 3600  # of trying; an alert held for quiet hours hasn't been tried
+SENT_A_LOOK = 10
+
+
+def queue_alert(state, title, text, priority, extra=None):
+    box = state.setdefault("outbox", [])
+    box.append({"title": title, "text": text, "priority": priority, "extra": extra or {}, "left": None, "tries": 0, "next": 0, "since": 0})
+    while len(box) > OUTBOX_MOST:
+        i = next((i for i, a in enumerate(box) if a["priority"] > 1), 0)
+        log("too many alerts waiting: dropped '%s'" % box.pop(i)["title"])
+
+
+def flush(state, settings, pool_name, now):
+    """Sends what waits: during quiet hours only critical alerts; a channel that fails is tried
+    again later (1, 2, 4... minutes, an hour at most) for a day. How many went out."""
+    box = state.get("outbox") or []
+    if not box:
+        return 0
+    if not sends(settings):
+        state["outbox"] = []
+        return 0
+    on_now = [k for k, c in (settings.get("channels") or {}).items() if (c or {}).get("on")]
+    quiet = in_quiet_hours(settings, now)
+    due_now = [a for a in box if a.get("next", 0) <= now and not (quiet and a["priority"] > 1)]
+    due_now.sort(key=lambda a: a["tries"] > 0)  # (new ones before retries; sort keeps the order)
+    sent = 0
+    for a in due_now[:SENT_A_LOOK]:
+        left = on_now if a["left"] is None else [k for k in a["left"] if k in on_now]
+        res = send(settings, a["title"], a["text"], a["priority"], pool_name, a["extra"], only=left) if left else {}
+        a["left"] = [k for k, v in res.items() if v != "ok"]
+        if any(v == "ok" for v in res.values()):
+            sent += 1
+        if a["left"]:
+            a["since"] = a.get("since") or now
+            a["tries"] += 1
+            a["next"] = now + min(60 * 2 ** (a["tries"] - 1), 3600) - 5
+            if now - a["since"] >= GIVE_UP_AFTER:
+                log("gave up sending '%s' to %s after a day" % (a["title"], ", ".join(a["left"])))
+                a["left"] = []
+    state["outbox"] = [a for a in box if a["left"] is None or a["left"]]
+    return sent
 
 
 def in_quiet_hours(settings, now):
@@ -905,7 +1063,7 @@ def claude_bin():
 
 class Claude:
     """Claude, for alerts explained and the weekly review written. Two ways to reach it, as chosen
-    at setup: the owner's Claude subscription, through Claude Code in print mode with the token
+    at setup: the owner's Claude subscription (Pro, Max or Ultra), through Claude Code in print mode with the token
     'claude setup-token' gave (no extra cost: it's the plan's own use); or an Anthropic API key,
     billed per use. Each answer is plain text, or None (the reason in the log, and last_error)."""
 
@@ -950,7 +1108,7 @@ class Claude:
         kept, a home of its own for the run (the prompt goes in on stdin)."""
         binary = claude_bin()
         if not binary:
-            return self.fail("Claude Code isn't installed for the helper (sudo svm-helper setup)")
+            return self.fail("Claude Code isn't installed for the helper (sudo svm-vmhelper setup)")
         home = tempfile.mkdtemp(prefix="svm-claude-")
         env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": home, "LANG": "C.UTF-8", "CLAUDE_CODE_OAUTH_TOKEN": self.token, "DISABLE_AUTOUPDATER": "1"}
         who = {}
@@ -997,7 +1155,7 @@ class Claude:
             except (TypeError, anthropic.BadRequestError):
                 r = client.messages.create(**args)  # (an SDK or account without fallbacks)
         except anthropic.AuthenticationError:
-            log("Claude: the API key was refused (sudo svm-helper setup to give another)")
+            log("Claude: the API key was refused (sudo svm-vmhelper setup to give another)")
             return None
         except anthropic.PermissionDeniedError:
             log("Claude: the API key can't use %s" % self.model)
@@ -1046,7 +1204,7 @@ class Claude:
         owner said about earlier checks (see notes_of)."""
         system = (
             "You are an experienced XenServer administrator checking a small pool at someone's home "
-            "against good practice, for the Advisor page of Simple VM Manager, the app they manage it "
+            "against good practice, for the Advisor page of xcp-manager, the app they manage it "
             "with. You get the checks the pool's helper made (JSON: an id, a topic, a status of ok, "
             "warn or bad, an English title and note, and the objects involved) and a detailed "
             "snapshot of the pool: its servers, storage, networks and every VM (its system, VM Tools, "
@@ -1118,7 +1276,7 @@ class Look:
 
     def save(self):
         try:
-            save_json(state_path("state"), self.state)
+            save_state(self.state, self.secrets)
         except OSError as e:
             log("couldn't save its state: %s" % e)
 
@@ -1333,41 +1491,41 @@ def forward(look):
     done = []
     st, now, x = look.state, look.now, look.x
     since = st.get("fwd_since")
-    if since is None:
-        st["fwd_since"] = now  # (from now on: nothing old is sent)
-        return done
-    if not sends(look.settings):
-        st["fwd_since"] = now
+    if since is None or not sends(look.settings):
+        st["fwd_since"] = st["fwd_start"] = now  # (from now on: nothing old is sent)
+        st["fwd_seen"] = {}
+        st["outbox"] = [] if not sends(look.settings) else st.get("outbox", [])
         return done
     try:
         worst = int(look.settings.get("min_priority", 3))
     except (TypeError, ValueError):
         worst = 3
+    # A margin back, and what was handled by its uuid: two alerts can share a second.
+    start = st.get("fwd_start", since)
     try:
-        msgs = x.message.get_since(xen_date(since))
+        msgs = x.message.get_since(xen_date(max(start, since - 300)))
     except Exception as e:
         log("couldn't read the pool's alerts: %s" % short_error(e))
-        return done
-    quiet = in_quiet_hours(look.settings, now)
+        msgs = {}
     c = look.conf.get("claude") or {}
     explain = look.claude.ready() and c.get("explain", True)
     day = time.strftime("%Y-%m-%d")
     if st.get("explained_day") != day:
         st["explained_day"], st["explained"] = day, 0
-    newest, sent, held = since, 0, 0
-    for m in sorted(msgs.values(), key=lambda m: xen_epoch(m.get("timestamp"))):
+    seen = st.setdefault("fwd_seen", {})
+    newest = since
+    for ref, m in sorted(msgs.items(), key=lambda kv: xen_epoch(kv[1].get("timestamp"))):
         t = xen_epoch(m.get("timestamp"))
-        newest = max(newest, t)
-        if t <= since:
+        uid = m.get("uuid") or ref
+        if t < int(start) or uid in seen:
             continue
+        seen[uid] = t
+        newest = max(newest, t)
         try:
             priority = int(m.get("priority", 5))
         except (TypeError, ValueError):
             priority = 5
-        if priority > worst or (quiet and priority > 1):
-            continue
-        if sent >= 10:
-            held += 1
+        if priority > worst:
             continue
         name = m.get("name", "")
         obj = object_name(x, m.get("cls", ""), m.get("obj_uuid", ""))
@@ -1377,14 +1535,24 @@ def forward(look):
             words = look.claude.explain(title, text, name, facts_for_claude(look))
             if words:
                 text = (text + "\n\n" if text else "") + "💡 " + words
-        send(look.settings, title, text, priority, look.pool_name, {"name": name, "object": obj})
-        sent += 1
-    if held:
-        send(look.settings, "%d more alerts" % held, "See them in Simple VM Manager or XenCenter.", 3, look.pool_name)
+        queue_alert(st, title, text, priority, {"name": name, "object": obj})
     st["fwd_since"] = newest
+    st["fwd_seen"] = {u: t for u, t in seen.items() if t >= newest - 600}
+    sent = flush(st, look.settings, look.pool_name, now)
     if sent:
         done.append("sent %d alert%s" % (sent, "" if sent == 1 else "s"))
     return done
+
+
+def queue_review(state):
+    """A review written to be sent: into the outbox, once."""
+    r = load_json(state_path("review"), {})
+    if not r.get("send"):
+        return
+    for title, piece in split_long("Weekly review of %s" % state.get("pool_name", "the pool"), r.get("text", "")):
+        queue_alert(state, title, piece, 5, {"name": "SVM_REVIEW"})
+    r["send"] = False
+    save_json(state_path("review"), r)
 
 
 def hosts_watch(look):
@@ -1452,7 +1620,7 @@ def probe(url, timeout=8):
         if u.scheme == "tcp":
             with socket.create_connection((u.hostname, u.port or 80), timeout=timeout):
                 return True, ""
-        req = urllib.request.Request(url, headers={"User-Agent": "svm-helper/" + VERSION})
+        req = urllib.request.Request(url, headers={"User-Agent": "svm-vmhelper/" + VERSION})
         try:
             with urllib.request.urlopen(req, timeout=timeout, context=unverified_context() if u.scheme == "https" else None) as r:
                 return r.status < 500, "it said %d" % r.status
@@ -1491,19 +1659,21 @@ def services(look):
 
 
 def heartbeat(look, started, force=False):
-    """Every five minutes: this helper's news in the pool, for Simple VM Manager to show."""
+    """Every five minutes: this helper's news in the pool, for xcp-manager to show."""
     st = look.state
     adv = load_json(state_path("advice"), {})
     test = load_json(state_path("test"), {})
-    upd = update_result()
-    fresh = max(adv.get("at", 0), test.get("at", 0), upd.get("at", 0)) > st.get("beat_at", 0) or st.get("beat_version") != VERSION
+    done = load_json(os.path.join(UPDATES_DIR, "update.json"), {})
+    fresh = max(adv.get("at", 0), test.get("at", 0), done.get("at", 0)) > st.get("beat_at", 0) or st.get("beat_version") != VERSION
     if not force and not fresh and look.now - st.get("beat_at", 0) < 300:
         return
     st["beat_at"], st["beat_version"] = look.now, VERSION
     r = load_json(state_path("review"), {})
     conf = look.conf
     news = {
-        "version": VERSION,
+        "version": APP_VERSION,
+        "release": VERSION,
+        "id": conf.get("helper_id", ""),
         "machine": socket.gethostname(),
         "address": my_address(look.pool.address),
         "vm": conf.get("self_vm", ""),
@@ -1517,14 +1687,33 @@ def heartbeat(look, started, force=False):
         "requests": 1,  # it answers the app's requests (REQUEST_KEY)
         "updates": 1 if can_update() else 0,  # it updates itself when asked
     }
+    if done:
+        news["update"] = done
     if test:
         news["test"] = test
-    if upd:
-        news["update"] = upd
     try:
         write_other_config(look.x, "pool", look.pool_ref, STATUS_KEY, json.dumps(news, sort_keys=True))
     except Exception as e:
         log("couldn't leave its heartbeat in the pool: %s" % short_error(e))
+
+
+# A helper's heartbeat older than this is no helper any more (it writes one every five minutes).
+HEARTBEAT_STALE = 12 * 60
+
+
+def other_helper(other_config, conf, now):
+    """The name of another helper that looks after this pool now, or "": two overwrite each
+    other's notes. The original's heartbeat has no id, so it always counts as another."""
+    try:
+        beat = json.loads((other_config or {}).get(STATUS_KEY, "") or "{}")
+        fresh = now - float(beat.get("last_look", 0)) < HEARTBEAT_STALE
+    except (ValueError, TypeError, AttributeError):
+        return ""
+    if not fresh or (beat.get("id") and beat.get("id") == conf.get("helper_id")):
+        return ""
+    if beat.get("vm") and beat.get("vm") in (conf.get("self_vm"), this_vm_uuid()):
+        return ""
+    return beat.get("machine") or "another machine"
 
 
 # ---------------------------------------------------------------- jobs that take a while
@@ -1787,22 +1976,18 @@ def plain_review(snap):
 
 
 def write_review(pool, conf, secrets, send_it=True):
-    """The weekly review, by Claude (or plain without a key): sent to the channels, kept in
-    review.json; its text."""
+    """The weekly review, by Claude (or plain without a key): kept in review.json, from where the
+    service sends it; its text."""
     x = pool.x
-    state = load_json(state_path("state"), {})
+    state = load_state(secrets)
     snap = snapshot_of_pool(x, state, week_load(pool))
     claude = Claude(conf, secrets)
     text = claude.review(snap) if claude.ready() else None
     by = "claude" if text else "plain"
     if not text:
         text = plain_review(snap)
-    if send_it:
-        settings = read_settings(x, x.pool.get_all()[0])
-        if sends(settings):
-            send_long(settings, "Weekly review of %s" % (snap.get("pool") or "the pool"), text, snap.get("pool") or "pool")
     try:
-        save_json(state_path("review"), {"at": int(time.time()), "by": by, "text": text})
+        save_json(state_path("review"), {"at": int(time.time()), "by": by, "text": text, "send": bool(send_it)})
     except OSError:
         pass
     return text
@@ -2091,9 +2276,9 @@ def advisor_checks(x, conf, state, now=None, load=None):
             elif left < 90:
                 expiring.append(who)
         if soon:
-            check("certificates", "security", "bad", "Certificates expire within a month: %s" % listed([n for _, n in soon]), "After that, apps can't connect to the server safely. Renew it, then run 'sudo svm-helper trust' on the Helper VM.", [n for _, n in soon], ("renew_cert", [u for u, _ in soon if u], [n for _, n in soon]))
+            check("certificates", "security", "bad", "Certificates expire within a month: %s" % listed([n for _, n in soon]), "After that, apps can't connect to the server safely. Renew it, then run 'sudo svm-vmhelper trust' on the Helper VM.", [n for _, n in soon], ("renew_cert", [u for u, _ in soon if u], [n for _, n in soon]))
         elif expiring:
-            check("certificates", "security", "warn", "Certificates expire within three months: %s" % listed([n for _, n in expiring]), "Plan to renew them, then run 'sudo svm-helper trust' on the Helper VM.", [n for _, n in expiring], ("renew_cert", [u for u, _ in expiring if u], [n for _, n in expiring]))
+            check("certificates", "security", "warn", "Certificates expire within three months: %s" % listed([n for _, n in expiring]), "Plan to renew them, then run 'sudo svm-vmhelper trust' on the Helper VM.", [n for _, n in expiring], ("renew_cert", [u for u, _ in expiring if u], [n for _, n in expiring]))
         elif certs:
             check("certificates", "security", "ok", "The servers' certificates are valid for months")
         if sends(settings):
@@ -2186,7 +2371,7 @@ def write_advice(pool, conf, secrets, request=0):
     """The Advisor's checklist: the checks, worded by Claude when it can be; left in the pool
     (ADVICE_KEY) for the app, and its outline in advice.json. The checklist."""
     x = pool.x
-    state = load_json(state_path("state"), {})
+    state = load_state(secrets)
     load = week_load(pool)
     checks = advisor_checks(x, conf, state, load=load)
     pool_ref = x.pool.get_all()[0]
@@ -2233,34 +2418,6 @@ def request_record(pool_rec):
     return v if isinstance(v, dict) else {}
 
 
-UPDATE_REF = re.compile(r"v\d+\.\d+\.\d+")  # a released version: never a branch
-UPDATER = os.path.join(APP_DIR, "update.sh")  # run as root by svm-helper-update.service
-# where update.sh (as root) leaves how an update went: a folder of root's, which the helper reads
-UPDATE_DONE = os.path.join(os.environ.get("SVM_HELPER_UPDATES", "/var/lib/svm-helper-update"), "update.json")
-
-
-def update_result():
-    """How the last update went. update.sh before 2.5.0 left it in the helper's own folder: the
-    one that updates to this version does, once."""
-    done = [d for d in (load_json(UPDATE_DONE, {}), load_json(state_path("update"), {})) if d]
-    return max(done, key=lambda d: d.get("at") if isinstance(d.get("at"), (int, float)) else 0) if done else {}
-
-
-def can_update():
-    """Whether this install updates itself when the app asks (setup.sh from 2.3 puts it there)."""
-    return os.access(UPDATER, os.X_OK)
-
-
-def ask_update(ref):
-    """Leaves the update the app asked for, for svm-helper-update.path to start (as root: the
-    helper can't install anything itself). Whether it could."""
-    if not UPDATE_REF.fullmatch(ref or "") or not can_update():
-        return False
-    with open(state_path("update").replace(".json", ".request"), "w") as f:
-        f.write(ref + "\n")
-    return True
-
-
 def send_test(pool, settings, pool_name, asked):
     """The app's "Send a test": a test alert to the channels as saved; what each said, in
     test.json and in the heartbeat, for the app."""
@@ -2298,6 +2455,8 @@ class Helper:
         self.reload()
 
     def reload(self):
+        global SECRET_CACHE
+        SECRET_CACHE = None
         self.conf = load_config()
         self.secrets = load_secrets()
         if self.pool:
@@ -2342,19 +2501,23 @@ class Helper:
                 text += "\nAnswering: %s\nNot answering: %s" % (", ".join(answering) or "none", ", ".join(silent) or "none")
             state["unreachable_since"] = now - 180
             add_event(state, now, "Couldn't reach the pool: " + why)
-            settings = state.get("settings", {})
-            if sends(settings):
-                send(settings, "Can't reach the pool %s" % state.get("pool_name", ""), text, 1, state.get("pool_name", "pool"))
+            if sends(state.get("settings", {})):
+                queue_alert(state, "Can't reach the pool %s" % state.get("pool_name", ""), text, 1)
 
     def look(self, state, now):
         if self.pool is None:
             self.pool = Pool(self.conf, self.secrets).connect()
+        other = other_helper(self.pool.x.pool.get_other_config(self.pool.x.pool.get_all()[0]), self.conf, now)
+        if other:
+            self.fails = 0
+            return ["another helper (%s) looks after this pool: shut one down" % other]
         look = Look(self.pool, self.conf, self.secrets, state, now)
         lost = state.pop("unreachable_since", None)
         if lost is not None:
             look.alert("SVM_POOL_BACK", 3, "Pool", look.pool_uuid, "Reached the pool again, after %s" % span(now - lost))
         self.fails = 0
         done = []
+        queue_review(state)
         steps = [remount, storage, schedules, hosts_watch, services, clocks, forward]
         for step in steps:
             try:
@@ -2400,13 +2563,11 @@ class Helper:
             t, settings, name = asked["test"], dict(look.settings), look.pool_name
             if self.spawn("test alert", lambda p, t=t: send_test(p, settings, name, t)):
                 answered["test"] = t
-        if self.run_jobs and asked.get("update", 0) > answered.get("update", 0):
+        if asked.get("update", 0) > answered.get("update", 0):
             answered["update"] = asked["update"]
-            ref = str(request_record(look.pool_rec).get("update_ref") or "")
-            if ask_update(ref):
-                done.append("updating to %s, as the app asked" % ref)
-            else:
-                log("the app asked for an update to '%s', which can't be done here" % ref)
+            # only the request is left here; root installs (svm-vmhelper-update.path)
+            open(os.path.join(STATE_DIR, UPDATE_REQUEST), "w").close()
+            log("an update, as the app asked")
         state["last_look"] = now
         heartbeat(look, self.started)
         look.save()
@@ -2419,10 +2580,12 @@ class Helper:
             log("settings read again")
         now = time.time()
         with TickLock():
-            state = load_json(state_path("state"), {})
+            failed = True
+            state = load_state(self.secrets)
             state["version"] = VERSION
             try:
                 done = self.look(state, now)
+                failed = False
                 for line in done:
                     log(line)
                 return done or ["all well"]
@@ -2430,7 +2593,7 @@ class Helper:
                 if now - state.get("cert_alert", 0) > 86400:
                     state["cert_alert"] = now
                     if sends(state.get("settings", {})):
-                        send(state["settings"], "The pool's certificate changed", str(e), 2, state.get("pool_name", "pool"))
+                        queue_alert(state, "The pool's certificate changed", str(e), 2)
                 log(str(e))
                 self.drop()
                 return [str(e)]
@@ -2440,7 +2603,10 @@ class Helper:
                 return ["can't reach the pool: %s" % short_error(e)]
             finally:
                 try:
-                    save_json(state_path("state"), state)
+                    # (what queued here goes out even when the pool can't be reached)
+                    if failed and state.get("settings"):
+                        flush(state, state["settings"], state.get("pool_name", "pool"), now)
+                    save_state(state, self.secrets)
                 except OSError:
                     pass
 
@@ -2456,7 +2622,7 @@ class Helper:
         signal.signal(signal.SIGHUP, lambda *a: setattr(self, "want_reload", True))
         log("Helper VM %s started" % VERSION)
         if not (self.conf.get("pool") or {}).get("hosts"):
-            log("no pool set yet: run 'sudo svm-helper setup'")
+            log("no pool set yet: run 'sudo svm-vmhelper setup'")
         if self.run_jobs:
             threading.Thread(target=copies, args=(self,), name="copies", daemon=True).start()
         while not self.stop.is_set():
@@ -2494,64 +2660,104 @@ def askpass_script():
     return path
 
 
-def open_source(job, password):
-    """A disk's bytes at its source, as Simple VM Manager's job says: (something with .read(n),
+def source_of(job):
+    """(kind, address, port) of where a copy's job reads from."""
+    if job.get("kind") == "http":
+        u = urllib.parse.urlsplit(job.get("url") or "")
+        if u.scheme.lower() != "https" or not u.hostname or u.username or u.password:
+            raise PoolError("a source that isn't a plain https:// address")
+        return "https", u.hostname.lower(), u.port or 443
+    return "ssh", str(job.get("host", "")).strip("[]").lower(), int(job.get("port") or 22)
+
+
+def source_key(kind, address, port):
+    return "%s:%s:%d" % (kind, address, port)
+
+
+def approved_source(sources, job):
+    """What was approved for the job's source; refuses (before anything is sent) otherwise."""
+    kind, address, port = source_of(job)
+    entry = (sources or {}).get(source_key(kind, address, port))
+    if not entry:
+        shown = bracket(address) if port == (443 if kind == "https" else 22) else "%s:%d" % (bracket(address), port)
+        raise PoolError("%s isn't approved, so its password wasn't sent: on the helper VM run 'sudo svm-vmhelper approve %s %s'" % (address, "vmware" if kind == "https" else "proxmox", shown))
+    return entry
+
+
+def open_source(job, password, sources):
+    """A disk's bytes at its source, as xcp-manager's job says: (something with .read(n),
     its size, what ends it). "http": an ESXi datastore's flat file; "ssh": a command on a Proxmox
-    server that prints the size on its first line, then the bytes."""
+    server that prints the size on its first line, then the bytes. Only a source approved on this
+    VM, and only with the certificate or host key approved then."""
     kind = job.get("kind")
     size = int(job.get("size") or 0)
+    if kind not in ("http", "ssh"):
+        raise PoolError("a copy of a kind not known (%s)" % kind)
+    entry = approved_source(sources, job)
+    _, address, port = source_of(job)
     if kind == "http":
-        req = urllib.request.Request(job["url"], headers={"User-Agent": "svm-helper/" + VERSION})
+        u = urllib.parse.urlsplit(job["url"])
+        # (http.client follows no redirect, so the password goes to this server only)
+        conn = PinnedConnection("%s:%d" % (bracket(address), port), {entry.get("fingerprint")}, timeout=120)
         token = base64.b64encode(("%s:%s" % (job.get("user", ""), password)).encode()).decode()
-        req.add_header("Authorization", "Basic " + token)
         try:
-            r = urllib.request.urlopen(req, context=unverified_context(), timeout=120)
-        except urllib.error.HTTPError as e:
-            raise PoolError("the source said %d %s" % (e.code, e.reason))
+            conn.request("GET", (u.path or "/") + ("?" + u.query if u.query else ""), headers={"User-Agent": "svm-vmhelper/" + VERSION, "Authorization": "Basic " + token})
+            r = conn.getresponse()
+        except CertificateChanged as e:
+            raise PoolError("%s answers with a different certificate than the approved one (%s...): nothing was sent; approve it again if you changed it" % (address, e.fingerprint[:16]))
+        if r.status != 200:
+            conn.close()
+            raise PoolError("the source said %d %s" % (r.status, r.reason))
         n = int(r.headers.get("Content-Length") or 0)
         if size and n and n != size:
-            r.close()
+            conn.close()
             raise PoolError("the source sends %d bytes for a disk of %d" % (n, size))
-        return r, n or size, r.close
-    if kind == "ssh":
-        home = os.environ.get("HOME") or STATE_DIR
-        known = os.path.join(home, ".ssh", "known_hosts")
-        os.makedirs(os.path.dirname(known), mode=0o700, exist_ok=True)
-        env = dict(os.environ, SSH_ASKPASS=askpass_script(), SSH_ASKPASS_REQUIRE="force", DISPLAY=os.environ.get("DISPLAY", ":0"), SVM_SSH_PASSWORD=password)
-        cmd = [
-            "ssh", "-T", "-o", "BatchMode=no", "-o", "StrictHostKeyChecking=accept-new", "-o", "UserKnownHostsFile=" + known,
-            "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=30", "-o", "NumberOfPasswordPrompts=1",
-            "-o", "PubkeyAuthentication=no", "-o", "PreferredAuthentications=password,keyboard-interactive",
-            "-p", str(job.get("port") or 22), "-l", job.get("user") or "root", "--", job["host"], job["command"],
-        ]
-        try:
-            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, start_new_session=True)
-        except FileNotFoundError:
-            raise PoolError("this machine has no ssh client: run setup.sh again (it installs one)")
+        return r, n or size, conn.close
+    home = os.environ.get("HOME") or STATE_DIR
+    os.makedirs(os.path.join(home, ".ssh"), mode=0o700, exist_ok=True)
+    fd, known = tempfile.mkstemp(prefix="known-", dir=os.path.join(home, ".ssh"))
+    with os.fdopen(fd, "w") as f:
+        f.write("".join(k + "\n" for k in entry.get("keys") or []))
+    env = dict(os.environ, SSH_ASKPASS=askpass_script(), SSH_ASKPASS_REQUIRE="force", DISPLAY=os.environ.get("DISPLAY", ":0"), SVM_SSH_PASSWORD=password)
+    cmd = [
+        "ssh", "-F", "none", "-T", "-o", "BatchMode=no", "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=" + known,
+        "-o", "GlobalKnownHostsFile=/dev/null", "-o", "UpdateHostKeys=no",
+        "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=30", "-o", "NumberOfPasswordPrompts=1",
+        "-o", "PubkeyAuthentication=no", "-o", "PreferredAuthentications=password,keyboard-interactive",
+        "-p", str(port), "-l", job.get("user") or "root", "--", address, job["command"],
+    ]
+    try:
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, start_new_session=True)
+    except FileNotFoundError:
+        os.unlink(known)
+        raise PoolError("this machine has no ssh client: run setup.sh again (it installs one)")
 
-        def end():
-            proc.kill()
-            proc.wait()
-
-        first = proc.stdout.readline()
+    def end():
+        proc.kill()
+        proc.wait()
         try:
-            n = int(first.strip())
-        except ValueError:
-            end()
-            said = [l for l in proc.stderr.read().decode(errors="replace").splitlines() if l.strip() and "Permanently added" not in l]
-            raise PoolError("ssh to %s: %s" % (job["host"], (said[-1] if said else first.decode(errors="replace").strip()) or "no answer"))
-        if size and n != size:
-            end()
-            raise PoolError("the disk is %d bytes there, not %d" % (n, size))
-        return proc.stdout, n, end
-    raise PoolError("a copy of a kind not known (%s)" % kind)
+            os.unlink(known)
+        except OSError:
+            pass
+
+    first = proc.stdout.readline()
+    try:
+        n = int(first.strip())
+    except ValueError:
+        end()
+        said = [l for l in proc.stderr.read().decode(errors="replace").splitlines() if l.strip()]
+        raise PoolError("ssh to %s: %s" % (address, (said[-1] if said else first.decode(errors="replace").strip()) or "no answer"))
+    if size and n != size:
+        end()
+        raise PoolError("the disk is %d bytes there, not %d" % (n, size))
+    return proc.stdout, n, end
 
 
 def copy_disk(pool, task, job, password):
     """One disk into its VDI: the source's bytes sent on to PUT /import_raw_vdi with the app's
     task, which the pool moves along and ends (the app follows it, and destroys it)."""
     vdi = pool.x.VDI.get_by_uuid(job["vdi"])
-    src, size, end = open_source(job, password)
+    src, size, end = open_source(job, password, load_config().get("sources"))
     try:
         pool.upload("/import_raw_vdi", {"vdi": vdi, "task_id": task, "format": job.get("format") or "raw"}, src, size, address=job.get("address") or None)
     finally:
@@ -2565,10 +2771,10 @@ def copy_job(helper, task, job):
     try:
         p = Pool(helper.conf, helper.secrets).connect()
         password = p.x.secret.get_value(p.x.secret.get_by_uuid(job["secret"])) if job.get("secret") else ""
-        log("copying a disk for Simple VM Manager (%s, %s)" % (job.get("kind"), gb(int(job.get("size") or 0))))
+        log("copying a disk for xcp-manager (%s, %s)" % (job.get("kind"), gb(int(job.get("size") or 0))))
         t0 = time.time()
         size = copy_disk(p, task, job, password)
-        log("copied a disk for Simple VM Manager (%s in %s)" % (gb(size), span(time.time() - t0)))
+        log("copied a disk for xcp-manager (%s in %s)" % (gb(size), span(time.time() - t0)))
     except Exception as e:
         why = short_error(e)
         log("a disk copy failed: %s" % why)
@@ -2583,7 +2789,7 @@ def copy_job(helper, task, job):
 
 
 def job_problem(job):
-    """What's wrong with a copy's job, or None: only what Simple VM Manager asks for is done."""
+    """What's wrong with a copy's job, or None: only what xcp-manager asks for is done."""
     if not isinstance(job, dict):
         return "not a job"
     for k in ("vdi", "secret"):
@@ -2610,7 +2816,7 @@ def job_problem(job):
 
 
 def copy_proven(x, task, job, text):
-    """Whether Simple VM Manager asked for this copy. Anyone logged in to the pool may make a task
+    """Whether xcp-manager asked for this copy. Anyone logged in to the pool may make a task
     and write in it, even with a read-only role; only a pool operator (or above) may make or change
     a secret. So the app gives each copy a secret that names its task and holds its job word for
     word, and a copy without one is left alone: it could have this helper (logged in as root)
@@ -2624,7 +2830,7 @@ def copy_proven(x, task, job, text):
 
 
 def claim_copies(x, machine, running, refused=None):
-    """The copies Simple VM Manager asked for and nobody took yet: each claimed (a key XAPI adds
+    """The copies xcp-manager asked for and nobody took yet: each claimed (a key XAPI adds
     once only, so two helpers can't both take one). (task, job) of those claimed. A copy it didn't
     ask for (see copy_proven) is left alone, and said once (`refused`: the tasks said so far)."""
     out = []
@@ -2639,7 +2845,7 @@ def claim_copies(x, machine, running, refused=None):
             continue
         why = job_problem(job)
         if why is None and not copy_proven(x, ref, job, oc[COPY_JOB]):
-            why = "it doesn't come with Simple VM Manager's proof (an older Simple VM Manager, or not the app at all)"
+            why = "it doesn't come with xcp-manager's proof (an older xcp-manager, or not the app at all)"
         if why:
             refused.add(ref)
             log("a disk copy asked for in task %s was left alone: %s" % (t.get("uuid") or ref, why))
@@ -2653,7 +2859,7 @@ def claim_copies(x, machine, running, refused=None):
 
 
 def copies(helper):
-    """The copies thread: every few seconds, the disk copies Simple VM Manager hands over (tasks
+    """The copies thread: every few seconds, the disk copies xcp-manager hands over (tasks
     carrying "svm-copy"), each run in its own thread."""
     machine = socket.gethostname()
     running = {}
@@ -2674,8 +2880,11 @@ def copies(helper):
                 del running[ref]
             helper.stop.wait(3)
         except CertificateChanged as e:
-            log("disk copies stopped: %s" % e)
-            return
+            log("disk copies wait: %s" % e)
+            if pool:
+                pool.close()
+            pool = None
+            helper.stop.wait(300)
         except Exception as e:
             log("disk copies: %s" % short_error(e))
             if pool:
@@ -2687,7 +2896,7 @@ def copies(helper):
 
 
 class TickLock:
-    """One look at a time (the service's, or 'svm-helper check')."""
+    """One look at a time (the service's, or 'svm-vmhelper check')."""
 
     def __enter__(self):
         self.f = open(os.path.join(STATE_DIR, "look.lock"), "w")
@@ -2704,7 +2913,7 @@ class TickLock:
 def need_pool():
     conf, sec = load_config(), load_secrets()
     if not (conf.get("pool") or {}).get("hosts"):
-        die("No pool set yet: run 'sudo svm-helper setup' first.")
+        die("No pool set yet: run 'sudo svm-vmhelper setup' first.")
     try:
         return ui.spin("Connecting to the pool", lambda: Pool(conf, sec).connect()), conf, sec
     except (PoolError, CertificateChanged, OSError):
@@ -2718,7 +2927,7 @@ def die(text):
 
 def cmd_status(args):
     conf = load_config()
-    state = load_json(state_path("state"), {})
+    state = load_state()
     r = load_json(state_path("review"), {})
     active = subprocess.run(["systemctl", "is-active", SERVICE], capture_output=True, text=True).stdout.strip() or "unknown"
     ui.banner("Helper VM %s" % VERSION, "looking after the pool '%s'" % state.get("pool_name", "?"))
@@ -2727,14 +2936,14 @@ def cmd_status(args):
     print("  %s Service: %s" % (dot, active))
     last = state.get("last_look")
     print("  %s Last look: %s" % (ui.green("●") if last and time.time() - last < 180 else ui.yellow("●"), ("%s ago" % span(time.time() - last)) if last else "never"))
-    ch = [k for k, v in (state.get("settings", {}).get("channels") or {}).items() if (v or {}).get("on")]
-    print("  %s Alerts go to: %s" % (ui.green("●") if ch else ui.yellow("●"), ", ".join(ch) or "nowhere yet (sudo svm-helper setup)"))
-    cl = Claude(conf, load_secrets()) if os.access(SECRETS, os.R_OK) or not os.path.exists(SECRETS) else None
-    print("  %s Claude: %s" % (ui.green("●") if cl and cl.ready() else ui.dim("●"), ("on, through " + cl.how()) if cl and cl.ready() else ("off" if cl and cl.mode == "off" else "not working (sudo svm-helper setup)" if cl else "?")))
+    ch = state.get("channels_on") or sorted(k for k, v in (state.get("settings", {}).get("channels") or {}).items() if (v or {}).get("on"))
+    print("  %s Alerts go to: %s" % (ui.green("●") if ch else ui.yellow("●"), ", ".join(ch) or "nowhere yet (sudo svm-vmhelper setup)"))
+    cl = Claude(conf, load_secrets())
+    print("  %s Claude: %s" % (ui.green("●") if cl and cl.ready() else ui.dim("●"), ("on, through " + cl.how()) if cl and cl.ready() else ("off" if cl and cl.mode == "off" else "not working (sudo svm-vmhelper setup)" if cl else "?")))
     rv = (conf.get("claude") or {}).get("review") or {}
     print("  %s Weekly review: %s" % (ui.green("●") if rv.get("on", True) else ui.dim("●"), ("%ss at %s; last %s" % (rv.get("day", "Monday"), rv.get("at", "08:00"), ("%s ago" % span(time.time() - r["at"])) if r.get("at") else "never")) if rv.get("on", True) else "off"))
     ad = load_json(state_path("advice"), {})
-    print("  %s Advisor: %s" % (ui.red("●") if ad.get("bad") else ui.yellow("●") if ad.get("warn") else ui.green("●") if ad.get("at") else ui.dim("●"), ("last checked %s ago: %d to fix, %d to look at" % (span(time.time() - ad["at"]), ad.get("bad", 0), ad.get("warn", 0))) if ad.get("at") else "not checked yet ('svm-helper advise')"))
+    print("  %s Advisor: %s" % (ui.red("●") if ad.get("bad") else ui.yellow("●") if ad.get("warn") else ui.green("●") if ad.get("at") else ui.dim("●"), ("last checked %s ago: %d to fix, %d to look at" % (span(time.time() - ad["at"]), ad.get("bad", 0), ad.get("warn", 0))) if ad.get("at") else "not checked yet ('sudo svm-vmhelper advise')"))
     svc = (conf.get("watch") or {}).get("services") or []
     if svc:
         down = [s.get("name") for s in svc if (state.get("services", {}).get(s.get("url")) or {}).get("down_since")]
@@ -2748,7 +2957,7 @@ def cmd_status(args):
 
 def cmd_check(args):
     if not (load_config().get("pool") or {}).get("hosts"):
-        die("No pool set yet: run 'sudo svm-helper setup' first.")
+        die("No pool set yet: run 'sudo svm-vmhelper setup' first.")
     h = Helper(jobs=False)
     done = ui.spin("One look at the pool", h.tick)
     h.drop()
@@ -2762,7 +2971,7 @@ def cmd_test(args):
     p = x.pool.get_all()[0]
     settings = read_settings(x, p)
     if not sends(settings):
-        die("No channel is on: run 'sudo svm-helper setup' to choose where alerts go.")
+        die("No channel is on: run 'sudo svm-vmhelper setup' to choose where alerts go.")
     res = ui.spin("Sending a test alert", lambda: send(settings, "A test from the Helper VM", "If you see this, alerts reach you here.", 3, x.pool.get_name_label(p) or "pool"))
     for k, v in res.items():
         (ui.ok if v == "ok" else ui.fail)("%s: %s" % (k, "reached" if v == "ok" else v))
@@ -2778,7 +2987,9 @@ def cmd_review(args):
         print("    " + line)
     print()
     if not send_it:
-        ui.note("Not sent: 'svm-helper review --send' sends it to your channels too.")
+        ui.note("Not sent: 'sudo svm-vmhelper review --send' sends it to your channels too.")
+    else:
+        ui.note("The service sends it within a minute (after quiet hours, if they're on now).")
     pool.close()
 
 
@@ -2797,13 +3008,13 @@ def cmd_advise(args):
             for line in textwrap.wrap(c.get("note") or "", 70):
                 print("        " + ui.dim(line))
     print()
-    ui.note("Left in the pool too: Simple VM Manager's Advisor page shows it.")
+    ui.note("Left in the pool too: xcp-manager's Advisor page shows it.")
 
 
 def cmd_xapi(args):
     """One Python expression on the pool's API (x is session.xenapi): its result as JSON."""
     if not args:
-        die("Usage: svm-helper xapi 'x.VM.get_all_records()'")
+        die("Usage: sudo svm-vmhelper xapi 'x.VM.get_all_records()'")
     pool, conf, sec = need_pool()
     env = {"x": pool.x, "pool": pool, "json": json, "time": time}
     try:
@@ -2829,7 +3040,7 @@ def cmd_trust(args):
     conf = load_config()
     hosts = (conf.get("pool") or {}).get("hosts") or []
     if not hosts:
-        die("No pool set yet: run 'sudo svm-helper setup' first.")
+        die("No pool set yet: run 'sudo svm-vmhelper setup' first.")
     pins = []
     for a in hosts:
         try:
@@ -2842,8 +3053,7 @@ def cmd_trust(args):
         pins.append(fp)
     if pins and ui.yes("Trust these certificates?", True):
         conf["pool"]["pins"] = sorted(set(pins))
-        save_json(CONFIG, conf, 0o640)
-        chown_conf(CONFIG)
+        save_config(conf)
         restart_service()
         ui.ok("Saved; the service uses them from now on.")
 
@@ -2870,12 +3080,21 @@ def asked(conf, key, prompt, default=True):
     return said
 
 
-def save_conf(conf, secrets_):
+def save_config(conf):
     os.makedirs(CONF_DIR, exist_ok=True)
     save_json(CONFIG, conf, 0o640)
-    save_json(SECRETS, secrets_, 0o640)
     chown_conf(CONFIG)
-    chown_conf(SECRETS)
+
+
+def save_conf(conf, secrets_):
+    """The settings, and the secrets encrypted. Whether the TPM holds them too (None: no secrets)."""
+    save_config(conf)
+    if not secrets_:
+        return None
+    if not secrets_.get("state_key"):
+        from cryptography.fernet import Fernet
+        secrets_["state_key"] = Fernet.generate_key().decode()
+    return save_secrets(secrets_)
 
 
 def ask_address(v):
@@ -2888,7 +3107,7 @@ def ask_address(v):
 
 def setup_pool(n, total, conf, sec):
     ui.step(n, total, "Your pool")
-    ui.note("Any of its servers will do: a member sends this helper on to the coordinator. It logs in like Simple VM Manager does, with the pool's root user.")
+    ui.note("Any of its servers will do: a member sends this helper on to the coordinator. It logs in like xcp-manager does, with the pool's root user.")
     p = conf["pool"]
     address = ui.ask("Server address", (p.get("hosts") or [""])[0], check=ask_address)
     user = ui.ask("User", p.get("user") or "root")
@@ -2920,7 +3139,7 @@ def setup_pool(n, total, conf, sec):
             return setup_pool(n, total, conf, sec)
         s = XenAPI.Session("https://" + bracket(target), transport=PinnedTransport(pins))
         try:
-            s.xenapi.login_with_password(user, password, "1.0", "svm-helper-setup")
+            s.xenapi.login_with_password(user, password, "1.0", "svm-vmhelper-setup")
             ui.ok("Logged in to %s as %s" % (target, user))
             break
         except XenAPI.Failure as f:
@@ -2935,6 +3154,11 @@ def setup_pool(n, total, conf, sec):
             raise
     x = s.xenapi
     pool_ref = x.pool.get_all()[0]
+    conf.setdefault("helper_id", "")
+    conf["helper_id"] = conf["helper_id"] or pysecrets.token_hex(8)
+    other = other_helper(x.pool.get_other_config(pool_ref), conf, time.time())
+    if other:
+        die("Another helper (%s) is looking after this pool. Only one may: shut it down, wait %d minutes, then run setup again." % (other, HEARTBEAT_STALE // 60))
     pool_name = x.pool.get_name_label(pool_ref) or "(no name)"
     hosts = x.host.get_all_records()
     vms = {r: v for r, v in x.VM.get_all_records().items() if not v["is_a_template"] and not v["is_a_snapshot"] and not v["is_control_domain"]}
@@ -2942,15 +3166,26 @@ def setup_pool(n, total, conf, sec):
     ui.ok("Pool %s: %d server%s, %d VMs, %s %s" % (ui.bold(pool_name), len(hosts), "" if len(hosts) == 1 else "s", len(vms), brand.get("product_brand", ""), brand.get("product_version", "")))
     addresses = [target]
     master = x.pool.get_master(pool_ref)
+    unseen = []
     for ref, h in sorted(hosts.items(), key=lambda kv: kv[0] != master):
         a = h.get("address", "")
         if a and a not in addresses:
             addresses.append(a)
         try:
-            pins.add(cert_fingerprint(a))
+            fp = cert_fingerprint(a)
+            if fp not in pins:
+                unseen.append((h.get("name_label"), a, fp))
             ui.ok("%s %s%s" % (h.get("name_label"), ui.dim(a), ui.dim("  · coordinator") if ref == master else ""))
         except OSError as e:
-            ui.warn("%s %s: not answering now (%s)" % (h.get("name_label"), a, short_error(e)))
+            ui.warn("%s %s: not answering now (%s); 'sudo svm-vmhelper trust' adds it later" % (h.get("name_label"), a, short_error(e)))
+    if unseen:
+        ui.note("The other servers' certificates, to trust too:")
+        for name, a, fp in unseen:
+            l1, l2 = pretty_fingerprint(fp)
+            print("          %s %s\n          SHA-256  %s\n                   %s" % (ui.bold(name), a, l1, l2))
+        if not ui.yes("Trust these servers?", True):
+            raise KeyboardInterrupt
+        pins.update(fp for _, _, fp in unseen)
     conf["pool"] = {"hosts": addresses, "user": user, "pins": sorted(pins)}
     sec["pool_password"] = password
 
@@ -2977,23 +3212,6 @@ def setup_pool(n, total, conf, sec):
     else:
         ui.info("This machine isn't one of the pool's VMs (fine: it looks after it from outside).")
 
-    # the older add-on in the servers themselves: not needed with this one
-    found = []
-    for ref, h in hosts.items():
-        try:
-            x.host.call_plugin(ref, "svm-helper", "version", {})
-            found.append((ref, h["name_label"]))
-        except Exception:
-            pass
-    if found:
-        ui.warn("The Server Helper add-on is installed on %s. This VM does its work now; both would send every alert twice." % ", ".join(n for _, n in found))
-        if ui.yes("Remove it from those servers?", True):
-            for ref, name in found:
-                try:
-                    x.host.call_plugin(ref, "svm-helper", "uninstall", {})
-                    ui.ok("Removed from %s" % name)
-                except Exception as e:
-                    ui.fail("%s: %s" % (name, short_error(e)))
     return s, x, pool_ref, pool_name, hosts, vms
 
 
@@ -3026,7 +3244,7 @@ def setup_alerts(n, total, x, pool_ref, pool_name):
                 me = ui.spin("Checking the bot", lambda: get_json("https://api.telegram.org/bot%s/getMe" % token))
                 ui.ok("Bot @%s" % me.get("result", {}).get("username", "?"))
             except Exception:
-                ui.warn("Telegram didn't take that token; check it later with 'svm-helper test'.")
+                ui.warn("Telegram didn't take that token; check it later with 'sudo svm-vmhelper test'.")
             chat = old.get("chat", "")
             ui.note("Now send any message to your bot (or add it to a group and write there), then press Enter: this helper finds the chat by itself.")
             ui.ask("Press Enter when you've sent it", " ", keep_hint="")
@@ -3061,7 +3279,7 @@ def setup_alerts(n, total, x, pool_ref, pool_name):
         i = ui.pick("Which alerts reach you?", ["Critical and major only", "Warnings too (recommended)", "Everything, information too"], levels.index(now_level) if now_level in levels else 1)
         settings["min_priority"] = levels[i]
     write_settings(x, pool_ref, settings)
-    ui.ok("Saved in the pool (Simple VM Manager's Helper tab shows the same)")
+    ui.ok("Saved in the pool (xcp-manager's Helper tab shows the same)")
     if sends(settings):
         res = ui.spin("Sending a test alert", lambda: send(settings, "Hello from the Helper VM", "Alerts from your pool will reach you here.", 5, pool_name))
         for k, v in res.items():
@@ -3069,31 +3287,6 @@ def setup_alerts(n, total, x, pool_ref, pool_name):
     else:
         ui.info("No channel: alerts stay in the app and XenCenter.")
     return settings
-
-
-def forget_backups(conf):
-    """The backups to a NAS that earlier versions kept, gone: their settings, and the share's line
-    in /etc/fstab (unmounted). What's on the NAS stays."""
-    conf.pop("backups", None)
-    mark = "# Helper VM backups (svm-helper setup)\n"
-    try:
-        with open("/etc/fstab") as f:
-            lines = f.readlines()
-    except OSError:
-        return
-    if mark not in lines:
-        return
-    i = lines.index(mark)
-    folder = lines[i + 1].split()[1] if i + 1 < len(lines) and len(lines[i + 1].split()) > 1 else "/srv/svm-backups"
-    with open("/etc/fstab", "w") as f:
-        f.writelines(lines[:i] + lines[i + 2:])
-    subprocess.run(["umount", "-l", folder], capture_output=True)
-    subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
-    try:
-        os.rmdir(folder)
-    except OSError:
-        pass
-    ui.ok("Backups to the NAS are no longer done here: its share is unmounted (what's on the NAS stays)")
 
 
 # ---------------------------------------------------------------- signing in to Claude from a phone
@@ -3329,12 +3522,44 @@ input{box-sizing:border-box;width:100%%;padding:12px;margin:0 0 12px;border:1px 
 """ % (lang, e(w["title"]), e(w["title"]), body)
 
 
+def page_certificate(address):
+    """A certificate made for this one sign-in: (the server's TLS context, its SHA-256). No
+    authority signs it, so the phone warns once; the fingerprint is shown here to compare."""
+    import ipaddress
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "svm-vmhelper sign-in")])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    try:
+        alt = x509.IPAddress(ipaddress.ip_address(address))
+    except ValueError:
+        alt = x509.DNSName(address)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(days=1)).not_valid_after(now + datetime.timedelta(days=2))
+            .add_extension(x509.SubjectAlternativeName([alt]), critical=False)
+            .sign(key, hashes.SHA256()))
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    with tempfile.TemporaryDirectory(prefix="svm-page-") as folder:
+        path = os.path.join(folder, "page.pem")
+        with open_here(path, "w") as f:
+            f.write(cert.public_bytes(serialization.Encoding.PEM).decode())
+            f.write(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()).decode())
+        context.load_cert_chain(path)
+    return context, cert.fingerprint(hashes.SHA256()).hex()
+
+
 class PhonePage:
     """A page this VM serves while setup signs in to Claude, at a link hard to guess, for a phone
     on the same network: a button to Claude's sign-in, and a box for the code it ends with. The
     token stays here: the page only says whether it worked."""
 
-    def __init__(self, sign_in, link, address="0.0.0.0", port=0):
+    def __init__(self, sign_in, link, address="0.0.0.0", port=0, name=""):
         self.sign_in, self.link = sign_in, link
         self.key = "".join(pysecrets.choice(PAGE_KEY_LETTERS) for _ in range(8))
         self.token = ""
@@ -3346,6 +3571,8 @@ class PhonePage:
         page = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
+            timeout = 30  # a phone that stops half way doesn't hold its thread
+
             def log_message(self, *args):
                 pass
 
@@ -3362,6 +3589,10 @@ class PhonePage:
 
         self.server = http.server.ThreadingHTTPServer((address, port), Handler)
         self.server.daemon_threads = True
+        self.server.handle_error = lambda *a: None  # (a browser that refuses the certificate)
+        context, self.fingerprint = page_certificate(name or address)
+        # the handshake happens in the request's own thread, not while accepting
+        self.server.socket = context.wrap_socket(self.server.socket, server_side=True, do_handshake_on_connect=False)
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
@@ -3476,9 +3707,9 @@ def phone_sign_in(conf):
         address = my_address(towards) or my_address("1.1.1.1")
         if not address:
             raise PoolError("this VM has no network address for the phone to reach")
-        page = PhonePage(sign_in, link)
+        page = PhonePage(sign_in, link, name=address)
         close = let_in(page.port)
-        url = "http://%s:%d/%s" % (address, page.port, page.key)
+        url = "https://%s:%d/%s" % (bracket(address), page.port, page.key)
         # in capitals, the QR code is smaller (it then takes its letters-and-digits mode)
         lines = qr_lines(url.upper(), wide=ui.console)
         print()
@@ -3494,6 +3725,9 @@ def phone_sign_in(conf):
         else:
             ui.info("On your phone (on the same network as this VM), open " + ui.bold(url))
         ui.note("The page has a button to sign in to Claude and approve. Claude then shows a code: copy it into the page's box and send it. The token stays on this VM.")
+        l1, l2 = pretty_fingerprint(page.fingerprint)
+        ui.note("The phone warns that the certificate isn't known: this VM made it just now. Before you go on, its SHA-256 fingerprint should be:")
+        print("          " + l1 + "\n          " + l2)
         print()
         return wait_for_phone(page)
     finally:
@@ -3505,12 +3739,86 @@ def phone_sign_in(conf):
         shutil.rmtree(home, ignore_errors=True)
 
 
+CC_BASE = "https://downloads.claude.ai/claude-code-releases"
+CC_KEY_URL = "https://downloads.claude.ai/keys/claude-code.asc"
+# Anthropic Claude Code Release Signing, as https://code.claude.com/docs/en/setup gives it
+CC_FINGERPRINT = "31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE"
+
+
+def web_bytes(url, most=1 << 20):
+    req = urllib.request.Request(url, headers={"User-Agent": "svm-vmhelper/" + VERSION})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        data = r.read(most + 1)
+    if len(data) > most:
+        raise PoolError("%s is larger than expected" % url)
+    return data
+
+
+def signed_by(manifest, signature, key, fingerprint):
+    """Whether gpg finds `signature` a good one over `manifest`, by the key with `fingerprint`."""
+    with tempfile.TemporaryDirectory(prefix="svm-gpg-") as folder:
+        for name, data in (("manifest", manifest), ("sig", signature), ("key", key)):
+            with open(os.path.join(folder, name), "wb") as f:
+                f.write(data)
+        gpg = ["gpg", "--homedir", folder, "--batch", "--no-tty", "--status-fd", "1"]
+        subprocess.run(gpg + ["--import", os.path.join(folder, "key")], capture_output=True, timeout=60)
+        r = subprocess.run(gpg + ["--verify", os.path.join(folder, "sig"), os.path.join(folder, "manifest")], capture_output=True, text=True, timeout=60)
+        subprocess.run(["gpgconf", "--homedir", folder, "--kill", "all"], capture_output=True, timeout=30)
+        valid = [l.split() for l in r.stdout.splitlines() if l.startswith("[GNUPG:] VALIDSIG ")]
+        return r.returncode == 0 and any(v[-1] == fingerprint for v in valid)
+
+
+def fetch_claude_code(dest):
+    """Claude Code to `dest`, run as the user it's for: Anthropic's signed list of the release is
+    checked first, then the download against it. Nothing of it runs before that."""
+    version = web_bytes(CC_BASE + "/latest", 64).decode().strip()
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        raise PoolError("no version number from %s" % CC_BASE)
+    manifest = web_bytes("%s/%s/manifest.json" % (CC_BASE, version))
+    if not signed_by(manifest, web_bytes("%s/%s/manifest.json.sig" % (CC_BASE, version)), web_bytes(CC_KEY_URL), CC_FINGERPRINT):
+        raise PoolError("Claude Code's release list isn't signed by Anthropic's key: not installed")
+    listed_ = json.loads(manifest)
+    arch = {"x86_64": "x64", "aarch64": "arm64"}.get(os.uname().machine)
+    entry = (listed_.get("platforms") or {}).get("linux-%s" % arch)
+    if listed_.get("version") != version or not entry:
+        raise PoolError("Claude Code %s has no build for this machine" % version)
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".claude-", dir=os.path.dirname(dest))
+    try:
+        sha, size = hashlib.sha256(), 0
+        url = "%s/%s/linux-%s/claude" % (CC_BASE, version, arch)
+        with os.fdopen(fd, "wb") as out, urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "svm-vmhelper/" + VERSION}), timeout=120) as r:
+            while True:
+                chunk = r.read(1 << 20)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > int(entry["size"]):
+                    break
+                sha.update(chunk)
+                out.write(chunk)
+        if size != int(entry["size"]) or sha.hexdigest() != entry["checksum"]:
+            raise PoolError("Claude Code's download doesn't match Anthropic's signed list: not installed")
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, dest)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def fetch_claude_as(user, home):
+    """fetch_claude_code as `user` (root writes nothing in a user's folder itself)."""
+    r = subprocess.run(["runuser", "-u", user, "--", "env", "HOME=" + home, sys.executable, os.path.abspath(__file__), "fetch-claude", os.path.join(home, ".local", "bin", "claude")], capture_output=True, text=True, timeout=1200, cwd="/")
+    if r.returncode != 0:
+        raise PoolError((r.stdout + r.stderr).strip()[-300:] or "it didn't install")
+
+
 def install_claude_code():
     """Claude Code installed (or brought up to date) for the helper's user, in its own folder."""
     os.makedirs(CLAUDE_HOME, exist_ok=True)
     u = pwd.getpwnam(USER)
     os.chown(CLAUDE_HOME, u.pw_uid, u.pw_gid, follow_symlinks=False)  # a link there stays the helper's own
-    subprocess.run(["runuser", "-u", USER, "--", "env", "HOME=" + CLAUDE_HOME, "bash", "-c", "curl -fsSL https://claude.ai/install.sh | bash"], check=True, capture_output=True, timeout=900, cwd=CLAUDE_HOME)
+    fetch_claude_as(USER, CLAUDE_HOME)
     if not claude_bin():
         raise PoolError("it installed, but its command isn't where it should be")
 
@@ -3521,7 +3829,7 @@ def subscription_token(sec, conf):
     another computer. "" for none."""
     if sec.get("claude_oauth_token") and ui.yes("Keep the subscription token saved before?", True):
         return sec["claude_oauth_token"]
-    ui.note("The helper uses your subscription with a token from Claude Code, made once: you sign in to Claude and approve it. The easy way is your phone: this shows a QR code, your camera opens a page on this VM (only on your own network), and you sign in there. Or make the token on any computer with Claude Code ('claude setup-token') and paste it here.")
+    ui.note("The helper uses your subscription with a token from Claude Code, made once: you sign in to Claude and approve it. The easy way is your phone: this shows a QR code, your camera opens an encrypted page on this VM, and you sign in there. Or make the token on any computer with Claude Code ('claude setup-token') and paste it here.")
     while True:
         if ui.pick("How do you want to sign in?", ["With your phone: a QR code (recommended)", "Paste a token from 'claude setup-token' on another computer"], 0) == 1:
             break
@@ -3537,7 +3845,7 @@ def subscription_token(sec, conf):
 
 def setup_claude(n, total, conf, sec):
     ui.step(n, total, "Claude")
-    ui.note("Claude explains serious alerts in plain words when they reach your phone, and writes a weekly health review of the pool. With your Claude subscription (Pro or Max) it costs nothing more: the helper uses it through Claude Code, and it counts in your plan's usage like your own chats do (a review a week, a few alerts). An API key is billed per use instead. Without Claude, the review is a plain summary.")
+    ui.note("Claude explains serious alerts in plain words when they reach your phone, and writes a weekly health review of the pool. With your Claude subscription (Pro, Max or Ultra) it costs nothing more: the helper uses it through Claude Code, and it counts in your plan's usage like your own chats do (a review a week, a few alerts). An API key is billed per use instead. Without Claude, the review is a plain summary.")
     c = conf["claude"]
     modes = ["subscription", "api", "off"]
     now = Claude(conf, sec).mode
@@ -3547,18 +3855,18 @@ def setup_claude(n, total, conf, sec):
         try:
             ui.spin("Installing Claude Code for the helper" if not claude_bin() else "Bringing Claude Code up to date", install_claude_code)
         except Exception:
-            ui.note("Without Claude Code the subscription can't be used: try 'sudo svm-helper setup' again later, or choose the API key.")
+            ui.note("Without Claude Code the subscription can't be used: try 'sudo svm-vmhelper setup' again later, or choose the API key.")
             c["auth"] = "off"
     if c["auth"] == "subscription":
         token = subscription_token(sec, conf)
         if not token:
-            ui.note("Without a token Claude stays off for now: 'sudo svm-helper setup' asks again.")
+            ui.note("Without a token Claude stays off for now: 'sudo svm-vmhelper setup' asks again.")
             c["auth"] = "off"
     if c["auth"] == "subscription":
         try:
             ui.spin("Asking Claude a first question", lambda: Claude(conf, {"claude_oauth_token": token}).check())
         except Exception:
-            ui.note("The token was kept anyway: 'sudo svm-helper setup' gives another.")
+            ui.note("The token was kept anyway: 'sudo svm-vmhelper setup' gives another.")
         sec["claude_oauth_token"] = token
         sec.pop("anthropic_api_key", None)
     elif c["auth"] == "api":
@@ -3568,7 +3876,7 @@ def setup_claude(n, total, conf, sec):
             try:
                 ui.spin("Checking the key", lambda: Claude(dict(conf, claude=dict(c, auth="api")), {"anthropic_api_key": key}).check())
             except Exception:
-                ui.note("It was kept anyway: 'sudo svm-helper setup' gives another.")
+                ui.note("It was kept anyway: 'sudo svm-vmhelper setup' gives another.")
         sec["anthropic_api_key"] = key
         sec.pop("claude_oauth_token", None)
     else:
@@ -3599,17 +3907,17 @@ def setup_claude_code(conf, user, pool_name, hosts):
     home = pwd.getpwnam(user).pw_dir
     if not os.path.exists(os.path.join(home, ".local", "bin", "claude")):
         try:
-            ui.spin("Installing Claude Code", lambda: subprocess.run(["runuser", "-l", user, "-c", "curl -fsSL https://claude.ai/install.sh | bash"], check=True, capture_output=True, timeout=600))
+            ui.spin("Installing Claude Code (checking Anthropic's signature)", lambda: fetch_claude_as(user, home))
         except Exception:
-            ui.note("You can install it later: curl -fsSL https://claude.ai/install.sh | bash")
+            ui.note("You can try again with 'sudo svm-vmhelper setup'.")
             return
     else:
         ui.ok("Claude Code is already installed")
     work = os.path.join(home, "pool")
     os.makedirs(work, exist_ok=True)
-    template = os.path.join(APP_DIR, "CLAUDE.md")
+    template = os.path.join(APP_DIR, "pool-CLAUDE.md")
     text = open(template).read() if os.path.exists(template) else "# The pool\n"
-    text += "\n## This pool (written by svm-helper setup)\n\n- Name: %s\n" % pool_name
+    text += "\n## This pool (written by svm-vmhelper setup)\n\n- Name: %s\n" % pool_name
     for h in hosts.values():
         text += "- Server %s at %s\n" % (h.get("name_label"), h.get("address"))
     with open(os.path.join(work, "CLAUDE.md"), "w") as f:
@@ -3618,32 +3926,28 @@ def setup_claude_code(conf, user, pool_name, hosts):
     for p in (work, os.path.join(work, "CLAUDE.md")):
         os.chown(p, u.pw_uid, u.pw_gid)
     ui.ok("~/pool/CLAUDE.md tells it about this machine and the pool")
-    in_group = user in grp.getgrnam(USER).gr_mem
-    if not in_group:
-        ui.note("For Claude Code (and you) to use 'svm-helper' without sudo, %s can join the group %s. That lets %s read the pool's password in /etc/svm-helper: fine on a machine that's only for this." % (user, USER, user))
-        if asked(conf, "claude_code_group", "Add %s to the group %s?" % (user, USER)):
-            subprocess.run(["usermod", "-aG", USER, user], capture_output=True)
-            ui.ok("Done (it takes effect at %s's next login)" % user)
+    ui.note("The pool's password is encrypted for the administrator only, so svm-vmhelper commands need sudo: Claude Code asks you before each one.")
     ui.ok("To start: %s" % ui.bold("cd ~/pool && claude"))
 
 
 def cmd_setup(args):
     if os.geteuid() != 0:
-        die("Run it as root: sudo svm-helper setup")
+        die("Run it as root: sudo svm-vmhelper setup")
     from_installer = "--from-installer" in args
     base = 2 if from_installer else 0
     total = base + 4
     if not from_installer:
-        ui.banner("Helper VM %s · setup" % VERSION, "Simple VM Manager's helper for your XenServer pool")
+        ui.banner("Helper VM %s · setup" % VERSION, "xcp-manager's helper for your XenServer pool")
         ui.note("Enter keeps what's in brackets. Run it again any time to change an answer.")
     conf, sec = load_config(), load_secrets()
     session = None
     try:
         session, x, pool_ref, pool_name, hosts, vms = setup_pool(base + 1, total, conf, sec)
-        save_conf(conf, sec)
+        if save_conf(conf, sec):
+            ui.ok("The password is encrypted, and tied to this VM's TPM")
+        else:
+            ui.warn("The password is encrypted, but this VM has no usable TPM: the key is on the same disk, so anyone with a copy of the disk can read the pool's root password. Add a virtual TPM to the VM and run setup again.")
         setup_alerts(base + 2, total, x, pool_ref, pool_name)
-        forget_backups(conf)
-        save_conf(conf, sec)
         setup_claude(base + 3, total, conf, sec)
         save_conf(conf, sec)
         setup_claude_code(conf, os.environ.get("SUDO_USER", ""), pool_name, hosts)
@@ -3656,22 +3960,22 @@ def cmd_setup(args):
 
         def first_look():
             for _ in range(120):
-                st = load_json(state_path("state"), {})
+                st = load_json(state_path("state"), {})  # (only the times are read)
                 if st.get("last_look", 0) >= t0 or st.get("unreachable_since"):
                     return st
                 time.sleep(1)
-            raise PoolError("it hasn't looked yet: see 'journalctl -u svm-helper'")
+            raise PoolError("it hasn't looked yet: see 'journalctl -u svm-vmhelper'")
 
         try:
             ui.spin("Its first look at the pool", first_look)
         except Exception:
             pass
-        ui.ok("svm-helper runs now, and starts with this machine")
+        ui.ok("svm-vmhelper runs now, and starts with this machine")
     except KeyboardInterrupt:
         print()
-        if (conf.get("pool") or {}).get("hosts"):
+        if (conf.get("pool") or {}).get("hosts") and sec.get("pool_password"):
             save_conf(conf, sec)
-        die("Stopped. What was answered is kept; run 'sudo svm-helper setup' to go on.")
+        die("Stopped. What was answered is kept; run 'sudo svm-vmhelper setup' to go on.")
     except Exception as e:
         try:
             with open_here(os.path.join(STATE_DIR, "setup-error.log"), "a") as f:
@@ -3692,16 +3996,187 @@ def cmd_setup(args):
         "Claude:   " + (Claude(conf, sec).how() if Claude(conf, sec).ready() else "off"),
         "Review:   " + (("%ss at %s, %s" % (rv.get("day"), rv.get("at"), "by Claude" if Claude(conf, sec).ready() else "a plain summary")) if rv.get("on") else "off"),
         "",
-        ui.cyan("svm-helper status") + "        how it's doing, what it did lately",
-        ui.cyan("svm-helper check") + "         one look now",
-        ui.cyan("svm-helper test") + "          a test alert to your phone",
-        ui.cyan("svm-helper review") + "        this week's review, now",
-        ui.cyan("svm-helper advise") + "        the Advisor's checklist, now",
-        ui.cyan("sudo svm-helper setup") + "    change these answers",
-        ui.cyan("journalctl -u svm-helper -f") + "  its log, live",
     ]
+    lines += [ui.cyan(command.ljust(31)) + what for command, what in (
+        ("sudo svm-vmhelper status", "how it's doing, what it did lately"),
+        ("sudo svm-vmhelper check", "one look now"),
+        ("sudo svm-vmhelper test", "a test alert to your phone"),
+        ("sudo svm-vmhelper review", "this week's review, now"),
+        ("sudo svm-vmhelper advise", "the Advisor's checklist, now"),
+        ("sudo svm-vmhelper setup", "change these answers"),
+        ("journalctl -u svm-vmhelper -f", "its log, live"),
+    )]
     ui.box("Done", lines)
     print()
+
+
+# ---------------------------------------------------------------- approving a conversion's source
+
+def ssh_host_keys(address, port):
+    """A server's SSH host keys as known_hosts lines, and their fingerprints."""
+    r = subprocess.run(["ssh-keyscan", "-T", "10", "-p", str(port), "--", address], capture_output=True, text=True, timeout=60)
+    keys = sorted(l for l in r.stdout.splitlines() if l.strip() and not l.startswith("#"))
+    if not keys:
+        raise PoolError("no SSH server answered at %s port %d" % (address, port))
+    f = subprocess.run(["ssh-keygen", "-l", "-f", "-"], input="\n".join(keys) + "\n", capture_output=True, text=True, timeout=30)
+    return keys, f.stdout.strip().splitlines()
+
+
+def cmd_approve(args):
+    """approve vmware|proxmox ADDRESS[:PORT] | approve list | approve remove ADDRESS[:PORT]"""
+    conf = load_config()
+    sources = conf.setdefault("sources", {})
+    usage = "Usage: sudo svm-vmhelper approve vmware|proxmox ADDRESS[:PORT]  (or: approve list, approve remove ADDRESS[:PORT])"
+    if args == ["list"]:
+        for k in sorted(sources):
+            ui.info(k)
+        if not sources:
+            ui.info("No source is approved yet.")
+        return
+    if len(args) != 2 or args[0] not in ("vmware", "proxmox", "remove"):
+        die(usage)
+    what, where = args
+    address, port = split_port(where, 0)
+    address = address.lower()
+    if not JOB_HOST.match(address) or address.startswith("-"):
+        die("That isn't a server's name or address.")
+    if what == "remove":
+        gone = [k for k in sources if k.split(":", 1)[1].rsplit(":", 1)[0] == address and (not port or k.endswith(":%d" % port))]
+        for k in gone:
+            del sources[k]
+        save_config(conf)
+        ui.ok("Removed %d" % len(gone))
+        return
+    kind = "https" if what == "vmware" else "ssh"
+    port = port or (443 if kind == "https" else 22)
+    try:
+        if kind == "https":
+            fp = cert_fingerprint(bracket(address), port)
+            l1, l2 = pretty_fingerprint(fp)
+            print("          SHA-256  %s\n                   %s" % (ui.bold(l1), ui.bold(l2)))
+            entry = {"fingerprint": fp}
+        else:
+            keys, prints = ssh_host_keys(address, port)
+            for line in prints:
+                print("          " + ui.bold(line))
+            entry = {"keys": keys}
+    except (OSError, PoolError) as e:
+        die("Couldn't reach %s: %s" % (address, short_error(e)))
+    ui.note("Compare this with what the server itself shows. Approving means the password of that server is sent to it, and only while it shows exactly this.")
+    if not ui.yes("Approve %s?" % address, False):
+        die("Not approved.")
+    sources[source_key(kind, address, port)] = entry
+    save_config(conf)
+    ui.ok("Approved: start the conversion again in xcp-manager.")
+
+
+# ---------------------------------------------------------------- updates: signed releases only
+
+RELEASES = "https://github.com/acebmxer/xcp-manager/releases/latest/download/"
+ARCHIVE = "svm-vmhelper.tar.gz"
+SIGNER = "svm-vmhelper-release"
+UPDATE_REQUEST = "update.request"
+# root's folder: how an update the app asked for went
+UPDATES_DIR = os.environ.get("SVM_VMHELPER_UPDATES", "/var/lib/svm-vmhelper-update")
+UPDATE_UNIT = os.environ.get("SVM_VMHELPER_UPDATE_UNIT", "/etc/systemd/system/svm-vmhelper-update.path")
+
+
+def can_update():
+    return os.path.exists(UPDATE_UNIT) and bool(release_keys(os.path.join(APP_DIR, "release-signers")))
+
+
+def asked_update():
+    """The update the app asked for (root, from svm-vmhelper-update.service). The request says
+    nothing about what to install: always the newest signed release."""
+    try:
+        os.unlink(os.path.join(STATE_DIR, UPDATE_REQUEST))
+    except FileNotFoundError:
+        return
+    error = ""
+    try:
+        cmd_update([])
+    except SystemExit as e:
+        if e.code:
+            error = "see 'journalctl -u svm-vmhelper-update' on the Helper VM"
+    now = read_version(APP_DIR)
+    if not error and now == VERSION:
+        error = "GitHub's newest release has no newer Helper VM yet"
+    path = os.path.join(UPDATES_DIR, "update.json")
+    with open(path + ".new", "w") as f:
+        json.dump({"ref": now, "at": int(time.time()), "ok": not error, "error": error}, f)
+    shutil.chown(path + ".new", group=USER)
+    os.chmod(path + ".new", 0o640)
+    os.replace(path + ".new", path)
+
+
+def version_tuple(text):
+    if not re.fullmatch(r"\d+\.\d+\.\d+", text or ""):
+        raise PoolError("'%s' isn't a version number" % text)
+    return tuple(int(p) for p in text.split("."))
+
+
+def release_keys(path):
+    try:
+        with open(path) as f:
+            return [l for l in f if l.strip() and not l.lstrip().startswith("#")]
+    except OSError:
+        return []
+
+
+def signature_good(archive, signature, signers):
+    """Whether `signature` is one over `archive` by a key in `signers` (ssh-keygen -Y)."""
+    if not release_keys(signers):
+        return False
+    with open(archive, "rb") as f:
+        r = subprocess.run(["ssh-keygen", "-Y", "verify", "-f", signers, "-I", SIGNER, "-n", SIGNER, "-s", signature], stdin=f, capture_output=True, timeout=60)
+    return r.returncode == 0
+
+
+def checked_release(archive, signature, signers, installed, folder):
+    """The release unpacked into `folder`, only if it's signed with the release key and newer than
+    `installed`: (its folder, its version). The signature is checked before anything is unpacked,
+    and the version is the one inside what was signed."""
+    if not signature_good(archive, signature, signers):
+        raise PoolError("that release isn't signed with the release key: not installed")
+    subprocess.run(["tar", "-xzf", archive, "-C", folder, "--no-same-owner"], check=True, capture_output=True, timeout=120)
+    inside = os.path.join(folder, "svm-vmhelper")
+    version = read_version(inside)
+    if version_tuple(version) < version_tuple(installed):
+        raise PoolError("that release is %s, older than %s here: not installed" % (version, installed))
+    return inside, version
+
+
+def cmd_update(args):
+    """update  |  update --from svm-vmhelper.tar.gz   (its .sig beside it)"""
+    if os.geteuid() != 0:
+        die("Run it as root: sudo svm-vmhelper update")
+    if args == ["--asked"]:
+        return asked_update()
+    signers = os.path.join(APP_DIR, "release-signers")
+    if not release_keys(signers):
+        die("This install has no release key yet, so no update can be checked: install a release by hand (see the README).")
+    with tempfile.TemporaryDirectory(prefix="svm-update-") as folder:
+        try:
+            if len(args) == 2 and args[0] == "--from":
+                archive, signature = args[1], args[1] + ".sig"
+            elif not args:
+                archive, signature = os.path.join(folder, ARCHIVE), os.path.join(folder, ARCHIVE + ".sig")
+                for path, name, most in ((archive, ARCHIVE, 20 << 20), (signature, ARCHIVE + ".sig", 1 << 16)):
+                    data = ui.spin("Downloading " + name, lambda: web_bytes(RELEASES + name, most))
+                    with open(path, "wb") as f:
+                        f.write(data)
+            else:
+                die("Usage: sudo svm-vmhelper update [--from FILE]")
+            inside, version = checked_release(archive, signature, signers, VERSION, folder)
+        except (PoolError, OSError, subprocess.SubprocessError) as e:
+            die(short_error(e))
+        if version == VERSION:
+            ui.ok("Already at %s" % VERSION)
+            return
+        ui.ok("Signed with the release key: %s → %s" % (VERSION, version))
+        r = subprocess.run(["bash", os.path.join(inside, "setup.sh")], env=dict(os.environ, SVM_VMHELPER_NO_QUESTIONS="1"))
+        if r.returncode != 0:
+            die("Its setup stopped: see /var/log/svm-vmhelper-setup.log")
 
 
 # ---------------------------------------------------------------- main
@@ -3716,8 +4191,11 @@ COMMANDS = {
     "xapi": (cmd_xapi, "one Python expression on the pool's API (x = session.xenapi)"),
     "shell": (cmd_shell, "a Python shell on the pool's API"),
     "trust": (cmd_trust, "read and pin the servers' certificates again"),
-    "setup": (cmd_setup, "the questions (as root)"),
+    "setup": (cmd_setup, "the questions"),
+    "approve": (cmd_approve, "approve a VMware or Proxmox server before a conversion"),
+    "update": (cmd_update, "install the newest signed release"),
     "version": (lambda a: print(VERSION), "its version"),
+    "fetch-claude": (lambda a: fetch_claude_code(a[0]), None),
 }
 
 
@@ -3732,22 +4210,32 @@ def drop_privileges():
     os.setuid(u.pw_uid)
 
 
+# These stay root: they write root's files.
+AS_ROOT = ("setup", "trust", "approve", "update")
+
+
 def main(argv):
-    os.umask(0o007)
+    os.umask(0o077)
     cmd = argv[1] if len(argv) > 1 else "help"
     if cmd in ("help", "-h", "--help") or cmd not in COMMANDS:
-        ui.banner("Helper VM %s" % VERSION, "Simple VM Manager's helper for your XenServer pool")
+        ui.banner("Helper VM %s" % VERSION, "xcp-manager's helper for your XenServer pool")
         print()
         for k, (_, what) in COMMANDS.items():
-            print("    " + ui.cyan(k.ljust(9)) + " " + what)
+            if what:
+                print("    " + ui.cyan(k.ljust(9)) + " " + what)
         print()
         return 0 if cmd in ("help", "-h", "--help") else 1
-    if cmd not in ("setup", "trust", "version") and os.geteuid() == 0:
-        drop_privileges()
-    if cmd not in ("setup", "trust", "version", "run") and not os.access(SECRETS, os.R_OK) and os.path.exists(SECRETS):
-        die("Run it with sudo (or join the group %s)." % USER)
     try:
+        if cmd not in ("version", "run", "fetch-claude"):
+            if os.geteuid() != 0:
+                die("Run it with sudo: sudo svm-vmhelper %s" % cmd)
+            if cmd not in AS_ROOT:
+                load_secrets()  # (unlocked as root, kept in memory)
+                drop_privileges()
+                os.environ["HOME"] = STATE_DIR
         COMMANDS[cmd][0](argv[2:])
+    except PoolError as e:
+        die(str(e))
     except KeyboardInterrupt:
         print()
         return 130

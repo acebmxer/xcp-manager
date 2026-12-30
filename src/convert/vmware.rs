@@ -478,6 +478,7 @@ impl Source for Vmware {
     }
 
     fn shutdown(&self, vm: &SourceVm, say: &dyn Fn(String)) -> Result<(), String> {
+        crate::conn::may_change().map_err(|e| e.message())?;
         self.ensure()?;
         let p = self.power(&vm.id)?;
         if p == "poweredOff" {

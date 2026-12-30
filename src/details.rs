@@ -424,7 +424,7 @@ mod tests {
     #[test]
     fn pdf_well_formed() {
         let rows: Vec<(String, String)> = (0..300).map(|i| (format!("field_{}", i), format!("value {} ", i).repeat(i % 7 + 1))).collect();
-        let b = pdf("Web Server", "VM details · 19 Nov 2026", "Simple VM Manager 1.0", &[("All fields · VM".to_string(), rows)]);
+        let b = pdf("Web Server", "VM details · 19 Nov 2026", "xcp-manager 1.0", &[("All fields · VM".to_string(), rows)]);
         assert!(b.starts_with(b"%PDF-1.4") && b.ends_with(b"%%EOF\n"));
         let s = String::from_utf8_lossy(&b);
         // several pages, and each object where the cross-reference says

@@ -52,7 +52,7 @@ pub fn linux_program() -> (&'static str, String) {
 
 /// The Linux script (POSIX sh, run as root).
 pub const LINUX_SCRIPT: &str = r#"#!/bin/sh
-# Simple VM Manager: makes this Linux ready to start on XenServer.
+# xcp-manager: makes this Linux ready to start on XenServer.
 [ "$(id -u)" = 0 ] || { echo "Run it as root (with sudo)."; exit 1; }
 warn() { echo "WARNING: $*"; }
 

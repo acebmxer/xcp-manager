@@ -9,12 +9,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-pub const REPO: &str = "jpaferreira-git/simple-vm-manager";
+pub const REPO: &str = "acebmxer/xcp-manager";
+/// The app this one started from. The Helper VM and the generalize scripts still come from it.
+pub const UPSTREAM_REPO: &str = "jpaferreira-git/simple-vm-manager";
 /// The program's name, in the archive and on disk.
-const PROGRAM: &str = "simple-vm-manager";
+const PROGRAM: &str = "xcp-manager";
 /// The release file holding this platform's program; None where there isn't one (then the release
-/// page is offered instead).
-pub const ASSET: Option<&str> = if cfg!(all(target_os = "linux", target_arch = "x86_64")) { Some("simple-vm-manager-linux-x86_64.tar.gz") } else { None };
+/// page is offered instead). None for now: these releases aren't signed yet.
+pub const ASSET: Option<&str> = None;
 
 /// A link that may be opened in the browser: a web page over HTTPS, nothing else (a link from a
 /// server or from GitHub's answer could be a file:// or an app's own scheme, which the system
@@ -33,16 +35,15 @@ pub struct Release {
     pub signature: Option<String>,
 }
 
-/// The key this app's releases are signed with (minisign's public half; the secret one stays on
-/// its author's computer: see tools/sign-release.sh). An update is installed only when its
-/// archive's signature is good with it, so a release put on GitHub by anyone else (with a stolen
-/// password, say) isn't taken.
-pub const SIGNING_KEY: &str = "RWTBGBsbiJvsYCXeDkxunIhXey9idq673oucFuA+TQlZ+blMjwti0NWR";
+/// The key this app's releases are signed with (minisign's public half). There is none yet, so
+/// nothing is installed from inside the app; an update is installed only when its signature is
+/// good with this key.
+pub const SIGNING_KEY: &str = "";
 
 /// What a release's signature vouches for, in its trusted comment: the version and the file. An
 /// older signed archive can't be passed off as a newer version.
 pub fn signed_for(version: &str) -> String {
-    format!("simple-vm-manager v{} {}", version.trim_start_matches(['v', 'V']), ASSET.unwrap_or("archive"))
+    format!("xcp-manager v{} {}", version.trim_start_matches(['v', 'V']), ASSET.unwrap_or("archive"))
 }
 
 /// Whether `archive` is version `version`'s, signed with `key`.
@@ -199,7 +200,7 @@ mod tests {
         let me = std::env::current_exe().unwrap();
         let old = PathBuf::from(format!("{} (deleted)", me.display()));
         assert_eq!((still_there(old), still_there(me.clone())), (me.clone(), me));
-        let gone = PathBuf::from("/nowhere/simple-vm-manager (deleted)");
+        let gone = PathBuf::from("/nowhere/xcp-manager (deleted)");
         assert_eq!(still_there(gone.clone()), gone);
     }
 
@@ -226,31 +227,26 @@ mod tests {
     fn release_from_github() {
         let json = r#"{"tag_name":"v1.9.0","html_url":"https://github.com/x/y/releases/tag/v1.9.0",
             "assets":[{"name":"other.zip","size":1,"browser_download_url":"https://e/other.zip"},
-                      {"name":"simple-vm-manager-linux-x86_64.tar.gz","size":9540306,"browser_download_url":"https://e/a.tar.gz"},
-                      {"name":"simple-vm-manager-linux-x86_64.tar.gz.minisig","size":300,"browser_download_url":"https://e/a.tar.gz.minisig"}]}"#;
+                      {"name":"xcp-manager-linux-x86_64.tar.gz","size":9540306,"browser_download_url":"https://e/a.tar.gz"},
+                      {"name":"xcp-manager-linux-x86_64.tar.gz.minisig","size":300,"browser_download_url":"https://e/a.tar.gz.minisig"}]}"#;
         let r = parse_release(json).unwrap();
         assert_eq!(r.version, "1.9.0");
         assert!(r.page.ends_with("/v1.9.0"));
-        if ASSET.is_some() {
-            assert_eq!(r.download, Some(("https://e/a.tar.gz".into(), 9540306)));
-            assert_eq!(r.signature.as_deref(), Some("https://e/a.tar.gz.minisig"));
-        }
+        // nothing is downloaded while releases aren't signed
+        assert_eq!((r.download, r.signature), (None, None));
         assert!(parse_release("{}").is_err());
     }
 
-    /// A key and signature made for these tests (rsign2), of b"a test archive\n" as 9.9.0's.
-    const TEST_KEY: &str = "RWQ5OY+H4ijYPmqlIxx6faBmbzGgCtTe/ccJyVWFmcrKlIG2qLScJo1Q";
-    const TEST_SIG: &str = "untrusted comment: signature from rsign secret key
-RUQ5OY+H4ijYPmJB/7T6CqnvUM8k+2XvZtpVx0IRa3H5lE4p44Po86wp61Xaq6D/BeuO6d6QksXXRuCjOyiJcRLwltj9vQWOFwo=
-trusted comment: simple-vm-manager v9.9.0 simple-vm-manager-linux-x86_64.tar.gz
-Otpp/0Fgvjw8H+hJ4JB+R/iy/l8rkQ+DFNVb0EFkd8twwgGcE36cGoSq+ZGPFwjXUjqv5D7KNFmh0XSfIaS+DA==
+    /// A throwaway key's signature, for these tests, of b"a test archive\n" as 9.9.0's.
+    const TEST_KEY: &str = "RWTUtswXHYuLkqqrC16v+oGNyJwQNatZwThaSfB8zU1WgjtQQM+beifu";
+    const TEST_SIG: &str = "untrusted comment: throwaway key, for this test only
+RUTUtswXHYuLknDXkHRVaURFKbxDCktKaLJ+8ABMt+q+GjV415egFomjYTMY4gGqbJbWCa2jbJ0w3x/yWt8yzulZL1xeXHHCGg0=
+trusted comment: xcp-manager v9.9.0 archive
+s1OyN6g3dhmaL4EyBnqqgRMsRFtMt1LBykti9K+J79oDUFUZaPwAx3YAyJ+n7n1gTn72ptE8bTjf4p5uvDMWBA==
 ";
 
     #[test]
     fn only_a_signed_archive_is_installed() {
-        if ASSET != Some("simple-vm-manager-linux-x86_64.tar.gz") {
-            return; // (signed as Linux's)
-        }
         let archive = b"a test archive\n";
         assert_eq!(verify(archive, TEST_SIG, "9.9.0", TEST_KEY), Ok(()));
         assert_eq!(verify(archive, TEST_SIG, "v9.9.0", TEST_KEY), Ok(()));
@@ -258,19 +254,19 @@ Otpp/0Fgvjw8H+hJ4JB+R/iy/l8rkQ+DFNVb0EFkd8twwgGcE36cGoSq+ZGPFwjXUjqv5D7KNFmh0XSf
         assert!(e.contains("doesn't match"), "{}", e);
         // signed, but as another version: an old archive passed off as a new one
         let e = verify(archive, TEST_SIG, "10.0.0", TEST_KEY).unwrap_err();
-        assert!(e.contains("signed as 'simple-vm-manager v9.9.0"), "{}", e);
+        assert!(e.contains("signed as 'xcp-manager v9.9.0"), "{}", e);
         // another key's signature (anyone can make one)
         assert!(verify(archive, TEST_SIG, "9.9.0", "RWTbqdqi5sxmL8iylA+BcRPhBEvGUD4NhoHtHUikXlMhypuoDMvzfSVH").is_err());
         assert!(verify(archive, "not a signature", "9.9.0", TEST_KEY).is_err());
-        // the release's own key is one
-        assert!(minisign_verify::PublicKey::from_base64(SIGNING_KEY).is_ok(), "SIGNING_KEY isn't a minisign public key");
+        // no release key yet: nothing is taken
+        assert!(verify(archive, TEST_SIG, "9.9.0", SIGNING_KEY).is_err());
     }
 
     /// An archive like the release's: a folder with the program and other files.
     fn archive(program: &[u8]) -> Vec<u8> {
         let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         let mut b = tar::Builder::new(gz);
-        for (path, data) in [("simple-vm-manager/README.md", &b"read me"[..]), ("simple-vm-manager/simple-vm-manager", program), ("simple-vm-manager/LICENSE", b"MIT")] {
+        for (path, data) in [("xcp-manager/README.md", &b"read me"[..]), ("xcp-manager/xcp-manager", program), ("xcp-manager/LICENSE", b"MIT")] {
             let mut h = tar::Header::new_gnu();
             h.set_size(data.len() as u64);
             h.set_mode(0o644);
@@ -284,7 +280,7 @@ Otpp/0Fgvjw8H+hJ4JB+R/iy/l8rkQ+DFNVb0EFkd8twwgGcE36cGoSq+ZGPFwjXUjqv5D7KNFmh0XSf
     fn program_takes_the_old_ones_place() {
         let dir = std::env::temp_dir().join(format!("svm-update-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let target = dir.join("simple-vm-manager");
+        let target = dir.join("xcp-manager");
         std::fs::write(&target, b"old").unwrap();
         let new = b"\x7fELF and the rest of a program";
         unpack(&archive(new)[..], &target).unwrap();
@@ -299,7 +295,7 @@ Otpp/0Fgvjw8H+hJ4JB+R/iy/l8rkQ+DFNVb0EFkd8twwgGcE36cGoSq+ZGPFwjXUjqv5D7KNFmh0XSf
             assert!(unpack(&archive(b"<html>not found</html>")[..], &target).is_err());
             assert_eq!(std::fs::read(&target).unwrap(), new);
         }
-        assert!(!dir.join(".simple-vm-manager.new").exists());
+        assert!(!dir.join(".xcp-manager.new").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -314,7 +310,7 @@ Otpp/0Fgvjw8H+hJ4JB+R/iy/l8rkQ+DFNVb0EFkd8twwgGcE36cGoSq+ZGPFwjXUjqv5D7KNFmh0XSf
         let sig = r.signature.clone().expect("its signature (tools/sign-release.sh)");
         let dir = std::env::temp_dir().join(format!("svm-real-update-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let target = dir.join("simple-vm-manager");
+        let target = dir.join("xcp-manager");
         std::fs::write(&target, b"old").unwrap();
         let t = Arc::new(Transfer::default());
         install(&url, &sig, &r.version, size, &target, &t).unwrap();

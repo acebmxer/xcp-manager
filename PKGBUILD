@@ -1,18 +1,18 @@
-# Arch Linux / Omarchy package for Simple VM Manager.
+# Arch Linux / Omarchy package for xcp-manager.
 #
 # Build and install from a clone of the repository (no download needed):
-#     git clone https://github.com/jpaferreira-git/simple-vm-manager.git
-#     cd simple-vm-manager
+#     git clone https://github.com/acebmxer/xcp-manager.git
+#     cd xcp-manager
 #     makepkg -si
 #
-# Remove it again with:  sudo pacman -R simple-vm-manager
+# Remove it again with:  sudo pacman -R xcp-manager
 
-pkgname=simple-vm-manager
+pkgname=xcp-manager
 pkgver=1.33.0
 pkgrel=1
 pkgdesc="Simple desktop console for XenServer / XCP-ng pools: browse servers and VMs, use their consoles, start, shut down, reboot, suspend"
 arch=('x86_64' 'aarch64')
-url="https://github.com/jpaferreira-git/simple-vm-manager"
+url="https://github.com/acebmxer/xcp-manager"
 license=('MIT' 'OFL-1.1')
 depends=(
   'gcc-libs' 'glibc' 'openssl'
@@ -43,9 +43,9 @@ build() {
 
 package() {
   cd "$(_src)"
-  install -Dm755 "$srcdir/target/release/simple-vm-manager" "$pkgdir/usr/bin/simple-vm-manager"
-  install -Dm644 packaging/simple-vm-manager.desktop "$pkgdir/usr/share/applications/simple-vm-manager.desktop"
-  install -Dm644 packaging/simple-vm-manager.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/simple-vm-manager.svg"
+  install -Dm755 "$srcdir/target/release/xcp-manager" "$pkgdir/usr/bin/xcp-manager"
+  install -Dm644 packaging/xcp-manager.desktop "$pkgdir/usr/share/applications/xcp-manager.desktop"
+  install -Dm644 packaging/xcp-manager.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/xcp-manager.svg"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 assets/fonts/LICENSE-Inter.txt "$pkgdir/usr/share/licenses/$pkgname/LICENSE-Inter.txt"
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"

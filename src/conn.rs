@@ -347,12 +347,36 @@ const MAINT_MOVED: &str = "MAINTENANCE_MODE_EVACUATED_VMS_MIGRATED";
 const MAINT_STOPPED: &str = "MAINTENANCE_MODE_EVACUATED_VMS_HALTED";
 const MAINT_SUSPENDED: &str = "MAINTENANCE_MODE_EVACUATED_VMS_SUSPENDED";
 
+/// View only: nothing that changes a server or a VM is sent. Set as the app starts, from Settings.
+pub static VIEW_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+const VIEW_ONLY_SAID: &str = "View only is on, so nothing was changed. You can turn it off in Settings.";
+
+pub fn view_only() -> bool {
+    VIEW_ONLY.load(Ordering::Relaxed)
+}
+
+/// Refused while View only is on: asked before anything that changes something is sent.
+pub fn may_change() -> Result<(), ApiError> {
+    if view_only() {
+        return Err(ApiError::other(VIEW_ONLY_SAID));
+    }
+    Ok(())
+}
+
+/// Whether a server call only reads: the API's `get_…` calls, never a task (`Async.…`). Anything
+/// else is taken to change something.
+fn only_reads(method: &str) -> bool {
+    !method.starts_with("Async.") && method.rsplit('.').next().map_or(false, |m| m.starts_with("get_"))
+}
+
 /// Sends a server's Wake-on-LAN signal from this computer: its card's magic packet, to its
 /// network's broadcast address (when known) and to this computer's own network, on ports 9 and 7.
 /// It only reaches a server on the same network as this computer. Noted in the job's details.
 pub fn send_wake(target: &WakeTarget) -> Result<(), ApiError> {
     let mac = parse_mac(&target.mac).ok_or_else(|| ApiError::other("its network card's address isn't known"))?;
     let packet = magic_packet(mac);
+    may_change()?;
     let failed = |e: std::io::Error| ApiError::other(format!("couldn't send a Wake-on-LAN signal from this computer: {}", e));
     let sock = std::net::UdpSocket::bind("0.0.0.0:0").map_err(failed)?;
     sock.set_broadcast(true).map_err(failed)?;
@@ -853,7 +877,7 @@ pub(crate) fn web_agent() -> Result<ureq::Agent, String> {
         .timeout_connect(Duration::from_secs(20))
         .timeout_read(Duration::from_secs(60))
         .redirects(8)
-        .user_agent(concat!("SimpleVMManager/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("xcp-manager/", env!("CARGO_PKG_VERSION")))
         .build())
 }
 
@@ -1221,7 +1245,7 @@ impl RealConnection {
             .tls_connector(self.tls.clone())
             .timeout_connect(Duration::from_secs(30))
             .timeout_read(quiet)
-            .user_agent(concat!("SimpleVMManager/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("xcp-manager/", env!("CARGO_PKG_VERSION")))
             .build();
         let resp = match agent.get(&url).call() {
             Ok(r) => r,
@@ -1335,7 +1359,7 @@ impl RealConnection {
                 .tls_connector(tls.clone())
                 .timeout_connect(Duration::from_millis(CONNECT_TIMEOUT_MS))
                 .max_idle_connections_per_host(4) // (the pool's look and the charts can overlap)
-                .user_agent(concat!("SimpleVMManager/", env!("CARGO_PKG_VERSION")))
+                .user_agent(concat!("xcp-manager/", env!("CARGO_PKG_VERSION")))
                 .build(),
             tls,
             rrd_kept: Mutex::new(HashMap::new()),
@@ -1423,8 +1447,9 @@ impl RealConnection {
             .timeout_connect(Duration::from_secs(30))
             .timeout(Duration::from_secs(300))
             .redirects(0)
-            .user_agent(concat!("SimpleVMManager/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("xcp-manager/", env!("CARGO_PKG_VERSION")))
             .build();
+        may_change()?;
         let sent = agent.put(&url).set("Content-Length", &bytes.len().to_string()).send_bytes(bytes);
         let put_error = match sent {
             Ok(_) => None,
@@ -1576,7 +1601,7 @@ impl RealConnection {
             let agent = ureq::AgentBuilder::new()
                 .tls_connector(self.tls.clone())
                 .timeout_connect(Duration::from_millis(CONNECT_TIMEOUT_MS.min(timeout_ms)))
-                .user_agent(concat!("SimpleVMManager/", env!("CARGO_PKG_VERSION")))
+                .user_agent(concat!("xcp-manager/", env!("CARGO_PKG_VERSION")))
                 .build();
             send(&agent)
         };
@@ -1634,7 +1659,7 @@ impl RealConnection {
             }
             tried.push(host.clone());
             let id = self.id.fetch_add(1, Ordering::Relaxed) + 1;
-            let params = vec![json!(self.user), json!(self.password.lock().unwrap().clone()), json!("2.0"), json!("SimpleVMManager")];
+            let params = vec![json!(self.user), json!(self.password.lock().unwrap().clone()), json!("2.0"), json!("xcp-manager")];
             match self.rpc(&host, id, "session.login_with_password", params, timeout_ms) {
                 Ok(v) => return Ok((host, v.as_str().unwrap_or_default().to_string())),
                 Err(e) if e.code == "HOST_IS_SLAVE" && !e.details.is_empty() => {
@@ -2225,6 +2250,9 @@ impl RealConnection {
 
     /// A call straight away, not noted anywhere.
     fn call_raw(&self, method: &str, extra: Vec<Value>, timeout_ms: u64) -> Result<Value, ApiError> {
+        if !only_reads(method) {
+            may_change()?;
+        }
         #[cfg(test)]
         if let Some(f) = self.fake.lock().unwrap().clone() {
             return f(method, &extra);
@@ -3574,7 +3602,7 @@ impl Connection for RealConnection {
             VmChange::AddDisk { name, size, sr } => {
                 let device = self.call("VM.get_allowed_VBD_devices", vec![json!(vm)], t)?.as_array().and_then(|a| a.first().cloned()).and_then(|d| d.as_str().map(String::from)).ok_or_else(|| ApiError::other("The VM has no room for another disk."))?;
                 let record = json!({
-                    "name_label": name, "name_description": "Created by Simple VM Manager", "SR": sr,
+                    "name_label": name, "name_description": "Created by xcp-manager", "SR": sr,
                     "virtual_size": size, "type": "user", "sharable": false, "read_only": false,
                     "other_config": {}, "xenstore_data": {}, "sm_config": { "vmhint": vm }, "tags": [],
                 });
@@ -4446,7 +4474,7 @@ impl Connection for RealConnection {
             let label = format!("{} disk", v.name);
             let shown = format!("VDI.create  SR={}  name_label=\"{}\"  virtual_size={}  type=system", named(&names, &v.sr), label, v.disk);
             let record = json!({
-                "name_label": label, "name_description": "Created by Simple VM Manager", "SR": v.sr,
+                "name_label": label, "name_description": "Created by xcp-manager", "SR": v.sr,
                 "virtual_size": v.disk, "type": "system", "sharable": false, "read_only": false,
                 "other_config": {}, "xenstore_data": {}, "sm_config": { "vmhint": vm }, "tags": [],
             });
@@ -4648,9 +4676,10 @@ impl Connection for RealConnection {
             .timeout_write(Duration::from_secs(300))
             .timeout_read(Duration::from_secs(600))
             .redirects(0)
-            .user_agent(concat!("SimpleVMManager/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("xcp-manager/", env!("CARGO_PKG_VERSION")))
             .build();
         let body = Counting { inner: reader, t: t.clone() };
+        may_change()?;
         let sent = agent.put(&url).set("Content-Length", &size.to_string()).send(body);
         t.finishing.store(true, Ordering::Relaxed);
         let cancelled = t.cancel.load(Ordering::Relaxed);
@@ -4717,9 +4746,10 @@ impl Connection for RealConnection {
             .timeout_write(Duration::from_secs(600))
             .timeout_read(Duration::from_secs(3600))
             .redirects(0)
-            .user_agent(concat!("SimpleVMManager/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("xcp-manager/", env!("CARGO_PKG_VERSION")))
             .build();
         let body = Counting { inner: Box::new(std::io::BufReader::with_capacity(1 << 20, f)), t: t.clone() };
+        may_change()?;
         let sent = agent.put(&url).set("Content-Length", &size.to_string()).send(body);
         t.finishing.store(true, Ordering::Relaxed);
         let cancelled = t.cancel.load(Ordering::Relaxed);
@@ -4829,7 +4859,7 @@ impl Connection for RealConnection {
             for ((label, size), device) in x.disks.iter().zip(places) {
                 let shown = format!("VDI.create  SR={}  name_label=\"{}\"  virtual_size={}  type=system", named(&names, &x.sr), label, size);
                 let record = json!({
-                    "name_label": label, "name_description": "Converted by Simple VM Manager", "SR": x.sr,
+                    "name_label": label, "name_description": "Converted by xcp-manager", "SR": x.sr,
                     "virtual_size": size.to_string(), "type": "system", "sharable": false, "read_only": false,
                     "other_config": {}, "xenstore_data": {}, "sm_config": { "vmhint": vm }, "tags": [],
                 });
@@ -4908,8 +4938,9 @@ impl Connection for RealConnection {
             .timeout_write(Duration::from_secs(600))
             .timeout_read(Duration::from_secs(3600))
             .redirects(0)
-            .user_agent(concat!("SimpleVMManager/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("xcp-manager/", env!("CARGO_PKG_VERSION")))
             .build();
+        may_change()?;
         let sent = agent.put(&url).set("Content-Length", &len.to_string()).send(Counting { inner: body, t: t.clone() });
         t.finishing.store(true, Ordering::Relaxed);
         let cancelled = t.cancel.load(Ordering::Relaxed);
@@ -4948,7 +4979,7 @@ impl Connection for RealConnection {
         let ok = (|| -> Result<(String, String), ApiError> {
             let secret_uuid = val_str(&self.call("secret.get_uuid", vec![json!(secret)], t)?);
             let vdi_uuid = val_str(&self.call("VDI.get_uuid", vec![json!(vdi)], t)?);
-            let task = self.call("task.create", vec![json!(label), json!("A disk copy for the Helper VM (Simple VM Manager)")], t)?.as_str().unwrap_or_default().to_string();
+            let task = self.call("task.create", vec![json!(label), json!("A disk copy for the Helper VM (xcp-manager)")], t)?.as_str().unwrap_or_default().to_string();
             let mut j = job.clone();
             j["v"] = json!(2);
             j["vdi"] = json!(vdi_uuid);
@@ -5021,9 +5052,10 @@ impl Connection for RealConnection {
             .timeout_write(Duration::from_secs(600))
             .timeout_read(Duration::from_secs(1800))
             .redirects(0)
-            .user_agent(concat!("SimpleVMManager/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("xcp-manager/", env!("CARGO_PKG_VERSION")))
             .build();
         let body = Counting { inner: Box::new(std::io::BufReader::with_capacity(1 << 20, f)), t: t.clone() };
+        may_change()?;
         let sent = agent.put(&url).set("Content-Length", &size.to_string()).send(body);
         t.finishing.store(true, Ordering::Relaxed);
         let cancelled = t.cancel.load(Ordering::Relaxed);
@@ -5175,9 +5207,7 @@ impl Connection for RealConnection {
         let t = 30_000;
         let pool = self.all("pool", t)?.keys().next().cloned().unwrap_or_default();
         let oc = self.call("pool.get_other_config", vec![json!(pool)], t)?;
-        // (an update: from the version on GitHub that has this app's Helper VM)
-        let from = if what == "update" { Some(crate::helper::update_ref().map_err(ApiError::other)?) } else { None };
-        let text = crate::helper::request(&s(&oc, crate::helper::REQUEST_KEY), what, now, from.as_deref());
+        let text = crate::helper::request(&s(&oc, crate::helper::REQUEST_KEY), what, now);
         let _ = self.call_raw("pool.remove_from_other_config", vec![json!(pool), json!(crate::helper::REQUEST_KEY)], t);
         self.call("pool.add_to_other_config", vec![json!(pool), json!(crate::helper::REQUEST_KEY), json!(text)], t)?;
         Ok(())
@@ -8052,7 +8082,7 @@ impl Connection for DemoConnection {
     /// Pretends to pack the server's system for about four seconds, then writes a small file.
     fn backup_host(&self, address: &str, to: &Path, t: &Arc<Transfer>) -> Result<u64, ApiError> {
         said("GET /host_backup", &[json!(address)]);
-        let text = format!("Simple VM Manager demo: the backup of the server at {}\n", address);
+        let text = format!("xcp-manager demo: the backup of the server at {}\n", address);
         demo_transfer(t, 1_600_000_000, true)?;
         std::fs::write(to, &text).map_err(|e| ApiError::other(format!("Couldn't write {}: {}", to.display(), e)))?;
         Ok(1_600_000_000)
@@ -8082,7 +8112,7 @@ impl Connection for DemoConnection {
     fn status_report(&self, address: &str, parts: &[String], to: &Path, t: &Arc<Transfer>) -> Result<u64, ApiError> {
         said("GET /system-status", &[json!(address), json!(parts.join(",")), json!("tar.bz2")]);
         demo_transfer(t, 48_000_000, true)?;
-        std::fs::write(to, format!("Simple VM Manager demo: the status report of the server at {} ({})\n", address, parts.join(", "))).map_err(|e| ApiError::other(format!("Couldn't write {}: {}", to.display(), e)))?;
+        std::fs::write(to, format!("xcp-manager demo: the status report of the server at {} ({})\n", address, parts.join(", "))).map_err(|e| ApiError::other(format!("Couldn't write {}: {}", to.display(), e)))?;
         Ok(48_000_000)
     }
     fn renew_certificate(&self, host: &str, internal: bool) -> Result<Option<i64>, ApiError> {
@@ -8122,7 +8152,7 @@ impl Connection for DemoConnection {
         Ok(h.notes.clone())
     }
     fn helper_ask(&self, what: &str, now: i64) -> Result<(), ApiError> {
-        said("pool.add_to_other_config", &[json!(crate::helper::REQUEST_KEY), json!(crate::helper::request("", what, now, Some(concat!("v", env!("CARGO_PKG_VERSION")))))]);
+        said("pool.add_to_other_config", &[json!(crate::helper::REQUEST_KEY), json!(crate::helper::request("", what, now))]);
         demo_work(300);
         let mut h = self.helper.lock().unwrap();
         if !h.vm {
@@ -9721,5 +9751,20 @@ mod tests {
         assert_eq!(parse_xen_time("20261114T13:22:01Z"), Some(1_794_662_521));
         assert_eq!(parse_xen_time("2026-11-14T13:22:01Z"), Some(1_794_662_521));
         assert_eq!(parse_xen_time("19700101T00:00:00Z"), None); // a VM that never started
+    }
+}
+
+#[cfg(test)]
+mod view_only_tests {
+    use super::only_reads;
+
+    #[test]
+    fn only_looking_is_let_through() {
+        for m in ["pool.get_all", "VM.get_all_records", "host.get_servertime", "task.get_record"] {
+            assert!(only_reads(m), "{}", m);
+        }
+        for m in ["VM.start", "Async.VM.start", "Async.VM.get_record", "PBD.plug", "VM.add_to_platform", "host.call_plugin", "task.create", "session.change_password", "SR.probe", "message.destroy"] {
+            assert!(!only_reads(m), "{}", m);
+        }
     }
 }

@@ -1,0 +1,41 @@
+# svm-vmhelper: looks after a XenServer / XCP-ng pool through its API.
+# Installed by setup.sh; settings in /etc/svm-vmhelper (sudo svm-vmhelper setup).
+[Unit]
+Description=svm-vmhelper (looks after a XenServer pool)
+Documentation=https://github.com/acebmxer/xcp-manager/tree/main/helper-vm
+Wants=network-online.target
+After=network-online.target time-sync.target remote-fs.target
+
+[Service]
+Type=simple
+User=svm-vmhelper
+Group=svm-vmhelper
+# systemd unlocks the secrets (with the TPM when they're bound to it) for this service only
+LoadCredentialEncrypted=secrets:/etc/svm-vmhelper/secrets.cred
+ExecStart=/opt/svm-vmhelper/venv/bin/python /opt/svm-vmhelper/svm-vmhelper.py run
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=20
+StateDirectory=svm-vmhelper
+StateDirectoryMode=0700
+UMask=0077
+Environment=PYTHONUNBUFFERED=1
+
+# It needs the network and its own folder; nothing else of the system.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/svm-vmhelper
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

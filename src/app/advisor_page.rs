@@ -86,7 +86,7 @@ fn pool_checklist(ui: &mut Ui, pal: &Pal, sid: u32, name: &str, many: bool, v: O
     if super::helper_page::update_card(ui, pal, st, v) {
         out.push(Intent::HelperUpdate(sid));
     }
-    if crate::helper::older(&st.version, crate::helper::LATEST) || v.asked_update.is_some() || v.update_note.is_some() {
+    if st.old() || v.asked_update.is_some() || v.update_note.is_some() {
         ui.add_space(12.0);
     }
     // when it was checked, how it went (with the list's own marks), and Check now

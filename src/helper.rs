@@ -73,9 +73,9 @@ pub fn split_hidden(text: &str) -> (String, String) {
     (Value::Object(all).to_string(), Value::Object(hidden).to_string())
 }
 
-/// The Helper VM's version this app's own version comes with (helper-vm/svm-helper.py's VERSION, at
-/// this app's tag): an older one is offered an update to it.
-pub const LATEST: &str = "2.5.0";
+/// The Helper VM's version this app comes with (helper-vm/VERSION): an older one is offered an
+/// update.
+pub const LATEST: &str = include_str!("../helper-vm/VERSION").trim_ascii();
 
 /// Whether version `a` ("2.0.3") is older than `b`.
 pub fn older(a: &str, b: &str) -> bool {
@@ -88,11 +88,18 @@ pub fn about_url() -> String {
     format!("https://github.com/{}/tree/main/helper-vm#readme", crate::update::REPO)
 }
 
+/// The key the Helper VM's release files are signed with (helper-vm/release-signers).
+const SIGNERS: &str = include_str!("../helper-vm/release-signers");
+
 /// The commands that set it up, in a Linux VM's terminal (Debian, Ubuntu, Fedora, Rocky, Arch):
-/// this version's, from its tag (which doesn't move, unlike main), as root.
+/// download the newest release, then check its signature, unpack it and run its setup.
 pub fn setup_commands() -> [String; 2] {
-    let tag = format!("v{}", env!("CARGO_PKG_VERSION"));
-    [format!("wget -O setup.sh https://raw.githubusercontent.com/{}/{}/helper-vm/setup.sh", crate::update::REPO, tag), format!("sudo SVM_HELPER_REF={} bash setup.sh", tag)]
+    let files = format!("https://github.com/{}/releases/latest/download/svm-vmhelper.tar.gz", crate::update::REPO);
+    let signer = SIGNERS.lines().find(|l| l.starts_with("svm-vmhelper-release ")).unwrap_or_default();
+    [
+        format!("wget -N {files} {files}.sig"),
+        format!("echo '{signer}' > signers && ssh-keygen -Y verify -f signers -I svm-vmhelper-release -n svm-vmhelper-release -s svm-vmhelper.tar.gz.sig < svm-vmhelper.tar.gz && tar -xzf svm-vmhelper.tar.gz && sudo bash svm-vmhelper/setup.sh"),
+    ]
 }
 
 /// Where alerts can go: on or off, its address (or Telegram's bot token), and a second field
@@ -282,7 +289,9 @@ pub struct VmStatus {
     pub watching: i64,
     /// It answers this app's requests (Check now, Send a test): 2.2 and later.
     pub requests: bool,
-    /// It updates itself when asked (2.3 and later, set up by its setup.sh).
+    /// Its own release number (helper-vm/VERSION); empty for the original's helper.
+    pub release: String,
+    /// It updates itself when asked (0.2 and later, set up by its setup.sh).
     pub updates: bool,
     /// Its last update, as asked: (the version asked, when, fine, why not).
     pub update: Option<(String, i64, bool, String)>,
@@ -298,6 +307,7 @@ impl VmStatus {
         let test = j.get("test").map(|t| (i(t, "request"), t.get("results").and_then(|x| x.as_object()).map(|o| o.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or("?").to_string())).collect()).unwrap_or_default()));
         Some(VmStatus {
             version: s(&j, "version"),
+            release: s(&j, "release"),
             machine: s(&j, "machine"),
             address: s(&j, "address"),
             last_look: i(&j, "last_look"),
@@ -311,6 +321,11 @@ impl VmStatus {
             update: j.get("update").filter(|u| u.is_object()).map(|u| (s(u, "ref"), i(u, "at"), b(u, "ok", false), s(u, "error"))),
             test,
         })
+    }
+
+    /// Older than the Helper VM this app comes with.
+    pub fn old(&self) -> bool {
+        !self.release.is_empty() && older(&self.release, LATEST)
     }
 
     /// Heard from lately (it looks every minute, and says so every five).
@@ -503,50 +518,14 @@ impl Notes {
     }
 }
 
-/// The request to leave in the pool: what was there, with `what` asked at `now` (an update with
-/// the version on GitHub to fetch it from, `update_ref`).
-pub fn request(before: &str, what: &str, now: i64, update_ref: Option<&str>) -> String {
+/// The request to leave in the pool: what was there, with `what` asked at `now`.
+pub fn request(before: &str, what: &str, now: i64) -> String {
     let mut m = match serde_json::from_str::<Value>(before) {
         Ok(Value::Object(m)) => m,
         _ => Map::new(),
     };
     m.insert(what.to_string(), json!(now));
-    if let Some(r) = update_ref.filter(|_| what == "update") {
-        m.insert("update_ref".into(), json!(r));
-    }
     Value::Object(m).to_string()
-}
-
-/// The Helper VM version a copy of svm-helper.py is ("2.4.0").
-pub fn version_in(script: &str) -> Option<&str> {
-    script.lines().find_map(|l| l.strip_prefix("VERSION = \"")?.strip_suffix('"'))
-}
-
-/// The version of this app on GitHub for the Helper VM to update from: one that's there and comes
-/// with this app's Helper VM (LATEST). That's this copy's own version once it's released; a copy
-/// built before its release takes the latest release, if that one has the same Helper VM.
-pub fn update_ref() -> Result<String, String> {
-    let has_latest = |r: &str| -> Result<bool, String> {
-        let url = format!("https://raw.githubusercontent.com/{}/{}/helper-vm/svm-helper.py", crate::update::REPO, r);
-        match crate::conn::web_agent()?.get(&url).call() {
-            Ok(a) => Ok(version_in(&a.into_string().map_err(|e| e.to_string())?) == Some(LATEST)),
-            Err(ureq::Error::Status(404, _)) => Ok(false),
-            Err(ureq::Error::Status(code, _)) => Err(format!("GitHub answered with HTTP {}.", code)),
-            Err(e) => Err(match e.kind() {
-                ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed => "Couldn't reach GitHub: is this computer online?".into(),
-                _ => e.to_string(),
-            }),
-        }
-    };
-    let own = format!("v{}", env!("CARGO_PKG_VERSION"));
-    if has_latest(&own)? {
-        return Ok(own);
-    }
-    let latest = format!("v{}", crate::update::latest()?.version);
-    if latest != own && has_latest(&latest)? {
-        return Ok(latest);
-    }
-    Err(format!("version {} comes out with the next release of Simple VM Manager (it isn't on GitHub yet).", LATEST))
 }
 
 #[cfg(test)]
@@ -647,12 +626,8 @@ mod tests {
         let a = Advice::parse(r#"{"at": 950, "request": 940, "by": "claude", "checks": [{"id": "clocks", "topic": "servers", "status": "bad", "title": "Relógio errado", "note": "Ligue o NTP.", "objects": ["godofredo"]}, {"id": "x", "topic": "vms", "status": "odd", "title": "skipped"}, {"id": "claude_1", "topic": "vms", "status": "warn", "title": "dc01", "by": "claude"}]}"#).unwrap();
         assert_eq!((a.at, a.request, a.by_claude, a.checks.len(), a.counts()), (950, 940, true, 2, (1, 1)));
         assert_eq!((a.checks[0].status, a.checks[0].objects.clone(), a.checks[1].by_claude), (Status::Bad, vec!["godofredo".to_string()], true));
-        assert_eq!(request(r#"{"test": 5}"#, "advice", 9, None), r#"{"advice":9,"test":5}"#);
-        assert_eq!(request("", "test", 3, Some("v1.31.5")), r#"{"test":3}"#);
-        assert_eq!(request("", "update", 4, Some("v1.31.5")), r#"{"update":4,"update_ref":"v1.31.5"}"#);
-        // the version a copy of the helper is, as update_ref reads it from GitHub
-        assert_eq!(version_in("import os\n\nVERSION = \"2.4.0\"\nREPO = \"x\"\n"), Some("2.4.0"));
-        assert_eq!(version_in("404: Not Found"), None);
+        assert_eq!(request(r#"{"test": 5}"#, "advice", 9), r#"{"advice":9,"test":5}"#);
+        assert_eq!(request("", "update", 4), r#"{"update":4}"#);
         // a check the app can fix, and an update as the VM tells it
         let a = Advice::parse(r#"{"at": 1, "checks": [{"id": "autostart", "topic": "vms", "status": "warn", "title": "x", "fix": {"action": "autostart", "uuids": ["u-1"], "names": ["Plex"]}}]}"#).unwrap();
         assert_eq!(a.checks[0].fix, Some(Fix { action: "autostart".into(), uuids: vec!["u-1".into()], names: vec!["Plex".into()] }));
@@ -680,11 +655,23 @@ mod tests {
         assert_eq!(Notes::parse("not json"), Notes::default());
     }
 
+    /// An update is offered by the Helper VM's own release number, never to the original's helper.
+    /// The original app, in turn, is told a version above any it would update.
     #[test]
-    fn latest_is_the_helper_this_version_comes_with() {
-        let helper = include_str!("../helper-vm/svm-helper.py");
-        assert!(helper.contains(&format!("\nVERSION = \"{}\"\n", LATEST)), "helper.rs's LATEST isn't helper-vm/svm-helper.py's VERSION");
-        assert_eq!(version_in(helper), Some(LATEST));
-        assert!(older("2.0.3", LATEST) && older("2.2.10", "2.3") && !older(LATEST, LATEST) && !older("2.10.0", "2.9.9"));
+    fn an_update_is_offered_to_an_older_release_only() {
+        let st = |text: &str| VmStatus::parse(text).unwrap();
+        assert!(st(r#"{"release": "0.1.1"}"#).old());
+        assert!(!st(&format!(r#"{{"release": "{}"}}"#, LATEST)).old() && !st(r#"{"version": "2.0.3"}"#).old());
+        let helper = include_str!("../helper-vm/svm-vmhelper.py");
+        let told = helper.lines().find_map(|l| l.strip_prefix("APP_VERSION = \"")?.strip_suffix('"')).expect("APP_VERSION");
+        assert!(older("2.5.0", told), "{}", told);
+        assert!(older("2.2.10", "2.3") && !older(LATEST, LATEST) && !older("2.10.0", "2.9.9"));
+    }
+
+    #[test]
+    fn setup_checks_the_signature_first() {
+        let [get, run] = setup_commands();
+        assert!(get.contains("acebmxer/xcp-manager/releases/latest/download/svm-vmhelper.tar.gz.sig"), "{}", get);
+        assert!(run.starts_with("echo 'svm-vmhelper-release ssh-ed25519 ") && run.find("ssh-keygen -Y verify").unwrap() < run.find("setup.sh").unwrap(), "{}", run);
     }
 }

@@ -474,7 +474,7 @@ pub fn agent(read_secs: u64) -> ureq::Agent {
         .timeout_read(std::time::Duration::from_secs(read_secs))
         .timeout_write(std::time::Duration::from_secs(60))
         .redirects(0)
-        .user_agent(concat!("SimpleVMManager/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("xcp-manager/", env!("CARGO_PKG_VERSION")))
         .build()
 }
 

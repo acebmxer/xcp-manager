@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Simple VM Manager itself
+    url: https://github.com/jpaferreira-git/simple-vm-manager/issues
+    about: Problems that also happen in Simple VM Manager, which xcp-manager is based on.
+  - name: Security vulnerability
+    url: https://github.com/acebmxer/xcp-manager/security
+    about: Report privately through the Security tab, not as a public issue.

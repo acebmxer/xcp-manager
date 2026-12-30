@@ -141,12 +141,14 @@ fn main() -> eframe::Result {
         return Ok(());
     }
 
+    conn::VIEW_ONLY.store(shot.is_none() && app::saved_view_only(), std::sync::atomic::Ordering::Relaxed);
+
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1180.0, 740.0])
         .with_min_inner_size([760.0, 480.0])
-        .with_title("Simple VM Manager")
-        // Wayland app id / X11 class: matches packaging/simple-vm-manager.desktop (Hyprland, GNOME, KDE)
-        .with_app_id("simple-vm-manager");
+        .with_title("xcp-manager")
+        // Wayland app id / X11 class: matches packaging/xcp-manager.desktop (Hyprland, GNOME, KDE)
+        .with_app_id("xcp-manager");
     if shot.is_some() {
         // never take focus during a check; on Windows also sit behind other windows (it still draws there).
         // A fixed size, so tiling window managers float it and every screenshot comes out the same.
@@ -179,5 +181,5 @@ fn run(viewport: egui::ViewportBuilder, renderer: eframe::Renderer, args: Args) 
         }));
     }
     let start = app::Startup { shot_path: args.shot, shot_show: args.show, theme: args.theme, sidebar_open: args.sidebar_open };
-    eframe::run_native("Simple VM Manager", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, start)))))
+    eframe::run_native("xcp-manager", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, start)))))
 }

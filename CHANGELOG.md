@@ -1,0 +1,24 @@
+# Changelog
+
+All notable changes to xcp-manager are listed here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [Unreleased]
+
+### Added
+
+- View only: nothing that changes a server or a VM is sent, and consoles take no
+  keys or clicks. It is on until turned off in Settings.
+- A Linux AppImage, Fedora RPM packages and a Windows .zip built by the release
+  workflow.
+- The Helper VM from svm-vmhelper, in place of the original's. The app's "Update it" button
+  updates it, from signed releases only. The app's setup
+  commands install it, checking its signature first.
+
+### Changed
+
+- Started from Simple VM Manager 1.33.0 by jpaferreira-git, and renamed
+  xcp-manager. It keeps its own settings folder and saved passwords, so it can be
+  used next to the original.
+- The app looks for new versions in this repository. It does not install them
+  itself yet.

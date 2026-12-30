@@ -228,6 +228,7 @@ impl Proxmox {
     }
 
     pub fn post(&self, path: &str, body: serde_json::Value) -> Result<serde_json::Value, String> {
+        crate::conn::may_change().map_err(|e| e.message())?;
         let (t, csrf) = self.ticket()?;
         let r = self.agent.post(&format!("{}/api2/json{}", self.base, path)).set("Cookie", &format!("PVEAuthCookie={}", t)).set("CSRFPreventionToken", &csrf).set("Content-Type", "application/json").send_string(&body.to_string());
         let j = json_of(r.map_err(|e| http_error(e, "Proxmox"))?)?;
@@ -406,7 +407,7 @@ pub fn config_file(name: &str) -> Option<PathBuf> {
     } else {
         std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
     }?;
-    Some(base.join("SimpleVMManager").join(name))
+    Some(base.join("xcp-manager").join(name))
 }
 
 /// The file the Proxmox servers' SSH keys are kept in.

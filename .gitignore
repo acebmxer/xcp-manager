@@ -21,3 +21,9 @@
 
 # Python bytecode (the Server Helper's tests)
 __pycache__/
+
+# packaged builds and logs
+/dist/
+*.AppImage
+*.log
+.DS_Store

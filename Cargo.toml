@@ -1,5 +1,5 @@
 [package]
-name = "simple-vm-manager"
+name = "xcp-manager"
 version = "1.33.0"
 edition = "2021"
 description = "A simple desktop console for XenServer / XCP-ng pools and their VMs' screens (Linux, Windows, macOS)"
@@ -9,7 +9,7 @@ keywords = ["xen", "xcp-ng", "virtualization", "egui", "desktop"]
 categories = ["gui", "virtualization"]
 
 [[bin]]
-name = "simple-vm-manager"
+name = "xcp-manager"
 path = "src/main.rs"
 
 [dependencies]
