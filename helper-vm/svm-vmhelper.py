@@ -32,9 +32,7 @@ import datetime
 import fcntl
 import getpass
 import hashlib
-import html
 import http.client
-import http.server
 import json
 import os
 import pwd
@@ -112,8 +110,8 @@ class UI:
 
     def __init__(self):
         self.color = sys.stdout.isatty() and os.environ.get("TERM") != "dumb" and "NO_COLOR" not in os.environ
-        # The Linux console's fonts (Debian's Lat15 and Uni2) have neither ✓, braille nor half
-        # blocks: plain marks there, and a QR code of full blocks.
+        # The Linux console's fonts (Debian's Lat15 and Uni2) have neither ✓ nor braille: plain
+        # marks there.
         self.console = os.environ.get("TERM") == "linux"
         self.tick, self.cross = ("+", "x") if self.console else ("✓", "✗")
         self.frames = "|/-\\" if self.console else "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
@@ -3289,14 +3287,13 @@ def setup_alerts(n, total, x, pool_ref, pool_name):
     return settings
 
 
-# ---------------------------------------------------------------- signing in to Claude from a phone
+# ---------------------------------------------------------------- signing in to Claude
 
 # What 'claude setup-token' shows, read from its screen. Each must be followed by something else,
 # so that half of one, still coming in, isn't taken for all of it.
 SIGN_IN_LINK = re.compile(r"https://[^\s\x07\x1b]*oauth[^\s\x07\x1b]*(?=[\s\x07\x1b])")
 OAUTH_TOKEN = re.compile(r"sk-ant-oat[0-9]*-[A-Za-z0-9_-]{20,}(?=[^A-Za-z0-9_-])")
 CODE_REFUSED = re.compile(r"(?i)\b(?:oauth )?error:[ \t]*([^\r\n]+)[\r\n]")
-PAGE_KEY_LETTERS = "abcdefghijkmnpqrstuvwxyz23456789"  # none that look alike, for typing it
 
 
 def screen_text(raw):
@@ -3306,24 +3303,6 @@ def screen_text(raw):
     t = re.sub(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)", "", t)
     t = re.sub(r"\x1b\[[0-9;?<>=]*[ -/]*[@-~]", "", t)
     return re.sub(r"\x1b[()][0-9A-Za-z]|\x1b[78=>]", "", t)
-
-
-def qr_lines(text, wide=False):
-    """`text` as a QR code for a terminal, drawn light where the code is light (with colours set,
-    it reads the same in a light terminal). Two of its rows to a line, in half blocks; or, `wide`,
-    a row to a line and two full blocks to a dot, for a Linux console, whose fonts may lack half
-    blocks. [] without segno."""
-    try:
-        import segno
-    except ImportError:
-        return []
-    rows = [[bool(m) for m in row] for row in segno.make_qr(text, error="m").matrix_iter(scale=1, border=2)]
-    if wide:
-        return ["".join("  " if m else "██" for m in row) for row in rows]
-    if len(rows) % 2:
-        rows.append([False] * len(rows[0]))
-    glyph = {(False, False): "█", (False, True): "▀", (True, False): "▄", (True, True): " "}
-    return ["".join(glyph[a, b] for a, b in zip(top, bottom)) for top, bottom in zip(rows[::2], rows[1::2])]
 
 
 class SignIn:
@@ -3442,255 +3421,40 @@ class SignIn:
                 pass
 
 
-PAGE_WORDS = {
-    "en": {
-        "title": "Link the Helper VM to Claude",
-        "step1": "1. Sign in to Claude and approve.",
-        "button": "Sign in to Claude",
-        "hint": "It opens in a new tab: come back to this one after.",
-        "step2": "2. Claude then shows a code. Copy it and paste it here:",
-        "send": "Send",
-        "sending": "Checking…",
-        "done": "Done. The Helper VM now uses your Claude subscription. You can close this page.",
-        "refused": "Claude didn't accept that code (it may be incomplete, or from an earlier sign-in). Sign in again with the button below, and paste the new code.",
-        "empty": "Paste the code first.",
-        "broken": "The sign-in couldn't start again. Look at the Helper VM's terminal.",
-    },
-    "pt": {
-        "title": "Ligar a VM helper ao Claude",
-        "step1": "1. Entre no Claude e aprove.",
-        "button": "Entrar no Claude",
-        "hint": "Abre numa aba nova: depois volte para esta.",
-        "step2": "2. Depois o Claude mostra um código. Copie e cole aqui:",
-        "send": "Enviar",
-        "sending": "Conferindo…",
-        "done": "Pronto. A VM helper já usa a sua assinatura do Claude. Pode fechar esta página.",
-        "refused": "O Claude não aceitou esse código (pode estar incompleto, ou ser de um login anterior). Entre de novo pelo botão abaixo e cole o código novo.",
-        "empty": "Cole o código primeiro.",
-        "broken": "Não deu para começar o login de novo. Veja o terminal da VM helper.",
-    },
-    "es": {
-        "title": "Conectar la VM auxiliar a Claude",
-        "step1": "1. Inicia sesión en Claude y aprueba.",
-        "button": "Iniciar sesión en Claude",
-        "hint": "Se abre en una pestaña nueva: luego vuelve a esta.",
-        "step2": "2. Luego Claude muestra un código. Cópialo y pégalo aquí:",
-        "send": "Enviar",
-        "sending": "Comprobando…",
-        "done": "Listo. La VM auxiliar ya usa tu suscripción de Claude. Puedes cerrar esta página.",
-        "refused": "Claude no aceptó ese código (puede estar incompleto, o ser de un inicio de sesión anterior). Vuelve a iniciar sesión con el botón de abajo y pega el código nuevo.",
-        "empty": "Primero pega el código.",
-        "broken": "No se pudo iniciar la sesión de nuevo. Mira la terminal de la VM auxiliar.",
-    },
-}
+def sign_in_here(sign_in):
+    """The token, from a sign-in done in this terminal: Claude's link shown, and the code it ends
+    with pasted back. A code Claude refuses gets a new link."""
+    link = ui.spin("Starting Claude's sign-in", sign_in.start)
+    while True:
+        print()
+        ui.info("Open this link in a browser on any device, sign in to Claude and approve:")
+        # whole, and at the line's start: nothing gets between its parts when it's copied
+        print("\n" + link + "\n")
+        if ui.console:
+            ui.note("This screen can't copy a link. Press Ctrl+C, connect to this VM with ssh, and run 'sudo svm-vmhelper setup' there.")
+        ui.info("Claude then shows a code. Copy it and paste it here (Ctrl+C stops).")
+        given = ui.ask("Code from Claude", check=lambda v: None if v else "paste the code Claude shows")
 
+        def check():
+            got, said = sign_in.answer(given)
+            if got != "token":
+                raise PoolError(said)
+            return said
 
-def page_language(accept):
-    """The page's language, from the browser's Accept-Language."""
-    for part in (accept or "").lower().split(","):
-        tag = part.split(";")[0].strip()[:2]
-        if tag in PAGE_WORDS:
-            return tag
-    return "en"
-
-
-def phone_page(lang, link, said):
-    w, e = PAGE_WORDS[lang], html.escape
-    if said == "done":
-        body = '<p class="ok">%s</p>' % e(w["done"])
-    else:
-        body = ('<p class="bad">%s</p>' % e(w[said]) if said in ("refused", "empty", "broken") else "") + (
-            '<p>%s</p><a class="button" href="%s" target="_blank" rel="noopener noreferrer">%s</a><p class="hint">%s</p>'
-            '<form method="post" onsubmit="var b=this.querySelector(\'button\');b.disabled=true;b.textContent=\'%s\'">'
-            '<p>%s</p><input name="code" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" required>'
-            '<button type="submit">%s</button></form>'
-        ) % (e(w["step1"]), e(link), e(w["button"]), e(w["hint"]), e(w["sending"]), e(w["step2"]), e(w["send"]))
-    return """<!doctype html>
-<html lang="%s"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>%s</title><style>
-:root{--bg:#f6f7f9;--card:#fff;--text:#1d2330;--dim:#5d6675;--accent:#2f6fde;--ok:#1f8a4c;--bad:#c2412d;--line:#d9dde4}
-@media (prefers-color-scheme:dark){:root{--bg:#15181e;--card:#1e222a;--text:#e7e9ee;--dim:#9aa3b2;--accent:#5b8ff0;--ok:#4cc27e;--bad:#f07a63;--line:#343a46}}
-body{margin:0;background:var(--bg);color:var(--text);font:17px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
-main{max-width:28rem;margin:0 auto;padding:24px 16px}
-h1{font-size:1.3rem;margin:0 0 20px}
-.button,button{display:block;box-sizing:border-box;width:100%%;padding:14px;border:0;border-radius:10px;background:var(--accent);color:#fff;font:inherit;font-weight:600;text-align:center;text-decoration:none}
-button:disabled{opacity:.6}
-input{box-sizing:border-box;width:100%%;padding:12px;margin:0 0 12px;border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--text);font:15px ui-monospace,monospace}
-.hint{color:var(--dim);font-size:.9rem;margin:8px 0 28px}
-.ok{color:var(--ok);font-weight:600}.bad{color:var(--bad)}
-</style></head><body><main><h1>%s</h1>%s</main></body></html>
-""" % (lang, e(w["title"]), e(w["title"]), body)
-
-
-def page_certificate(address):
-    """A certificate made for this one sign-in: (the server's TLS context, its SHA-256). No
-    authority signs it, so the phone warns once; the fingerprint is shown here to compare."""
-    import ipaddress
-    from cryptography import x509
-    from cryptography.hazmat.primitives import hashes, serialization
-    from cryptography.hazmat.primitives.asymmetric import ec
-    from cryptography.x509.oid import NameOID
-
-    key = ec.generate_private_key(ec.SECP256R1())
-    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "svm-vmhelper sign-in")])
-    now = datetime.datetime.now(datetime.timezone.utc)
-    try:
-        alt = x509.IPAddress(ipaddress.ip_address(address))
-    except ValueError:
-        alt = x509.DNSName(address)
-    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
-            .serial_number(x509.random_serial_number())
-            .not_valid_before(now - datetime.timedelta(days=1)).not_valid_after(now + datetime.timedelta(days=2))
-            .add_extension(x509.SubjectAlternativeName([alt]), critical=False)
-            .sign(key, hashes.SHA256()))
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.minimum_version = ssl.TLSVersion.TLSv1_2
-    with tempfile.TemporaryDirectory(prefix="svm-page-") as folder:
-        path = os.path.join(folder, "page.pem")
-        with open_here(path, "w") as f:
-            f.write(cert.public_bytes(serialization.Encoding.PEM).decode())
-            f.write(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()).decode())
-        context.load_cert_chain(path)
-    return context, cert.fingerprint(hashes.SHA256()).hex()
-
-
-class PhonePage:
-    """A page this VM serves while setup signs in to Claude, at a link hard to guess, for a phone
-    on the same network: a button to Claude's sign-in, and a box for the code it ends with. The
-    token stays here: the page only says whether it worked."""
-
-    def __init__(self, sign_in, link, address="0.0.0.0", port=0, name=""):
-        self.sign_in, self.link = sign_in, link
-        self.key = "".join(pysecrets.choice(PAGE_KEY_LETTERS) for _ in range(8))
-        self.token = ""
-        self.failed = ""
-        self.status = "Waiting for your phone (Ctrl+C stops)"
-        self.notes = []  # what the terminal should say, as it happens
-        self.done = threading.Event()
-        self.lock = threading.Lock()  # one code at a time
-        page = self
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            timeout = 30  # a phone that stops half way doesn't hold its thread
-
-            def log_message(self, *args):
-                pass
-
-            def do_GET(self):
-                page.serve(self, None)
-
-            def do_POST(self):
-                try:
-                    n = max(0, min(int(self.headers.get("Content-Length") or 0), 8192))
-                except ValueError:
-                    n = 0
-                form = urllib.parse.parse_qs(self.rfile.read(n).decode("utf-8", "replace"))
-                page.serve(self, (form.get("code") or [""])[0])
-
-        self.server = http.server.ThreadingHTTPServer((address, port), Handler)
-        self.server.daemon_threads = True
-        self.server.handle_error = lambda *a: None  # (a browser that refuses the certificate)
-        context, self.fingerprint = page_certificate(name or address)
-        # the handshake happens in the request's own thread, not while accepting
-        self.server.socket = context.wrap_socket(self.server.socket, server_side=True, do_handshake_on_connect=False)
-        self.port = self.server.server_address[1]
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-
-    def serve(self, req, given):
-        if req.path.split("?")[0].lower() != "/" + self.key:  # the QR code has it in capitals
-            req.send_response(404)
-            req.send_header("Content-Length", "0")
-            req.end_headers()
-            return
-        said = self.take(given.strip()) if given is not None else ("done" if self.token else "")
-        body = phone_page(page_language(req.headers.get("Accept-Language")), self.link, said).encode()
-        req.send_response(200)
-        for name, value in (("Content-Type", "text/html; charset=utf-8"), ("Content-Length", str(len(body))), ("Cache-Control", "no-store"), ("Referrer-Policy", "no-referrer")):
-            req.send_header(name, value)
-        req.end_headers()
-        req.wfile.write(body)
-
-    def take(self, given):
-        """A code from the phone: "done", or what the page should say."""
-        with self.lock:
-            if self.done.is_set():
-                return "done" if self.token else "broken"
-            if not given:
-                return "empty"
-            self.status = "Checking the code from your phone"
-            got, why = self.sign_in.answer(given)
-            if got == "token":
-                self.token = why
-                self.done.set()
-                return "done"
-            self.notes.append("The code from the phone didn't work (Claude: %s) The phone's page has a new sign-in now." % why.rstrip("."))
-            self.status = "Waiting for your phone (Ctrl+C stops)"
-            try:
-                self.link = self.sign_in.start()
-            except Exception as e:
-                self.failed = "the sign-in couldn't start again: " + short_error(e)
-                self.done.set()
-                return "broken"
-            return "refused"
-
-    def close(self):
-        self.server.shutdown()
-        self.server.server_close()
-
-
-def let_in(port):
-    """Lets the phone reach `port` while it signs in, when this VM's firewall would stop it: the
-    function that closes it again."""
-    def run(*argv):
         try:
-            return subprocess.run(list(argv), capture_output=True, text=True, timeout=30)
-        except (OSError, subprocess.TimeoutExpired):
-            return None
-
-    r = run("firewall-cmd", "--state") if shutil.which("firewall-cmd") else None
-    if r and r.returncode == 0:
-        run("firewall-cmd", "--add-port=%d/tcp" % port)  # until firewalld reloads, at most
-        return lambda: run("firewall-cmd", "--remove-port=%d/tcp" % port)
-    r = run("ufw", "status") if shutil.which("ufw") else None
-    if r and r.returncode == 0 and "Status: active" in r.stdout:
-        run("ufw", "allow", "%d/tcp" % port)
-        return lambda: run("ufw", "delete", "allow", "%d/tcp" % port)
-    return lambda: None
+            token = ui.spin("Checking the code with Claude", check)
+        except PoolError:  # shown by spin
+            link = ui.spin("Starting a new sign-in, with a new link", sign_in.start)
+            continue
+        ui.ok("Signed in to Claude: the helper has its token")
+        return token
 
 
-def wait_for_phone(page, timeout=1800):
-    """The token, once the phone's sign-in ends with it (a spinner meanwhile)."""
-    end, shown, i = time.monotonic() + timeout, None, 0
-    try:
-        while not page.done.wait(0.1):
-            while page.notes:
-                if ui.color:
-                    sys.stdout.write("\r\033[K")
-                ui.warn(page.notes.pop(0))
-            if time.monotonic() > end:
-                raise PoolError("nothing came from the phone in %d minutes" % (timeout // 60))
-            if ui.color:
-                sys.stdout.write("\r\033[K        " + ui.cyan(ui.frames[i % len(ui.frames)]) + " " + page.status)
-                sys.stdout.flush()
-            elif page.status != shown:
-                ui.info(page.status)
-            shown, i = page.status, i + 1
-    finally:
-        if ui.color:
-            sys.stdout.write("\r\033[K")
-            sys.stdout.flush()
-    if not page.token:
-        raise PoolError(page.failed or "the sign-in didn't finish")
-    ui.ok("Signed in to Claude: the helper has its token")
-    return page.token
-
-
-def phone_sign_in(conf):
-    """The subscription's token, from a sign-in done on a phone: a QR code here opens a page this
-    VM serves, with Claude's sign-in; the code that sign-in gives comes back through the page, and
-    Claude Code, run here unseen, turns it into the token."""
+def claude_sign_in():
+    """The subscription's token: Claude Code, run here unseen, gives the link to sign in and turns
+    the code that sign-in ends with into the token."""
     home = tempfile.mkdtemp(prefix="svm-claude-setup-")
-    no_browser = os.path.join(home, "no-browser")  # nothing to open here: the phone does it
+    no_browser = os.path.join(home, "no-browser")  # nothing to open here: the link is shown instead
     os.makedirs(no_browser)
     for name in ("xdg-open", "sensible-browser", "x-www-browser", "www-browser"):
         with open(os.path.join(no_browser, name), "w") as f:
@@ -3700,41 +3464,9 @@ def phone_sign_in(conf):
     os.chown(home, u.pw_uid, u.pw_gid)
     env = ["HOME=" + home, "PATH=%s:/usr/local/bin:/usr/bin:/bin" % no_browser, "TERM=xterm-256color", "LANG=C.UTF-8", "DISABLE_AUTOUPDATER=1"]
     sign_in = SignIn([shutil.which("runuser") or "/usr/sbin/runuser", "-u", USER, "--", "env", "-i"] + env + [claude_bin(), "setup-token"], cwd=home)
-    page, close = None, None
     try:
-        link = ui.spin("Starting Claude's sign-in", sign_in.start)
-        towards = split_port(((conf.get("pool") or {}).get("hosts") or ["1.1.1.1"])[0])[0]
-        address = my_address(towards) or my_address("1.1.1.1")
-        if not address:
-            raise PoolError("this VM has no network address for the phone to reach")
-        page = PhonePage(sign_in, link, name=address)
-        close = let_in(page.port)
-        url = "https://%s:%d/%s" % (bracket(address), page.port, page.key)
-        # in capitals, the QR code is smaller (it then takes its letters-and-digits mode)
-        lines = qr_lines(url.upper(), wide=ui.console)
-        print()
-        if lines:
-            ui.info("Point your phone's camera at this code (the phone on the same network as this VM):")
-            print()
-            for line in lines:
-                print("        " + ui.c("37;40", line))
-            print()
-            if shutil.get_terminal_size().lines < len(lines) + 6:
-                ui.warn("The code may not fit on this screen: if it doesn't scan, type the link below.")
-            ui.info("Or open " + ui.bold(url))
-        else:
-            ui.info("On your phone (on the same network as this VM), open " + ui.bold(url))
-        ui.note("The page has a button to sign in to Claude and approve. Claude then shows a code: copy it into the page's box and send it. The token stays on this VM.")
-        l1, l2 = pretty_fingerprint(page.fingerprint)
-        ui.note("The phone warns that the certificate isn't known: this VM made it just now. Before you go on, its SHA-256 fingerprint should be:")
-        print("          " + l1 + "\n          " + l2)
-        print()
-        return wait_for_phone(page)
+        return sign_in_here(sign_in)
     finally:
-        if page:
-            page.close()
-        if close:
-            close()
         sign_in.stop()
         shutil.rmtree(home, ignore_errors=True)
 
@@ -3823,18 +3555,18 @@ def install_claude_code():
         raise PoolError("it installed, but its command isn't where it should be")
 
 
-def subscription_token(sec, conf):
+def subscription_token(sec):
     """The token that lets the helper use the owner's Claude subscription: the one kept, one from a
-    sign-in done on a phone (a QR code here), or one pasted, made with 'claude setup-token' on
-    another computer. "" for none."""
+    sign-in done here (Claude's link, and its code pasted back), or one pasted, made with
+    'claude setup-token' on another computer. "" for none."""
     if sec.get("claude_oauth_token") and ui.yes("Keep the subscription token saved before?", True):
         return sec["claude_oauth_token"]
-    ui.note("The helper uses your subscription with a token from Claude Code, made once: you sign in to Claude and approve it. The easy way is your phone: this shows a QR code, your camera opens an encrypted page on this VM, and you sign in there. Or make the token on any computer with Claude Code ('claude setup-token') and paste it here.")
+    ui.note("The helper uses your subscription with a token from Claude Code, made once: you sign in to Claude and approve it. This shows Claude's link: open it in any browser, sign in, and paste the code it gives you here. Or make the token on any computer with Claude Code ('claude setup-token') and paste that.")
     while True:
-        if ui.pick("How do you want to sign in?", ["With your phone: a QR code (recommended)", "Paste a token from 'claude setup-token' on another computer"], 0) == 1:
+        if ui.pick("How do you want to sign in?", ["With a link: open it, then paste the code here (recommended)", "Paste a token from 'claude setup-token' on another computer"], 0) == 1:
             break
         try:
-            return phone_sign_in(conf)
+            return claude_sign_in()
         except KeyboardInterrupt:
             print()
             ui.warn("Stopped.")
@@ -3858,7 +3590,7 @@ def setup_claude(n, total, conf, sec):
             ui.note("Without Claude Code the subscription can't be used: try 'sudo svm-vmhelper setup' again later, or choose the API key.")
             c["auth"] = "off"
     if c["auth"] == "subscription":
-        token = subscription_token(sec, conf)
+        token = subscription_token(sec)
         if not token:
             ui.note("Without a token Claude stays off for now: 'sudo svm-vmhelper setup' asks again.")
             c["auth"] = "off"

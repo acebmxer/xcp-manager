@@ -6,14 +6,17 @@ Adapted from helper-vm/tests of Simple VM Manager 1.33.0.
 Copyright (c) 2026 The Simple VM Manager authors. MIT license (see LICENSE)."""
 
 import calendar
+import contextlib
 import datetime
 import hashlib
 import http.client
 import http.server
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
+import re
 import shutil
 import socketserver
 import ssl
@@ -28,6 +31,7 @@ import urllib.parse
 import urllib.request
 import xmlrpc.client
 import xmlrpc.server
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TMP = tempfile.mkdtemp(prefix="svm-vmhelper-test-")
@@ -1038,8 +1042,6 @@ class Connection(unittest.TestCase):
             os.remove(h.CONFIG)
 
 
-HAVE_SEGNO = importlib.util.find_spec("segno") is not None
-
 # A pretend 'claude setup-token': its screen as Claude Code draws it (words placed by cursor
 # jumps, the link also as a terminal hyperlink), then the code read in raw mode, as Ink does.
 FAKE_SETUP_TOKEN = r'''
@@ -1067,34 +1069,11 @@ os.read(0, 100)
 '''
 
 
-class PhoneSignIn(unittest.TestCase):
-    """Signing in to Claude from a phone: the QR code, Claude Code's screen read, and the page."""
+class ClaudeSignIn(unittest.TestCase):
+    """Signing in to Claude from the terminal: Claude Code's screen read, its link shown, and the
+    code pasted back."""
 
     TOKEN = "sk-ant-oat01-" + "Ab1_-cD2" * 12
-
-    @unittest.skipUnless(HAVE_SEGNO, "needs segno")
-    def test_the_qr_code_is_the_text(self):
-        import segno
-        url = "http://192.168.10.57:43127/abcdefgh"
-        lines = h.qr_lines(url)
-        light = {"█": (True, True), "▀": (True, False), "▄": (False, True), " ": (False, False)}
-        drawn = []
-        for line in lines:
-            drawn.append([light[c][0] for c in line])
-            drawn.append([light[c][1] for c in line])
-        want = [[not m for m in row] for row in segno.make_qr(url, error="m").matrix_iter(scale=1, border=2)]
-        self.assertEqual(drawn[:len(want)], want)
-        if len(drawn) > len(want):
-            self.assertTrue(all(drawn[-1]))  # the row added to make them even is light
-        self.assertLessEqual(len(lines[0]), 40)  # it fits an 80-column console, with room
-        self.assertLessEqual(len(lines), 20)
-        # on a Linux console: full blocks only, two to a dot; in capitals, a smaller code
-        url = url.upper()
-        wide = h.qr_lines(url, wide=True)
-        self.assertEqual(set("".join(wide)), {"█", " "})
-        want = [[not m for m in row] for row in segno.make_qr(url, error="m").matrix_iter(scale=1, border=2)]
-        self.assertEqual([[line[i] == "█" for i in range(0, len(line), 2)] for line in wide], want)
-        self.assertEqual(len(wide), 29)
 
     def test_what_the_screen_says(self):
         raw = "\x1b]8;id=x;https://claude.ai/oauth/authorize?Ab-1\x07\x1b[38;5;246mhttps://claude.ai/oauth/authorize?Ab-1\x1b[39m\x1b]8;;\x07\r\n"
@@ -1103,58 +1082,54 @@ class PhoneSignIn(unittest.TestCase):
         self.assertEqual(h.screen_text("\x1b[2GPaste\x1b[8Gcode"), " Paste code")
         self.assertIsNone(h.OAUTH_TOKEN.search(self.TOKEN[:-3]))
         self.assertEqual(h.OAUTH_TOKEN.search(h.screen_text("\x1b[33m" + self.TOKEN + "\x1b[39m\r\n")).group(0), self.TOKEN)
-        self.assertEqual(h.page_language("pt-BR,pt;q=0.9,en;q=0.8"), "pt")
-        self.assertEqual(h.page_language("de-DE,es;q=0.5"), "es")
-        self.assertEqual(h.page_language(None), "en")
 
-    def test_signed_in_through_the_page(self):
+    def sign_in(self, codes, console=False):
+        """sign_in_here() with `codes` typed one after another: (the token, what the terminal showed)."""
         script = os.path.join(TMP, "fake-setup-token.py")
         with open(script, "w") as f:
             f.write(FAKE_SETUP_TOKEN)
         sign_in = h.SignIn([sys.executable, "-I", script, self.TOKEN], cwd=TMP)
-        link = sign_in.start(timeout=20)
-        self.assertTrue(link.startswith("https://claude.ai/oauth/authorize?FAKE"))
-        page = h.PhonePage(sign_in, link, address="127.0.0.1")
-        url = "https://127.0.0.1:%d/%s" % (page.port, page.key)
-        context = h.unverified_context()
+        typed, real = iter(codes), (h.ui.color, h.ui.console)
+        h.ui.color, h.ui.console = False, console
+        shown = io.StringIO()
 
-        def fetch(path=url, given=None, lang="pt-BR,pt;q=0.9"):
-            data = urllib.parse.urlencode({"code": given}).encode() if given is not None else None
-            req = urllib.request.Request(path, data=data, headers={"Accept-Language": lang})
-            try:
-                with urllib.request.urlopen(req, timeout=30, context=context) as r:
-                    return r.status, r.read().decode()
-            except urllib.error.HTTPError as e:
-                return e.code, ""
+        def answer(prompt):
+            code = next(typed)
+            if isinstance(code, BaseException):
+                raise code
+            return code
 
         try:
-            with self.assertRaises((OSError, http.client.HTTPException)):  # plain HTTP gets nothing
-                urllib.request.urlopen(url.replace("https://", "http://"), timeout=10)
-            self.assertEqual(h.cert_fingerprint("127.0.0.1", page.port), page.fingerprint)
-            self.assertEqual(fetch("https://127.0.0.1:%d/wrong" % page.port)[0], 404)
-            self.assertEqual(fetch(url.upper().replace("HTTPS://", "https://"))[0], 200)  # as the QR code has it
-            status, body = fetch()
-            self.assertEqual(status, 200)
-            self.assertIn("Entrar no Claude", body)
-            self.assertIn(link, body)
-            self.assertIn("Cole o código primeiro", fetch(given="  ")[1])
-            status, body = fetch(given="bad#state", lang="en")
-            self.assertIn("accept that code", body)
-            self.assertNotEqual(page.link, link)  # a new sign-in, and its link on the page
-            self.assertIn(page.link, body)
-            self.assertEqual(len(page.notes), 1)
-            self.assertFalse(page.done.is_set())
-            status, body = fetch(given="good#state")
-            self.assertIn("Pronto", body)
-            self.assertTrue(page.done.is_set())
-            self.assertEqual(page.token, self.TOKEN)
-            self.assertNotIn(self.TOKEN, body)  # it never goes to the phone
-            self.assertIn("Pronto", fetch()[1])
-            h.ui.color = False
-            self.assertEqual(h.wait_for_phone(page, timeout=5), self.TOKEN)
+            with mock.patch("builtins.input", answer), contextlib.redirect_stdout(shown):
+                return h.sign_in_here(sign_in), shown.getvalue()
         finally:
-            page.close()
+            h.ui.color, h.ui.console = real
             sign_in.stop()
+            self.assertIsNone(sign_in.proc)
+
+    def links(self, shown):
+        return re.findall(r"(?m)^https://claude\.ai/oauth/authorize\?FAKE\d+$", shown)  # alone on its line
+
+    def test_signed_in_from_the_terminal(self):
+        token, shown = self.sign_in(["  good#state "])
+        self.assertEqual(token, self.TOKEN)
+        self.assertEqual(len(self.links(shown)), 1)
+        self.assertNotIn(self.TOKEN, shown)
+        self.assertNotIn("ssh", shown)
+
+    def test_a_refused_code_gets_a_new_link(self):
+        token, shown = self.sign_in(["", "bad#state", "good#state"])
+        self.assertEqual(token, self.TOKEN)
+        self.assertIn("paste the code Claude shows", shown)  # Enter alone isn't sent to Claude
+        self.assertEqual(shown.count("Checking the code with Claude: That code wasn't accepted."), 1)
+        self.assertEqual(len(set(self.links(shown))), 2)
+
+    def test_the_sign_in_can_be_stopped(self):
+        with self.assertRaises(KeyboardInterrupt):
+            self.sign_in([KeyboardInterrupt()])
+
+    def test_a_console_that_cannot_copy_says_so(self):
+        self.assertIn("connect to this VM with ssh", " ".join(self.sign_in(["good#state"], console=True)[1].split()))
 
 
 class FakeSend:
@@ -1496,7 +1471,7 @@ class Checked(unittest.TestCase):
         os.chmod(podman, 0o755)
         env = dict(os.environ, DOCKER=podman, ASKED=os.path.join(root, "asked"))
         run = lambda: subprocess.run(["bash", os.path.join(root, "scripts", "lock.sh")], env=env, capture_output=True, text=True)
-        pins = ["xenapi==99.1.0", "anthropic==99.2.0", "segno==99.3.0", "cryptography==99.4.0"]
+        pins = ["xenapi==99.1.0", "anthropic==99.2.0", "cryptography==99.4.0"]
         with open(listed, "w") as f:
             f.write("".join(p + " \\\n    --hash=sha256:00\n" for p in pins))
         done = run()

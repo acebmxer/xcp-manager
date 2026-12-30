@@ -8,6 +8,11 @@
   by hand once; the button works from then on.
 - Its releases are now attached to xcp-manager's releases.
 
+### Changed
+
+- Signing in with a Claude subscription is done in the terminal: setup shows Claude's link, and the
+  code Claude gives is pasted back there. The QR code and the page the VM served are gone (#6).
+
 ## [0.1.1] - 2026-12-28
 
 ### Fixed

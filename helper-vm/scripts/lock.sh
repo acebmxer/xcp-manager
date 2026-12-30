@@ -7,7 +7,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 pins=()
-for name in xenapi anthropic segno cryptography; do
+for name in xenapi anthropic cryptography; do
   pin=$(grep -oiE "^$name==[^ ;]+" requirements.txt) || { echo "No version of $name in requirements.txt" >&2; exit 1; }
   pins+=("$pin")
 done

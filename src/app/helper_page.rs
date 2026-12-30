@@ -645,7 +645,7 @@ fn vm_card(ui: &mut Ui, pal: &Pal, v: &HelperView, now: i64, act: &mut Option<He
                     ui.add_space(4.0);
                 }
                 ui.add_space(4.0);
-                soft_small(ui, pal, "3.  Answer its questions: this pool's address and root password, where alerts go, and Claude (your Claude subscription, at no extra cost, by scanning a QR code with your phone).");
+                soft_small(ui, pal, "3.  Answer its questions: this pool's address and root password, where alerts go, and Claude (your Claude subscription, at no extra cost: open the link it shows, then paste the code back).");
                 ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new("It's free software (MIT), like this app, given as it is, with no warranty: read it before you run it.").size(12.5).color(pal.ink_soft));

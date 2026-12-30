@@ -80,9 +80,8 @@ with the one the server shows. Without this the helper does not send that server
 Setup offers three choices: your Claude subscription (Pro, Max or Ultra), signed in on the web; an
 Anthropic API key, billed per use; or off, and the weekly review is a plain summary.
 
-To sign in from a phone, scan the code setup shows. The page is on your own network and uses a
-certificate made on the spot, so the phone warns once: compare the fingerprint with the one in
-the terminal.
+To sign in with your subscription, open the link setup shows in any browser, approve, and paste the
+code Claude gives you back into the terminal. Run setup over `ssh`, so you can copy the link.
 
 **With Claude on, data about your pool goes to Anthropic:** server and VM names, VM
 descriptions, server addresses, network names, storage and load figures, the text of alerts, and

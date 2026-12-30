@@ -13,7 +13,8 @@ All notable changes to xcp-manager are listed here. The format follows
   workflow.
 - The Helper VM from svm-vmhelper, in place of the original's. The app's "Update it" button
   updates it, from signed releases only. The app's setup
-  commands install it, checking its signature first.
+  commands install it, checking its signature first. Its setup signs in to Claude with a link
+  and a code pasted into the terminal, with no QR code (#6).
 
 ### Changed
 
