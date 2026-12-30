@@ -26,3 +26,4 @@ All notable changes to xcp-manager are listed here. The format follows
 ### Fixed
 
 - The window and taskbar show the app's icon instead of a plain "e" (#4).
+- The Windows `.exe` has the app's icon in File Explorer (#4).
