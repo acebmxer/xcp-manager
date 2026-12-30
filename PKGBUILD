@@ -16,7 +16,7 @@ url="https://github.com/acebmxer/xcp-manager"
 license=('MIT' 'OFL-1.1')
 depends=(
   'gcc-libs' 'glibc' 'openssl'
-  'libxkbcommon' 'wayland' 'libx11' 'libxcursor' 'libxrandr' 'libxi'
+  'libxkbcommon' 'libxkbcommon-x11' 'wayland' 'libx11' 'libxcursor' 'libxrandr' 'libxi'
   'vulkan-icd-loader' 'mesa'
   'hicolor-icon-theme'
 )

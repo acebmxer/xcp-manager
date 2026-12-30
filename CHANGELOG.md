@@ -41,3 +41,7 @@ All notable changes to xcp-manager are listed here. The format follows
 
 - The window and taskbar show the app's icon instead of a plain "e" (#4).
 - The Windows `.exe` has the app's icon in File Explorer (#4).
+- In the beta RPM packages, Make Template's command downloads its script from that beta,
+  not from a version that isn't released yet (#7).
+- The Arch package brings in `libxkbcommon-x11`, without which the app ended as it
+  started on X11 (#8).

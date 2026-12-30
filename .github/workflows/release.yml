@@ -289,6 +289,7 @@ jobs:
         env:
           VERSION: ${{ needs.version.outputs.version }}
           BETA: ${{ needs.version.outputs.beta }}
+          XCPM_BETA_BUILD: ${{ needs.version.outputs.beta }}
         run: |
           set -euo pipefail
           args=(--define "_topdir $PWD/rpmbuild" --define "app_version $VERSION")
