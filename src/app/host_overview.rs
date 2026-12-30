@@ -442,7 +442,7 @@ impl App {
         let up: Vec<&HostInfo> = d.hosts.iter().filter(|h| h.is_up()).collect();
         let helper_card = !this.helper_hidden.contains(&card_key) && this.helper.get(&s.id).is_some_and(|v| v.none());
 
-        // one line: its version and its license (the rest, and what's wrong, in its Details)
+        // one line: its version (the rest, and what's wrong, in its Details)
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|t| t.as_secs() as i64).unwrap_or(0);
         let running = d.vms.iter().filter(|v| v.power == PowerState::Running).count();
         let versions = d.versions();
@@ -452,10 +452,6 @@ impl App {
             1 => Fact::new("Version", versions[0].clone()),
             _ => Fact { dot: Some(pal.orange), ..Fact::new("Version", versions.join(", ")) },
         }];
-        // (a click looks into it: the License dialog)
-        if let Some((text, st)) = d.license(now) {
-            line.push(Fact { dot: Some(tone(st)), link: true, tip: "Click to look into it: what each server has, its license server, and what to do".into(), ..Fact::new("License", text) });
-        }
         // its updates (a click opens them)
         // (when they were checked: under the mouse, and in the dialog)
         if let Some((text, st)) = this.pool_update_status(s.id) {
@@ -523,7 +519,6 @@ impl App {
         fitted_page(ui, &sel.key, |ui, w, space| {
             match strip(ui, &pal, w, &line).map(|i| line[i].label) {
                 Some("Updates") => out.push(Intent::PoolUpdates(Some(sid))),
-                Some("License") => out.push(Intent::License(Some(sid))),
                 _ => {}
             }
             if helper_card {

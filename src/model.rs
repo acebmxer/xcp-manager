@@ -605,20 +605,6 @@ pub struct HostInfo {
     pub boot_time: Option<i64>,
     /// Its product's name, like "XenServer" or "XCP-ng".
     pub brand: String,
-    /// Its license: its edition as the server names it ("xenserver-premium", "trial"…), its name
-    /// for people (sku_marketing_name, when it says), and when it runs out.
-    pub edition: String,
-    pub license_name: String,
-    pub license_expiry: Option<i64>,
-    /// The license server it gets its license from: its address, and its port (empty: XenServer's
-    /// default), as set on it (license_server).
-    pub license_server: String,
-    pub license_port: String,
-    /// The grace it's on while it has no full license (license_params' grace: "regular grace",
-    /// "upgrade grace"); empty when none.
-    pub license_grace: String,
-    /// When its subscription for updates and support ends (license_params' css_expiry), when it says.
-    pub license_css: Option<i64>,
     /// The storage it saves suspended VMs' memory to, and crash dumps to (as set, even if that
     /// storage is gone).
     pub suspend_sr: Option<String>,
@@ -734,26 +720,6 @@ impl HostInfo {
         Some(WakeTarget { mac: n.mac.clone(), broadcast: broadcast_of(&n.ip, &n.netmask).map(|b| b.to_string()).unwrap_or_default() })
     }
 
-    /// Its license's name for people: the server's own, else its edition's words ("Premium
-    /// Edition"); empty when it has none to speak of (XCP-ng).
-    pub fn edition_name(&self) -> String {
-        if !self.license_name.is_empty() {
-            return self.license_name.clone();
-        }
-        let e = self.edition.trim().to_lowercase();
-        if e.is_empty() || e == "xcp-ng" {
-            return String::new();
-        }
-        let words: Vec<String> = e.trim_start_matches("xenserver-").split(['-', '_', ' ']).filter(|w| !w.is_empty()).map(|w| w[..1].to_uppercase() + &w[1..]).collect();
-        format!("{} Edition", words.join(" "))
-    }
-
-    /// The grace it's on while it has no full license ("regular grace", "upgrade grace"), if any.
-    pub fn grace(&self) -> Option<&str> {
-        let g = self.license_grace.trim();
-        (!g.is_empty() && !["no", "none", "false"].contains(&g.to_lowercase().as_str())).then_some(g)
-    }
-
     /// Its version with its product's name: "XenServer 8.4.0".
     pub fn version_text(&self) -> String {
         match (self.brand.is_empty(), self.version.is_empty()) {
@@ -772,12 +738,10 @@ pub enum Standing {
     Good,
     /// Something waiting, not urgent (yellow: the palette's orange).
     Pending,
+    /// Worth a look (yellow, like Pending).
     Watch,
     Bad,
 }
-
-/// A license running out sooner than this is worth a look.
-const LICENSE_SOON: i64 = 30 * 86_400;
 
 #[derive(Clone, Debug, Default)]
 pub struct SrInfo {
@@ -1658,41 +1622,6 @@ impl PoolData {
             None => x.stuck(now).map(|_| "Not answering"),
         }
     }
-    /// The pool's license in words (its edition, till when or how soon it runs out) and how it
-    /// stands: running out within 30 days, a trial, or not the same on every server is worth a
-    /// look; run out is wrong. None when its servers have no license to speak of (XCP-ng).
-    pub fn license(&self, now: i64) -> Option<(String, Standing)> {
-        let hosts: Vec<&HostInfo> = self.hosts.iter().filter(|h| !h.edition_name().is_empty()).collect();
-        let main = hosts.iter().find(|h| h.is_master).or(hosts.first())?;
-        // (its product's name is said by its version)
-        let name = main.edition_name().trim_start_matches("XenServer ").to_string();
-        let mixed = hosts.iter().any(|h| h.edition != main.edition);
-        let trial = ["trial", "free"].iter().any(|w| main.edition.to_lowercase().contains(w));
-        // (one that never runs out says so with a date far away)
-        let expiry = hosts.iter().filter_map(|h| h.license_expiry).filter(|t| *t < now + 10 * 365 * 86_400).min();
-        // a grace license (the license server didn't give a full one) is worth a look, however far
-        let grace = hosts.iter().find_map(|h| h.grace());
-        let fine = if trial || mixed || grace.is_some() { Standing::Watch } else { Standing::Good };
-        let name = if mixed { format!("{} (not on every server)", name) } else { name };
-        let name = match grace {
-            Some(g) => format!("{}, on {}", name, g),
-            None => name,
-        };
-        Some(match expiry {
-            Some(t) if t <= now => (format!("{}, ran out on {}", name, fmt_date(t)), Standing::Bad),
-            Some(t) if t - now <= LICENSE_SOON => {
-                let days = (t - now) / 86_400;
-                let when = match days {
-                    0 => "today".to_string(),
-                    1 => "tomorrow".to_string(),
-                    n => format!("in {} days", n),
-                };
-                (format!("{}, runs out {}", name, when), Standing::Watch)
-            }
-            Some(t) => (format!("{}, until {}", name, fmt_date(t)), fine),
-            None => (name, fine),
-        })
-    }
 
     /// Its updates in words and how they stand: security updates waiting is wrong (red); other
     /// updates waiting, or servers to restart for installed ones, are pending (yellow); only every
@@ -2057,12 +1986,6 @@ pub fn xen_time_text(t: i64) -> String {
     let (y, m, d) = civil_from_days(t.div_euclid(86_400));
     let s = t.rem_euclid(86_400);
     format!("{:04}{:02}{:02}T{:02}:{:02}:{:02}Z", y, m, d, s / 3600, s / 60 % 60, s % 60)
-}
-
-/// A license's subscription date as license_params writes it ("2027.0924"), as a time.
-pub fn parse_css(t: &str) -> Option<i64> {
-    let digits: String = t.trim().chars().filter(|c| c.is_ascii_digit()).collect();
-    (digits.len() == 8).then(|| parse_xen_time(&format!("{}T00:00:00Z", digits))).flatten()
 }
 
 pub fn parse_xen_time(t: &str) -> Option<i64> {
@@ -2729,29 +2652,6 @@ mod iso_tests {
         assert_eq!(d.update_status(None, now).unwrap().1, Standing::Unknown);
         d.hosts[0].brand = "XCP-ng".into(); // updates otherwise
         assert_eq!(d.update_status(None, now), None);
-    }
-
-    #[test]
-    fn pool_license() {
-        let now = 1_800_000_000;
-        let host = |master: bool, edition: &str, name: &str, expiry: Option<i64>| HostInfo { is_master: master, edition: edition.into(), license_name: name.into(), license_expiry: expiry, ..Default::default() };
-        let pool = |hosts: Vec<HostInfo>| PoolData { hosts, ..Default::default() };
-        let far = now + 400 * 86_400;
-        assert_eq!(pool(vec![host(true, "xenserver-premium", "", Some(far))]).license(now), Some((format!("Premium Edition, until {}", fmt_date(far)), Standing::Good)));
-        assert_eq!(pool(vec![host(true, "xenserver-premium", "XenServer Premium Edition", Some(now + 3 * 86_400))]).license(now).unwrap(), ("Premium Edition, runs out in 3 days".to_string(), Standing::Watch));
-        assert_eq!(pool(vec![host(true, "xenserver-premium", "", Some(now - 10))]).license(now).unwrap().1, Standing::Bad);
-        // never runs out (a date far away); a trial; not the same everywhere
-        assert_eq!(pool(vec![host(true, "xenserver-standard", "", Some(now + 30 * 365 * 86_400))]).license(now), Some(("Standard Edition".to_string(), Standing::Good)));
-        assert_eq!(pool(vec![host(true, "trial", "", None)]).license(now).unwrap().1, Standing::Watch);
-        assert_eq!(pool(vec![host(false, "xenserver-standard", "", None), host(true, "xenserver-premium", "", None)]).license(now), Some(("Premium Edition (not on every server)".to_string(), Standing::Watch)));
-        // XCP-ng: none
-        assert_eq!(pool(vec![host(true, "xcp-ng", "", None)]).license(now), None);
-        // on grace (the license server gave no full license): said, and worth a look however far
-        let graced = |g: &str| HostInfo { license_grace: g.into(), ..host(true, "cloud", "XenServer Premium Edition (cloud-based)", Some(now + 29 * 86_400 + 600)) };
-        assert_eq!(pool(vec![graced("upgrade grace")]).license(now), Some(("Premium Edition (cloud-based), on upgrade grace, runs out in 29 days".to_string(), Standing::Watch)));
-        let far_grace = HostInfo { license_expiry: Some(far), ..graced("regular grace") };
-        assert_eq!(pool(vec![far_grace]).license(now).unwrap().1, Standing::Watch);
-        assert_eq!(pool(vec![graced("no")]).license(now).unwrap().0, "Premium Edition (cloud-based), runs out in 29 days");
     }
 
     #[test]

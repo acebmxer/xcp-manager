@@ -7,7 +7,6 @@ use crate::alerts::{AlertSettings, Severity, Watched, XenMessage};
 use crate::history::{Records, Span};
 use crate::ipconf::{IpAction, IpChange, IpDialog};
 use crate::isolib::{mount_trouble, IsoAction, IsoDialog, MountTrouble};
-use crate::license::{LicenseAction, LicenseDialog, LicenseView};
 use crate::wholedisk::{WholeAction, WholeDialog, WholeView};
 use crate::reconnect::{Ended, ReconnectAction, ReconnectDialog, ReconnectView};
 use crate::newnet::{Editing, NetworkAction, NetworkDialog, PoolCards};
@@ -212,11 +211,6 @@ enum Msg {
     AlertSettingsSaved { obj: String, log: usize, result: Result<(), ApiError> },
     /// A pool's updates read; fetched from its channel; installed (or why not).
     PoolUpdatesRead { sid: u32, result: Result<PoolUpdates, ApiError> },
-    /// This computer tried a pool's license server (for its License dialog).
-    LicenseProbed { sid: u32, probe: crate::license::Probe },
-    /// A pool's servers were asked to get their license again (after being pointed at the license
-    /// server `moved_to`, when changed): each server's name and how it went.
-    LicenseTried { sid: u32, log: usize, moved_to: Option<(String, String)>, results: Vec<(String, Result<(), ApiError>)> },
     PoolSynced { sid: u32, log: usize, result: Result<String, ApiError> },
     PoolUpdated { sid: u32, log: usize, result: Result<String, String> },
     /// A pool's Rolling Pool Upgrade ended.
@@ -597,8 +591,6 @@ enum Dialog {
     PoolUpdate(Box<PoolUpdateDialog>),
     /// A pool's Rolling Pool Upgrade, to a new version (pool_upgrade.rs).
     PoolUpgrade(Box<UpgradeDialog>),
-    /// A pool's license, looked at closely (license.rs).
-    License(Box<LicenseDialog>),
     /// Moving a VM to another server or storage.
     MoveVm(Box<MoveDialog>),
     /// Moving several of a server's running VMs to another server (Migrate VMs).
@@ -765,8 +757,6 @@ enum Intent {
     PoolUpdates(Option<u32>),
     /// A pool's Rolling Pool Upgrade (the selected one's when None).
     PoolUpgrade(Option<u32>),
-    /// A pool's license, looked at closely (this pool's, else the first).
-    License(Option<u32>),
     RescanSr(u32, String),
     AskForgetSr(u32, String),
     /// Mount a storage again where it isn't (asking where it is, if the pool has forgotten).
@@ -1960,107 +1950,6 @@ impl App {
         }
         let found = self.pool_updates.get(&sid).and_then(|(_, r)| r.as_ref().ok());
         d.update_status(found, crate::pool_update::now())
-    }
-
-    /// Opens a pool's License dialog, and tries its license server from this computer.
-    fn open_license(&mut self, sid: u32, ctx: &egui::Context) {
-        let hosts = self.server(sid).and_then(|s| s.data.as_ref()).map(|d| d.hosts.clone()).unwrap_or_default();
-        self.dialog = Dialog::License(Box::new(LicenseDialog::new(sid, &hosts)));
-        self.license_probe(ctx);
-        // (and the pool read again, for the servers' latest)
-        self.refresh_soon(sid);
-    }
-
-    /// The License dialog's license server, tried from this computer in the background.
-    fn license_probe(&mut self, ctx: &egui::Context) {
-        let Dialog::License(d) = &self.dialog else { return };
-        let (sid, (address, port)) = (d.sid, d.target());
-        let conn = self.server(sid).map(|s| s.conn.clone());
-        let Dialog::License(d) = &mut self.dialog else { return };
-        let Some(conn) = conn.filter(|_| !address.is_empty()) else {
-            (d.probe, d.probing) = (None, false);
-            return;
-        };
-        d.probing = true;
-        let (tx, ctx) = (self.tx.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let probe = conn.probe_license_server(&address, &port);
-            let _ = tx.send(Msg::LicenseProbed { sid, probe });
-            ctx.request_repaint();
-        });
-    }
-
-    /// Has every server of a pool get its license again, now; first pointing them all at the
-    /// license server `to` (address, port), when given.
-    fn license_renew(&mut self, sid: u32, to: Option<(String, String)>, ctx: &egui::Context) {
-        let Some(s) = self.server(sid) else { return };
-        let Some(d) = s.data.as_ref() else { return };
-        let (conn, server) = (s.conn.clone(), s.name());
-        let mut hosts: Vec<&HostInfo> = d.hosts.iter().filter(|h| !h.edition_name().is_empty()).collect();
-        hosts.sort_by_key(|h| (!h.is_master, h.name.to_lowercase()));
-        let hosts: Vec<(String, String, String)> = hosts.iter().map(|h| (h.rref.clone(), h.name.clone(), h.edition.clone())).collect();
-        if hosts.is_empty() {
-            return;
-        }
-        // (where they pointed before, to go back to)
-        let before = d.hosts.iter().filter(|h| !h.license_server.is_empty()).min_by_key(|h| !h.is_master).map(|h| if h.license_port.is_empty() { h.license_server.clone() } else { format!("{}:{}", h.license_server, h.license_port) });
-        let text = match &to {
-            Some((a, p)) => format!(
-                "Pointing {}'s servers at license server {}{}{}",
-                server,
-                a,
-                if p.is_empty() { String::new() } else { format!(":{}", p) },
-                before.map(|b| format!(" (before: {})", b)).unwrap_or_default()
-            ),
-            None => format!("Renewing {}'s license: each server asks its license server again", server),
-        };
-        let log = self.add_log(sid, &server, None, &server, &text, "In progress");
-        if let Dialog::License(dl) = &mut self.dialog {
-            if dl.sid == sid {
-                dl.working = Some(if to.is_some() { "change" } else { "renew" });
-                dl.tried = None;
-            }
-        }
-        let prog = self.progress(log);
-        let (tx, ctx) = (self.tx.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            crate::conn::watch(&prog);
-            let mut results: Vec<(String, Result<(), ApiError>)> = vec![];
-            if let Some((a, p)) = &to {
-                for (r, name, _) in &hosts {
-                    if let Err(e) = conn.set_license_server(r, a, p) {
-                        results.push((name.clone(), Err(e)));
-                    }
-                }
-                // (not every one pointed there: none is asked for a license)
-                if !results.is_empty() {
-                    let _ = tx.send(Msg::LicenseTried { sid, log, moved_to: None, results });
-                    ctx.request_repaint();
-                    return;
-                }
-            }
-            for (r, name, edition) in &hosts {
-                results.push((name.clone(), conn.apply_edition(r, edition)));
-            }
-            let _ = tx.send(Msg::LicenseTried { sid, log, moved_to: to, results });
-            ctx.request_repaint();
-        });
-    }
-
-    /// What the License dialog shows of a pool.
-    fn license_view(&self, sid: u32) -> LicenseView {
-        let s = self.server(sid);
-        let d = s.and_then(|s| s.data.as_ref());
-        let mut alerts: Vec<XenMessage> = self.messages.get(&sid).map(|c| c.list.iter().filter(|m| crate::license::about_license(m)).cloned().collect()).unwrap_or_default();
-        alerts.sort_by_key(|m| std::cmp::Reverse(m.time));
-        LicenseView {
-            pools: self.servers.iter().filter(|s| s.data.is_some()).map(|s| (s.id, s.name())).collect(),
-            name: s.map(|s| s.name()).unwrap_or_default(),
-            hosts: d.map(|d| d.hosts.clone()).unwrap_or_default(),
-            alerts,
-            names: d.map(|d| d.hosts.iter().map(|h| (h.uuid.clone(), h.name.clone())).collect()).unwrap_or_default(),
-            now: unix_now(),
-        }
     }
 
     /// What the Updates dialog shows of a pool.
@@ -4269,42 +4158,6 @@ impl App {
                         }
                     }
                 }
-                Msg::LicenseProbed { sid, probe } => {
-                    if let Dialog::License(d) = &mut self.dialog {
-                        if d.sid == sid && d.target().0 == probe.address {
-                            d.probe = Some(probe);
-                            d.probing = false;
-                        }
-                    }
-                }
-                Msg::LicenseTried { sid, log, moved_to, results } => {
-                    let failed: Vec<String> = results.iter().filter_map(|(n, r)| r.as_ref().err().map(|e| format!("{}: {}", n, license_problem(e)))).collect();
-                    let server = self.server(sid).map(|s| s.name()).unwrap_or_default();
-                    match (&moved_to, failed.is_empty()) {
-                        (_, true) => self.end_log(log, "Done", None),
-                        (Some((a, _)), false) => {
-                            let before = self.log.get(log).and_then(|e| e.text.split_once("(before: ").map(|(_, b)| b.trim_end_matches(')').to_string()));
-                            let back = before.map(|b| format!(" (before: {}; Change, in its License dialog, can put that back)", b)).unwrap_or_default();
-                            self.end_log(log, "Failed", Some(format!("{}'s servers now point at license server {}{}, but not every one got a license from it. {}", server, a, back, failed.join("; "))))
-                        }
-                        (None, false) => self.end_log(log, "Failed", Some(format!("Not every server of {} got its license again. {}", server, failed.join("; ")))),
-                    }
-                    let mut probe = false;
-                    if let Dialog::License(d) = &mut self.dialog {
-                        if d.sid == sid {
-                            d.working = None;
-                            d.tried = Some(results.iter().map(|(n, r)| (n.clone(), r.as_ref().map(|_| ()).map_err(license_problem))).collect());
-                            if let Some((a, p)) = &moved_to {
-                                d.changed_to(a, p);
-                                probe = true;
-                            }
-                        }
-                    }
-                    if probe {
-                        self.license_probe(ctx);
-                    }
-                    self.refresh_soon(sid);
-                }
                 Msg::PoolUpdatesRead { sid, result } => {
                     self.pool_updates_busy.remove(&sid);
                     let result = result.map_err(|e| if e.code == "NO_REPOSITORY_ENABLED" { "its update channel hasn't been fetched from yet".to_string() } else { e.message() });
@@ -4641,7 +4494,7 @@ impl App {
                     if shot && is_demo {
                         match self.shot_show.as_str() {
                             "home" | "iso-library" | "vm-storage" | "new-storage" | "new-storage-inside" | "new-storage-error" => self.select("root".into()),
-                            "storage" | "pool" | "pool-details" | "pool-updates" | "pool-updating" | "pool-update-stopped" | "pool-update-schedule" | "pool-update-scheduled" | "pool-update-missed" | "pool-upgrade" | "pool-upgrade-checked" | "pool-upgrade-blocked" | "pool-upgrading" | "pool-upgrade-by-hand" | "status-report" | "root-password" | "pool-actions" | "helper" | "license" | "license-renewed" | "license-changed" | "license-details" | "license-change" => self.select(format!("srv:{}", id)),
+                            "storage" | "pool" | "pool-details" | "pool-updates" | "pool-updating" | "pool-update-stopped" | "pool-update-schedule" | "pool-update-scheduled" | "pool-update-missed" | "pool-upgrade" | "pool-upgrade-checked" | "pool-upgrade-blocked" | "pool-upgrading" | "pool-upgrade-by-hand" | "status-report" | "root-password" | "pool-actions" | "helper" => self.select(format!("srv:{}", id)),
                             "isos" | "iso-disconnect" | "iso-delete" | "iso-describe" | "iso-upload" | "iso-upload-choose" | "iso-upload-web" | "iso-upload-done" | "sr-unmounted" | "sr-detached" | "sr-auto-repair" | "sr-repair-failed" => self.select(format!("sr:{}:sr-iso", id)),
                             "search" | "logs" => self.select("root".into()),
                             "host-down" => self.select(format!("host:{}:host-b", id)),
@@ -5367,12 +5220,6 @@ impl App {
                         self.open_upgrade(sid);
                     }
                 }
-                Intent::License(sid) => {
-                    let pools: Vec<u32> = self.servers.iter().filter(|s| s.data.is_some()).map(|s| s.id).collect();
-                    if let Some(sid) = sid.or(sel.sid).filter(|id| pools.contains(id)).or(pools.first().copied()) {
-                        self.open_license(sid, ctx);
-                    }
-                }
                 // the toolbar's ISO Library and VM Storage: All servers' page of them
                 Intent::IsoLibrary => {
                     self.select("root".into());
@@ -5772,7 +5619,7 @@ impl App {
 
     /// What's wrong with a pool right now, for its Details (each what it's about, and what's
     /// wrong): the connection lost, servers off or not answering, storage not mounted where it
-    /// should be, its license running out or run out, its servers on different versions.
+    /// should be, its servers on different versions.
     fn pool_issues(&self, s: &ServerEntry) -> Vec<(String, String)> {
         let mut out = vec![];
         let Some(d) = &s.data else { return out };
@@ -5817,13 +5664,6 @@ impl App {
             seen.push(r);
             let what = if pools && what.contains("default") { "Default storage".to_string() } else { what };
             out.push((what, "No longer exists: use Make Default on another storage".to_string()));
-        }
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|t| t.as_secs() as i64).unwrap_or(0);
-        if let Some((text, standing)) = d.license(now) {
-            let trial = d.hosts.iter().any(|h| ["trial", "free"].iter().any(|w| h.edition.to_lowercase().contains(w)));
-            if standing == Standing::Bad || (standing == Standing::Watch && !trial) {
-                out.push(("License".to_string(), text));
-            }
         }
         let versions = d.versions();
         if versions.len() > 1 {
@@ -5890,12 +5730,6 @@ impl App {
                     let detail = format!("{}{} has waited for it for {} minutes, as when its server's address changed. Reconnect, on its page, mounts it again", what[..1].to_uppercase(), &what[1..], (now - began) / 60);
                     out.push((format!("sr:{}:{}", s.id, x.rref), format!("{} isn't answering", x.name), detail));
                 }
-            }
-            let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|t| t.as_secs() as i64).unwrap_or(0);
-            match d.license(now) {
-                Some((text, Standing::Bad)) => out.push((format!("srv:{}", s.id), format!("{}'s license ran out", s.name()), text)),
-                Some((text, Standing::Watch)) if d.license(now + 30 * 86_400).map_or(false, |l| l.1 == Standing::Bad) => out.push((format!("srv:{}", s.id), format!("{}'s license runs out soon", s.name()), text)),
-                _ => {}
             }
         }
         out
@@ -7395,7 +7229,6 @@ impl App {
                     0 => "No server is on".to_string(),
                     k => format!("{} of {} servers on", k, n),
                 };
-                let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|t| t.as_secs() as i64).unwrap_or(0);
                 let on: Vec<&HostInfo> = d.hosts.iter().filter(|h| h.is_up()).collect();
                 secs.push((
                     "General".into(),
@@ -7404,7 +7237,6 @@ impl App {
                         row("State", state),
                         row("Pool coordinator", master.map(|h| format!("{}  ({})", h.name, h.address)).unwrap_or_default()),
                         row("Version", d.versions().join(", ")),
-                        row("License", d.license(now).map_or("None needed".to_string(), |l| l.0)),
                         row("Servers", n.to_string()),
                         row("Virtual machines", format!("{} ({} running)", d.vms.len(), running)),
                         row("Default storage", match d.default_sr.as_deref() {
@@ -7711,23 +7543,9 @@ impl App {
                     }
                     p.galley(kr.min, kg, pal.ink_soft);
                     let vx = r.min.x + 16.0 + label_w;
-                    // a pool's License: a click looks into it (the License dialog), after its value
-                    let license = k == "License" && (name == "General" || name == "Needs attention") && v != "None needed";
-                    let room = r.max.x - 14.0 - vx - if license { 112.0 } else { 0.0 };
-                    let g = p.layout_job(details::marked(v, q, FontId::proportional(13.0), pal.ink, mark, room));
+                    let g = p.layout_job(details::marked(v, q, FontId::proportional(13.0), pal.ink, mark, r.max.x - 14.0 - vx));
                     let vr = Rect::from_min_size(pos2(vx, rr.center().y - g.size().y / 2.0), g.size());
                     p.galley(vr.min, g, pal.ink);
-                    if license {
-                        let lg = p.layout_no_wrap("Look into it  ›".to_string(), FontId::proportional(12.5), pal.link);
-                        let at = pos2(vr.max.x + 14.0, rr.center().y - lg.size().y / 2.0);
-                        if at.x + lg.size().x <= r.max.x - 10.0 {
-                            let resp = ui.interact(Rect::from_min_size(at, lg.size()).expand(3.0), ui.id().with(("license", name.as_str())), Sense::click()).on_hover_text("What each server has, its license server, why it stands so, and what to do").on_hover_cursor(egui::CursorIcon::PointingHand);
-                            p.galley(at, lg, pal.link);
-                            if resp.clicked() {
-                                out.push(Intent::License(None));
-                            }
-                        }
-                    }
                     if !v.is_empty() {
                         let vresp = ui.interact(vr, ui.id().with(("val", name.as_str(), k.as_str())), Sense::click()).on_hover_text(format!("{}\nClick to copy", v));
                         if vresp.hovered() {
@@ -9399,10 +9217,6 @@ impl App {
         let (update_checking, update_note, blocked) = (self.update_checking, self.update_note.clone(), self.update_blocked());
         let (theme_mode, zoom_now) = (self.theme_mode, self.zoom);
         let saved_keys: Vec<(String, String)> = self.saved.keys().cloned().collect();
-        // Settings' Licenses: each connected pool's (with its standing), and the one to look into
-        let now_secs = unix_now();
-        let licenses: Vec<(u32, String, String, Standing)> = self.servers.iter().filter_map(|s| s.data.as_ref().and_then(|d| d.license(now_secs)).map(|(t, st)| (s.id, s.name(), t, st))).collect();
-        let mut look_license: Option<u32> = None;
         let mut new_vm: Option<(u32, NewVm, Arc<Trace>)> = None;
         // New VM, from a file: the file chooser, or the import to start
         let mut pick_xva = false;
@@ -9466,12 +9280,6 @@ impl App {
             _ => None,
         };
         let mut upgrade_action = UpgradeAction::None;
-        // the License dialog: what it shows of its pool, and what's asked of it
-        let license_view = match &self.dialog {
-            Dialog::License(d) => Some(self.license_view(d.sid)),
-            _ => None,
-        };
-        let mut license_action = LicenseAction::None;
         // the Reconnect dialog: what it shows of its storage, and what's asked of it
         let reconnect_view = match &self.dialog {
             Dialog::Reconnect(d) => Some(self.reconnect_view(d)),
@@ -9589,11 +9397,6 @@ impl App {
                     if self.shot_path.is_some() && matches!(upgrade_action, UpgradeAction::None) && matches!(self.shot_show.as_str(), "pool-upgrade-checked" | "pool-upgrade-blocked" | "pool-upgrading" | "pool-upgrade-by-hand") {
                         upgrade_action = d.next_for_shot(v, matches!(self.shot_show.as_str(), "pool-upgrading" | "pool-upgrade-by-hand"));
                     }
-                }
-            }
-            Dialog::License(d) => {
-                if let Some(v) = &license_view {
-                    license_action = d.ui(ctx, &pal, v);
                 }
             }
             Dialog::Reconnect(d) => {
@@ -10496,29 +10299,6 @@ impl App {
                     ui.add(egui::Label::new(egui::RichText::new("Text copied in a console (a Windows VM with XenServer VM Tools, or text selected on a server's) comes onto this computer's clipboard. No key pastes this computer's clipboard into a console: Type the clipboard, in Actions, types it there.").size(12.0).color(pal.ink_soft)).wrap());
                     ui.add_space(18.0);
 
-                    // each connected pool's license: a click looks into it
-                    if !licenses.is_empty() {
-                        heading(ui, "XenServer licenses");
-                        // its name and a way in on one line, how it stands under it
-                        for (sid, name, text, st) in &licenses {
-                            ui.horizontal(|ui| {
-                                let (r, _) = ui.allocate_exact_size(vec2(12.0, 18.0), Sense::hover());
-                                ui.painter().circle_filled(r.center(), 4.0, crate::pool_update::tone(&pal, *st));
-                                ui.label(egui::RichText::new(name.as_str()).color(pal.ink));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.add(egui::Label::new(egui::RichText::new("Look into it  ›").size(13.0).color(pal.link)).sense(Sense::click())).on_hover_text("What each server has, its license server, why it stands so, and what to do; and changing the license server").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                        look_license = Some(*sid);
-                                    }
-                                });
-                            });
-                            ui.horizontal(|ui| {
-                                ui.add_space(12.0 + ui.spacing().item_spacing.x);
-                                ui.add(egui::Label::new(egui::RichText::new(text.as_str()).size(12.5).color(pal.ink_soft)).wrap());
-                            });
-                        }
-                        ui.add_space(18.0);
-                    }
-
                     heading(ui, "Updates");
                     tick(ui, &pal, &mut updates_on, "Look for a new version when the app starts");
                     ui.add_space(4.0);
@@ -10709,9 +10489,6 @@ impl App {
             }
             _ => {}
         }
-        if let Some(sid) = look_license {
-            self.open_license(sid, ctx);
-        }
         match reconnect_action {
             ReconnectAction::None => {}
             ReconnectAction::Close => close = true,
@@ -10747,34 +10524,6 @@ impl App {
             WholeAction::Give(vdi, name) => {
                 if let Dialog::WholeDisk(d) = &self.dialog {
                     edit_now = Some((d.sid, d.vm.clone(), VmChange::AddWhole { vdi, name }));
-                }
-            }
-        }
-        match license_action {
-            LicenseAction::None => {}
-            LicenseAction::Close => close = true,
-            LicenseAction::Pick(sid) => self.open_license(sid, ctx),
-            LicenseAction::Test => {
-                if let Dialog::License(d) = &self.dialog {
-                    let sid = d.sid;
-                    self.refresh_soon(sid);
-                    // its alerts read again too
-                    if let Some(c) = self.messages.get_mut(&sid) {
-                        c.full_at = Instant::now().checked_sub(Duration::from_secs(3600)).unwrap_or(c.full_at);
-                    }
-                }
-                self.license_probe(ctx);
-            }
-            LicenseAction::Renew => {
-                if let Dialog::License(d) = &self.dialog {
-                    let sid = d.sid;
-                    self.license_renew(sid, None, ctx);
-                }
-            }
-            LicenseAction::Change(address, port) => {
-                if let Dialog::License(d) = &self.dialog {
-                    let sid = d.sid;
-                    self.license_renew(sid, Some((address, port)), ctx);
                 }
             }
         }
@@ -11449,23 +11198,6 @@ impl eframe::App for App {
                         let how = if self.shot_show == "pool-upgrade-by-hand" { crate::pool_upgrade::How::ByHand } else { crate::pool_upgrade::How::ByItself };
                         let stuck = if self.shot_show == "pool-upgrade-blocked" { crate::pool_update::Stuck::Keep } else { crate::pool_update::Stuck::ShutDown };
                         self.dialog = Dialog::PoolUpgrade(Box::new(UpgradeDialog::new(sid).shot(how, "http://files.demo.lan/xenserver9/", stuck)));
-                    }
-                }
-                // the License dialog (SVM_DEMO_LICENSE=grace|unreachable|soon|expired|trial says how it
-                // stands); with why and what to do shown, or the license server's fields; the
-                // servers asked again, or pointed at another license server
-                "license" | "license-renewed" | "license-changed" | "license-details" | "license-change" => {
-                    if let Some(sid) = sel.sid {
-                        self.open_license(sid, ctx);
-                        match self.shot_show.as_str() {
-                            "license-renewed" => self.license_renew(sid, None, ctx),
-                            "license-changed" => self.license_renew(sid, Some(("licenses2.demo.lan".into(), String::new())), ctx),
-                            _ => {}
-                        }
-                        if let Dialog::License(d) = &mut self.dialog {
-                            d.open = self.shot_show == "license-details";
-                            d.editing |= self.shot_show == "license-change";
-                        }
                     }
                 }
                 "move-vm" => out.extend(sel.sid.map(|sid| Intent::MoveVm(sid, "vm-web".into(), Some("host-b".into())))),
@@ -12328,19 +12060,6 @@ fn leaving(d: &PoolData, host: &str) -> (Vec<String>, Vec<String>) {
 /// Whether pool `sid` has another server, on and taking VMs, for server `host`'s VMs to go to.
 fn leaving_somewhere(servers: &[ServerEntry], sid: u32, host: &str) -> bool {
     servers.iter().find(|s| s.id == sid).and_then(|s| s.data.as_ref()).map_or(false, |d| d.hosts.iter().any(|o| o.rref != host && o.enabled && o.is_up()))
-}
-
-/// Why a server got no license, in words.
-fn license_problem(e: &ApiError) -> String {
-    let details = e.details.iter().map(|d| d.trim()).filter(|d| !d.is_empty()).collect::<Vec<_>>().join(", ");
-    match e.code.as_str() {
-        "LICENSE_CHECKOUT_ERROR" if details.is_empty() => "the license server gave no license".into(),
-        "LICENSE_CHECKOUT_ERROR" => format!("the license server gave no license ({})", details),
-        "LICENSE_PROCESSING_ERROR" => "it couldn't make sense of the license it got".into(),
-        "MISSING_CONNECTION_DETAILS" => "it has no license server set".into(),
-        "INVALID_EDITION" => format!("it doesn't take that edition ({})", details),
-        _ => e.message(),
-    }
 }
 
 fn host_problem(e: &ApiError) -> String {

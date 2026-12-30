@@ -27,6 +27,11 @@ All notable changes to xcp-manager are listed here. The format follows
   itself yet.
 - Rolling Pool Upgrade's texts speak of XCP-ng as well as XenServer.
 
+### Removed
+
+- The XenServer license pages: the License window, its rows and warnings in the pool's
+  pages, and its part of Settings. XCP-ng has no license.
+
 ### Fixed
 
 - The window and taskbar show the app's icon instead of a plain "e" (#4).

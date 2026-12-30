@@ -13,7 +13,7 @@
 
 use crate::app::{dialog_button, dialog_buttons, dialog_window, field_label, text_field, tick, Look};
 use crate::conn::{ApiError, Connection, UPGRADE_FILES};
-use crate::license::{check_row, list_frame, titles_w, Check};
+use crate::checks::{check_row, list_frame, titles_w, Check};
 use crate::model::*;
 use crate::newvm::alert;
 use crate::pool_update::{head, steps, why_stuck, StepState, Stuck, UpdateRun};
