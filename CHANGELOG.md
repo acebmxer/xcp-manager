@@ -25,11 +25,7 @@ All notable changes to xcp-manager are listed here. The format follows
   used next to the original.
 - The app looks for new versions in this repository. It does not install them
   itself yet.
-
-### Removed
-
-- The XenServer rolling upgrade to a new major version. XCP-ng is upgraded with its
-  installer ISO.
+- Rolling Pool Upgrade's texts speak of XCP-ng as well as XenServer.
 
 ### Fixed
 

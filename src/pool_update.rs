@@ -648,6 +648,8 @@ pub enum PoolUpdateAction {
     Schedule { at: i64, restart: bool, stuck: Stuck, awake: bool },
     /// Forget the one it had.
     Unschedule,
+    /// Open its Rolling Pool Upgrade, to a new version.
+    Upgrade,
 }
 
 pub struct PoolUpdateDialog {
@@ -742,6 +744,14 @@ impl PoolUpdateDialog {
                     f.computer(ui, pal);
                     ui.add_space(4.0);
                     self.restarts(ui, pal, v);
+                }
+            }
+            // (a new version isn't an update: the other way)
+            if v.run.is_none() && !v.xcp && self.form.is_none() {
+                ui.add_space(2.0);
+                let link = ui.link(egui::RichText::new("A new major version (XCP-ng or XenServer)? Rolling Pool Upgrade  ›").size(12.5).color(pal.link));
+                if link.on_hover_text("Reinstalls each server with the new version, one at a time, its VMs moved to the others meanwhile").clicked() {
+                    action = PoolUpdateAction::Upgrade;
                 }
             }
             ui.add_space(6.0);
