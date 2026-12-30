@@ -148,7 +148,10 @@ fn main() -> eframe::Result {
         .with_min_inner_size([760.0, 480.0])
         .with_title("xcp-manager")
         // Wayland app id / X11 class: matches packaging/xcp-manager.desktop (Hyprland, GNOME, KDE)
-        .with_app_id("xcp-manager");
+        .with_app_id("xcp-manager")
+        // the window's and taskbar's icon (packaging/xcp-manager.svg at 256 px): without one,
+        // eframe shows its own "e"
+        .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../packaging/xcp-manager.png")).expect("the app's icon"));
     if shot.is_some() {
         // never take focus during a check; on Windows also sit behind other windows (it still draws there).
         // A fixed size, so tiling window managers float it and every screenshot comes out the same.

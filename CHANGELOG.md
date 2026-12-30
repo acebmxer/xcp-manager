@@ -22,3 +22,7 @@ All notable changes to xcp-manager are listed here. The format follows
   used next to the original.
 - The app looks for new versions in this repository. It does not install them
   itself yet.
+
+### Fixed
+
+- The window and taskbar show the app's icon instead of a plain "e" (#4).
