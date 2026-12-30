@@ -13,7 +13,7 @@ pub const REPO: &str = "acebmxer/xcp-manager";
 /// The program's name, in the archive and on disk.
 const PROGRAM: &str = "xcp-manager";
 /// The release file holding this platform's program; None where there isn't one (then the release
-/// page is offered instead). None for now: these releases aren't signed yet.
+/// page is offered instead). None for now: the app doesn't install updates itself yet.
 pub const ASSET: Option<&str> = None;
 
 /// A link that may be opened in the browser: a web page over HTTPS, nothing else (a link from a
@@ -33,10 +33,10 @@ pub struct Release {
     pub signature: Option<String>,
 }
 
-/// The key this app's releases are signed with (minisign's public half). There is none yet, so
-/// nothing is installed from inside the app; an update is installed only when its signature is
-/// good with this key.
-pub const SIGNING_KEY: &str = "";
+/// The key this app's releases are signed with (minisign's public half): an update is installed only
+/// when its signature is good with it. The release workflow signs SHA256SUMS with the private half,
+/// and reads this line to check that the two belong together.
+pub const SIGNING_KEY: &str = "RWQZfXbBQ8hlJJXtkfqo/nBPFsywbtM1I4u0fAm5ieDfxGiw5a/BtvGz";
 
 /// What a release's signature vouches for, in its trusted comment: the version and the file. An
 /// older signed archive can't be passed off as a newer version.
@@ -230,7 +230,7 @@ mod tests {
         let r = parse_release(json).unwrap();
         assert_eq!(r.version, "1.9.0");
         assert!(r.page.ends_with("/v1.9.0"));
-        // nothing is downloaded while releases aren't signed
+        // nothing is downloaded while the app doesn't install updates itself
         assert_eq!((r.download, r.signature), (None, None));
         assert!(parse_release("{}").is_err());
     }
@@ -256,8 +256,12 @@ s1OyN6g3dhmaL4EyBnqqgRMsRFtMt1LBykti9K+J79oDUFUZaPwAx3YAyJ+n7n1gTn72ptE8bTjf4p5u
         // another key's signature (anyone can make one)
         assert!(verify(archive, TEST_SIG, "9.9.0", "RWTbqdqi5sxmL8iylA+BcRPhBEvGUD4NhoHtHUikXlMhypuoDMvzfSVH").is_err());
         assert!(verify(archive, "not a signature", "9.9.0", TEST_KEY).is_err());
-        // no release key yet: nothing is taken
-        assert!(verify(archive, TEST_SIG, "9.9.0", SIGNING_KEY).is_err());
+        // the app's own key is a good one, and doesn't take another key's signature
+        assert!(minisign_verify::PublicKey::from_base64(SIGNING_KEY).is_ok());
+        let e = verify(archive, TEST_SIG, "9.9.0", SIGNING_KEY).unwrap_err();
+        assert!(e.contains("doesn't match"), "{}", e);
+        // without a key nothing is taken
+        assert!(verify(archive, TEST_SIG, "9.9.0", "").is_err());
     }
 
     /// An archive like the release's: a folder with the program and other files.

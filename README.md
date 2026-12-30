@@ -16,6 +16,13 @@ An AppImage for Linux, RPM packages for Fedora, a .zip for Windows, and the
 [Helper VM](helper-vm/README.md): a small VM that watches your pool and sends
 alerts.
 
+`SHA256SUMS` lists every file's checksum, and `SHA256SUMS.minisig` is its
+signature. To check it with [minisign](https://jedisct1.github.io/minisign/):
+
+```bash
+minisign -V -P RWQZfXbBQ8hlJJXtkfqo/nBPFsywbtM1I4u0fAm5ieDfxGiw5a/BtvGz -m SHA256SUMS
+```
+
 ## View only
 
 xcp-manager starts with **View only** on: nothing that changes a server or a VM

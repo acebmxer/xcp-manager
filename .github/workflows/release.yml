@@ -4,6 +4,8 @@ run-name: ${{ inputs.description || github.event.head_commit.message || 'Release
 
 # Builds the Linux AppImage, Fedora RPMs, the Windows .zip and the Helper VM's
 # files, with SHA256SUMS, and attaches them to a release. The app's version is the one in Cargo.toml.
+# SHA256SUMS is signed with minisign (SHA256SUMS.minisig, key in the
+# MINISIGN_SECRET_KEY repo secret, checked against SIGNING_KEY in src/update.rs).
 #
 # main -> DRAFT stable release, tag v<version>, when the version changes on main.
 #         Publishing the draft creates the tag.
@@ -122,6 +124,18 @@ jobs:
         run: |
           if [ "$TITLE" != "$WANT" ]; then
             echo "::error::The title must be $WANT (it was '$TITLE'). Run the workflow again with that title."
+            exit 1
+          fi
+
+      # Signing happens last, after the builds and start tests; check now that
+      # it can, rather than failing after all of them.
+      - name: Check the signing key is set up
+        if: steps.check.outputs.changed == 'true'
+        env:
+          HAS_SECRET: ${{ secrets.MINISIGN_SECRET_KEY != '' }}
+        run: |
+          if [[ "$HAS_SECRET" != "true" ]]; then
+            echo "::error::The MINISIGN_SECRET_KEY repo secret is not set; releases must be signed"
             exit 1
           fi
 
@@ -363,6 +377,29 @@ jobs:
           sha256sum -- * > SHA256SUMS
           cat SHA256SUMS
 
+      # Signed here, after the start tests, so the key is only ever in this job.
+      # The signed comment names the tag: a beta and the stable release of one
+      # version have files of the same names.
+      - name: Sign SHA256SUMS
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y minisign
+          pub=$(sed -n 's/^pub const SIGNING_KEY: &str = "\(.*\)";$/\1/p' src/update.rs)
+          key="$RUNNER_TEMP/minisign.key"
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key")
+          minisign -S -s "$key" -m release/SHA256SUMS -t "tag:$TAG"
+          # with the key the app has: another one would sign files the app refuses
+          minisign -V -P "$pub" -m release/SHA256SUMS | tee "$RUNNER_TEMP/verify.txt"
+          if ! grep -qxF "Trusted comment: tag:$TAG" "$RUNNER_TEMP/verify.txt"; then
+            echo "::error::The signature does not name $TAG"
+            exit 1
+          fi
+
       - name: Create or refresh the release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -370,12 +407,12 @@ jobs:
         run: |
           set -euo pipefail
           flags=(--draft)
-          notes="Stable release. Checksums for every file are in SHA256SUMS."
+          notes="Stable release. Checksums for every file are in SHA256SUMS, signed in SHA256SUMS.minisig."
           if [[ "$GITHUB_REF_NAME" != "main" ]]; then
             flags=(--prerelease)
             # What is new in this beta is what CHANGELOG.md lists under [Unreleased].
             unreleased=$(awk '/^## \[Unreleased\]/{f=1; next} /^## \[/{f=0} f' CHANGELOG.md)
-            notes=$(printf '%s\n\n%s' "Beta build from the dev branch, for testing before it reaches main. Checksums for every file are in SHA256SUMS." "$unreleased")
+            notes=$(printf '%s\n\n%s' "Beta build from the dev branch, for testing before it reaches main. Checksums for every file are in SHA256SUMS, signed in SHA256SUMS.minisig." "$unreleased")
           fi
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             if [[ "$GITHUB_REF_NAME" == "main" && "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" != "true" ]]; then
