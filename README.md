@@ -8,13 +8,22 @@ It is a fork of
 jpaferreira-git (MIT), starting from its version 1.33.0. It is not affiliated
 with or endorsed by the makers of XCP-ng or XenServer.
 
-**In development: nothing has been released.** The Windows build is untested.
+**In development: only beta versions are out.**
 
-## Downloads, once there are releases
+## Downloads
 
-An AppImage for Linux, RPM packages for Fedora, a .zip for Windows, and the
-[Helper VM](helper-vm/README.md): a small VM that watches your pool and sends
-alerts.
+On the [releases page](https://github.com/acebmxer/xcp-manager/releases):
+
+- **Any Linux:** the `.AppImage` (x86_64). Make it executable and start it.
+- **Fedora** 44 and 45: the `.rpm`, `sudo dnf install ./xcp-manager-*.rpm`
+- **Debian** 12 and 13, **Ubuntu** 24.04 and 26.04: the `.deb`,
+  `sudo apt install ./xcp-manager_*.deb`
+- **Arch Linux:** the `.pkg.tar.zst`, `sudo pacman -U xcp-manager-*.pkg.tar.zst`
+- **Windows:** the `.zip`
+- The [Helper VM](helper-vm/README.md): a small VM that watches your pool and
+  sends alerts.
+
+The `.rpm` and `.deb` come for x86_64 (`amd64`) and ARM (`aarch64`, `arm64`).
 
 `SHA256SUMS` lists every file's checksum, and `SHA256SUMS.minisig` is its
 signature. To check it with [minisign](https://jedisct1.github.io/minisign/):
@@ -43,7 +52,8 @@ libxkbcommon, Wayland and X11:
 cargo build --release --locked
 ```
 
-`./install.sh` builds it and installs it for your user.
+`./install.sh` builds it and installs it for your user. On Arch Linux, `makepkg -si`
+builds and installs the package.
 
 ## Contributing
 

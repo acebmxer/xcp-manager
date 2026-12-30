@@ -9,8 +9,10 @@ All notable changes to xcp-manager are listed here. The format follows
 
 - View only: nothing that changes a server or a VM is sent, and consoles take no
   keys or clicks. It is on until turned off in Settings.
-- A Linux AppImage, Fedora RPM packages and a Windows .zip built by the release
-  workflow.
+- A Linux AppImage, packages for Fedora (`.rpm`), Debian and Ubuntu (`.deb`) and Arch
+  Linux, and a Windows .zip, built by the release workflow. One package serves every
+  supported version of its distro, and each is installed and opened there before a
+  release.
 - Releases are signed with xcp-manager's own update key (`SHA256SUMS.minisig`), and the
   app has the public half built in, ready for installing updates itself.
 - The Helper VM from svm-vmhelper, in place of the original's. The app's "Update it" button

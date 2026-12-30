@@ -10,7 +10,8 @@
 
 Name:           xcp-manager
 Version:        %{app_version}
-Release:        %{app_release}%{?dist}
+# No %{?dist}: one package for every supported Fedora, built on the oldest.
+Release:        %{app_release}
 Summary:        Desktop console for XCP-ng pools
 
 # MIT: the application. OFL-1.1: the Inter font built into the program.

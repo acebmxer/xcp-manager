@@ -38,6 +38,7 @@ assignees: ''
 ## Where does it fail?
 
 - [ ] Linux (AppImage)
+- [ ] Linux (.rpm, .deb or Arch package)
 - [ ] Windows
 - [ ] Not sure
 

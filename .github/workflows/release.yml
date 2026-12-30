@@ -2,8 +2,9 @@ name: Release
 
 run-name: ${{ inputs.description || github.event.head_commit.message || 'Release' }}
 
-# Builds the Linux AppImage, Fedora RPMs, the Windows .zip and the Helper VM's
-# files, with SHA256SUMS, and attaches them to a release. The app's version is the one in Cargo.toml.
+# Builds the Linux AppImage, the packages for Fedora, Debian/Ubuntu and Arch, the
+# Windows .zip and the Helper VM's files, with SHA256SUMS, and attaches them to a
+# release. The app's version is the one in Cargo.toml.
 # SHA256SUMS is signed with minisign (SHA256SUMS.minisig, key in the
 # MINISIGN_SECRET_KEY repo secret, checked against SIGNING_KEY in src/update.rs).
 #
@@ -14,10 +15,11 @@ run-name: ${{ inputs.description || github.event.head_commit.message || 'Release
 #         The title typed in the box must be that exact tag.
 #         The number is also built in (XCPM_BETA_BUILD).
 #
-# The AppImage is started on Ubuntu, Fedora, openSUSE and Arch
-# (scripts/smoke_test.sh) before anything is published.
-# It is built in an Ubuntu 22.04 container, so it needs no newer glibc
-# than that.
+# The AppImage and every package are installed and started on the distros they
+# are for (scripts/smoke_test.sh) before anything is published.
+# Each is built on the oldest system it is for, so it needs nothing newer: the AppImage
+# and the .deb on Debian 12, the .rpm on the oldest supported Fedora
+# (move the rpm and smoke jobs on when that Fedora ends).
 on:
   push:
     branches: [main]
@@ -143,7 +145,7 @@ jobs:
     needs: version
     if: needs.version.outputs.changed == 'true'
     runs-on: ubuntu-24.04
-    container: ubuntu:22.04
+    container: debian:12
     defaults:
       run:
         shell: bash
@@ -170,7 +172,7 @@ jobs:
           OPENSSL_INCLUDE_DIR: /usr/include
 
       # OpenSSL is built in: Fedora and Arch no longer ship the version that
-      # Ubuntu 22.04 has, so the AppImage could not start there.
+      # Debian 12 has, so the AppImage could not start there.
       - run: cargo build --release --locked
         env:
           OPENSSL_STATIC: "1"
@@ -248,33 +250,14 @@ jobs:
           path: release/
           if-no-files-found: error
 
-  smoke:
-    needs: linux
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        distro: [ubuntu, fedora, opensuse, arch]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: linux
-          path: release
-
-      # The runner has docker; podman there has its own setup quirks.
-      - run: scripts/smoke_test.sh "${{ matrix.distro }}" release
-
   rpm:
     needs: version
     if: needs.version.outputs.changed == 'true'
     runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
-    container: registry.fedoraproject.org/fedora:${{ matrix.fedora }}
+    container: registry.fedoraproject.org/fedora:44
     strategy:
       fail-fast: false
       matrix:
-        fedora: [44, 45]
         arch: [x86_64, aarch64]
     defaults:
       run:
@@ -301,44 +284,128 @@ jobs:
           dnf -y builddep "${args[@]}" packaging/xcp-manager.spec
           rpmbuild -ba "${args[@]}" packaging/xcp-manager.spec
 
-      - name: Install the package
-        run: dnf -y install rpmbuild/RPMS/*/*.rpm
-
-      - name: Check that the application opens
-        run: |
-          set -euo pipefail
-          dnf -y install xorg-x11-server-Xvfb xwininfo
-          HOME=$(mktemp -d); XDG_RUNTIME_DIR=$(mktemp -d)
-          export HOME XDG_RUNTIME_DIR DISPLAY=:99
-          Xvfb :99 -screen 0 1280x800x24 >/dev/null 2>&1 &
-          sleep 2
-          xcp-manager > "$HOME/app.log" 2>&1 &
-          app=$!
-          for _ in $(seq 60); do
-            sleep 1
-            if ! kill -0 "$app" 2>/dev/null; then break; fi
-            if xwininfo -root -tree | grep '"xcp-manager"' >/dev/null; then
-              sleep 5
-              if kill -0 "$app" 2>/dev/null; then
-                echo "The application opened its window."
-                kill "$app"
-                exit 0
-              fi
-              break
-            fi
-          done
-          cat "$HOME/app.log"
-          echo "::error::The application did not open, or closed right away."
-          exit 1
-
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rpm-fedora${{ matrix.fedora }}-${{ matrix.arch }}
+          name: rpm-${{ matrix.arch }}
           path: rpmbuild/RPMS/*/*.rpm
           if-no-files-found: error
 
+  deb:
+    needs: version
+    if: needs.version.outputs.changed == 'true'
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    container: debian:12
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install the build tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential ca-certificates curl desktop-file-utils dpkg-dev file git pkg-config \
+            libssl-dev libwayland-dev libx11-dev libxkbcommon-dev
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-11-27
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - run: cargo build --release --locked
+        env:
+          XCPM_BETA_BUILD: ${{ needs.version.outputs.beta }}
+
+      - name: Make the package
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+        run: packaging/build_deb.sh "${TAG#v}" release
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deb-${{ matrix.arch }}
+          path: release/
+          if-no-files-found: error
+
+  # Arch itself is x86_64 only.
+  arch:
+    needs: version
+    if: needs.version.outputs.changed == 'true'
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install the build tools
+        run: pacman -Syu --noconfirm --needed base-devel git
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          BETA: ${{ needs.version.outputs.beta }}
+          XCPM_BETA_BUILD: ${{ needs.version.outputs.beta }}
+        run: |
+          set -euo pipefail
+          # pacman takes no dash in a version; 0.1.0beta3 sorts before 0.1.0.
+          sed -i "s/^pkgver=.*/pkgver=$VERSION${BETA:+beta$BETA}/" PKGBUILD
+          (source PKGBUILD && pacman -S --noconfirm --needed "${depends[@]}" "${makedepends[@]}")
+          # makepkg refuses to run as root
+          useradd -m builder
+          chown -R builder .
+          su builder -c "makepkg --noconfirm"
+          mkdir release
+          mv -- *.pkg.tar.zst release/
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: arch
+          path: release/
+          if-no-files-found: error
+
+  smoke:
+    needs: [linux, rpm, deb, arch]
+    runs-on: ${{ (endsWith(matrix.package, 'arm64') || endsWith(matrix.package, 'aarch64')) && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [rpm-x86_64, rpm-aarch64]
+        distro: ["fedora:44", "fedora:45"]
+        include:
+          - { package: linux, distro: "ubuntu:24.04" }
+          - { package: linux, distro: fedora }
+          - { package: linux, distro: opensuse }
+          - { package: linux, distro: arch }
+          - { package: arch, distro: arch }
+          - { package: deb-amd64, distro: "ubuntu:24.04" }
+          - { package: deb-amd64, distro: "ubuntu:26.04" }
+          - { package: deb-amd64, distro: "debian:12" }
+          - { package: deb-amd64, distro: "debian:13" }
+          - { package: deb-arm64, distro: "ubuntu:24.04" }
+          - { package: deb-arm64, distro: "ubuntu:26.04" }
+          - { package: deb-arm64, distro: "debian:12" }
+          - { package: deb-arm64, distro: "debian:13" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.package }}
+          path: package
+
+      # The runner has docker; podman there has its own setup quirks.
+      - run: scripts/smoke_test.sh "${{ matrix.distro }}" package/*
+
   release:
-    needs: [version, linux, windows, smoke, rpm]
+    needs: [version, linux, windows, rpm, deb, arch, smoke]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
