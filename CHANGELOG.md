@@ -17,6 +17,9 @@ All notable changes to xcp-manager are listed here. The format follows
   updates it, from signed releases only. The app's setup
   commands install it, checking its signature first. Its setup signs in to Claude with a link
   and a code pasted into the terminal, with no QR code (#6).
+- The AppImage puts itself in the app menu, with its icon, the first time it is started,
+  and the entry follows when the AppImage is moved or a newer one is started. Wayland
+  desktops then show the app's icon in the window's title bar (#4).
 
 ### Changed
 

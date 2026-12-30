@@ -19,6 +19,8 @@ mod icons;
 mod ipconf;
 mod reconnect;
 mod isolib;
+#[cfg(target_os = "linux")]
+mod menu_entry;
 mod model;
 mod movevm;
 mod newnet;
@@ -139,6 +141,12 @@ fn main() -> eframe::Result {
     // one copy at a time: another one started shows the open window instead (not for screenshots)
     if shot.is_none() && single::start(app::config_dir()) == single::Start::AlreadyOpen {
         return Ok(());
+    }
+
+    // (before the window opens: Wayland desktops take its icon from the entry)
+    #[cfg(target_os = "linux")]
+    if shot.is_none() {
+        menu_entry::keep();
     }
 
     conn::VIEW_ONLY.store(shot.is_none() && app::saved_view_only(), std::sync::atomic::Ordering::Relaxed);

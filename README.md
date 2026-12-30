@@ -23,6 +23,9 @@ signature. To check it with [minisign](https://jedisct1.github.io/minisign/):
 minisign -V -P RWQZfXbBQ8hlJJXtkfqo/nBPFsywbtM1I4u0fAm5ieDfxGiw5a/BtvGz -m SHA256SUMS
 ```
 
+The AppImage adds itself to your app menu when you start it. To remove it, delete
+the AppImage and `~/.local/share/applications/xcp-manager.desktop`.
+
 ## View only
 
 xcp-manager starts with **View only** on: nothing that changes a server or a VM
