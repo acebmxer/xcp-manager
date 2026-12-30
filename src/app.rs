@@ -12857,7 +12857,16 @@ const SHUT_DOWN_FIRST: &str = "Shut it down first: a copy of a running VM is lik
 /// where people can improve them): Make Template shows the command that downloads and runs the
 /// one for the VM's system. Copies of the app out there use these paths: keep them.
 fn generalize_page() -> String {
-    format!("https://github.com/{}/tree/main/generalize", crate::update::UPSTREAM_REPO)
+    format!("https://github.com/{}/tree/main/generalize", crate::update::REPO)
+}
+
+/// This build's tag on GitHub: v0.1.0, or v0.1.0-beta.2 for a beta (XCPM_BETA_BUILD, built in by
+/// the release workflow).
+fn release_tag() -> String {
+    match option_env!("XCPM_BETA_BUILD") {
+        Some(n) if !n.is_empty() => format!("v{}-beta.{}", env!("CARGO_PKG_VERSION"), n),
+        _ => format!("v{}", env!("CARGO_PKG_VERSION")),
+    }
 }
 
 /// The command to paste in the VM: Windows' (for a Command Prompt or PowerShell as administrator;
@@ -12866,7 +12875,7 @@ fn generalize_page() -> String {
 fn generalize_command(windows: bool) -> String {
     // (from this version's tag, which doesn't move, not from main: what's run as root is what this
     // version was released with)
-    let raw = format!("https://raw.githubusercontent.com/{}/v{}/generalize", crate::update::UPSTREAM_REPO, env!("CARGO_PKG_VERSION"));
+    let raw = format!("https://raw.githubusercontent.com/{}/{}/generalize", crate::update::REPO, release_tag());
     if windows {
         format!("powershell -NoProfile -Command \"[Net.ServicePointManager]::SecurityProtocol='Tls12'; irm -UseBasicParsing {}/windows.ps1 | iex\"", raw)
     } else {
@@ -13620,7 +13629,7 @@ mod tests {
     #[test]
     fn generalize_commands_run_the_scripts_in_the_repository() {
         let (win, linux) = (generalize_command(true), generalize_command(false));
-        let at = format!("/v{}/generalize/", env!("CARGO_PKG_VERSION"));
+        let at = format!("{}/{}/generalize/", crate::update::REPO, release_tag());
         assert!(win.ends_with(&format!("{}windows.ps1 | iex\"", at)), "{}", win);
         assert!(linux.contains(&format!("{}linux.sh;", at)) && linux.ends_with("| sudo bash"), "{}", linux);
         // the scripts are there, at those paths (copies of the app out there use them)

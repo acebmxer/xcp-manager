@@ -1,6 +1,6 @@
 [package]
 name = "xcp-manager"
-version = "1.33.0"
+version = "0.1.0"
 edition = "2021"
 description = "A simple desktop console for XenServer / XCP-ng pools and their VMs' screens (Linux, Windows, macOS)"
 license = "MIT"

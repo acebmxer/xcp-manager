@@ -10,8 +10,6 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 pub const REPO: &str = "acebmxer/xcp-manager";
-/// The app this one started from. The Helper VM and the generalize scripts still come from it.
-pub const UPSTREAM_REPO: &str = "jpaferreira-git/simple-vm-manager";
 /// The program's name, in the archive and on disk.
 const PROGRAM: &str = "xcp-manager";
 /// The release file holding this platform's program; None where there isn't one (then the release
