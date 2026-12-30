@@ -1,6 +1,5 @@
 //! Commands run on another machine over SSH, logging in with a password, through the system's own
-//! `ssh`: Proxmox's disks are read that way (convert/proxmox.rs), and a server's own disks looked
-//! for (wholedisk.rs).
+//! `ssh`: a server's own disks are looked for that way (wholedisk.rs).
 
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
@@ -19,7 +18,7 @@ const RUN_LIMIT: Duration = Duration::from_secs(60);
 pub fn spawn(host: &str, user: &str, password: &str, remote: &str, known: &str) -> Result<Child, String> {
     crate::conn::may_change().map_err(|e| e.message())?;
     let exe = crate::update::this_program().map_err(|e| format!("Can't find this program to answer ssh: {}", e))?;
-    let known = crate::convert::proxmox::config_file(known).map(|p| {
+    let known = crate::app::config_dir().map(|d| d.join(known)).map(|p| {
         if let Some(d) = p.parent() {
             let _ = std::fs::create_dir_all(d);
         }

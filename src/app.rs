@@ -5250,7 +5250,7 @@ impl App {
                     if !matches!(self.tab, Tab::Convert | Tab::Conversions) {
                         self.tab = Tab::Convert;
                     }
-                    self.convert_open(ctx);
+                    self.convert_open();
                 }
                 Intent::OpenVmSnapshots(sid, vm) => {
                     self.select(format!("vm:{}:{}", sid, vm));
@@ -5518,7 +5518,7 @@ impl App {
             if tool_button(ui, "newvm", "New VM", has_pool, false, compact(2), &pal).on_hover_text("Create a virtual machine that installs from an ISO file").clicked() {
                 out.push(Intent::NewVm(sel.sid, None));
             }
-            if tool_button(ui, "convert", "Convert", true, on(Tab::Convert), compact(2), &pal).on_hover_text("Bring VMs over from VMware, Proxmox, or disk files (.ova, .vmdk, .vhdx, .qcow2…)").clicked() {
+            if tool_button(ui, "convert", "Convert", true, on(Tab::Convert), compact(2), &pal).on_hover_text("Bring VMs over from other hypervisors' disk files (.ova, .vmdk, .vhdx, .qcow2…)").clicked() {
                 out.push(Intent::Convert);
             }
             if tool_button(ui, "iso", "ISO Library", has_pool, on(Tab::IsoLibrary), compact(2), &pal).on_hover_text("Your installation discs (.iso files) in every library, and adding a library").clicked() {
@@ -11112,9 +11112,10 @@ impl eframe::App for App {
                 // a conversion under way (with SVM_SHOT_WAIT)
                 "convert" | "convert-wizard" | "convert-prepare" | "conversions" => {
                     out.push(Intent::Convert);
-                    self.conv.shot = Some(self.shot_show.clone());
+                    self.convert_open();
+                    self.convert_shot(&self.shot_show.clone(), ctx);
                 }
-                // the page before any source or file: what it's for
+                // the page before any file: what it's for
                 "convert-empty" => out.push(Intent::Convert),
                 // the Snapshots page, and snapshot schedules
                 "snapshots-page" => out.push(Intent::Snapshots),

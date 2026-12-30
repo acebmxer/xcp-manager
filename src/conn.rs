@@ -706,16 +706,8 @@ pub trait Connection: Send + Sync {
     /// its boot mode), not started. On a failure, what was made is taken away again.
     fn convert_make(&self, t: &crate::convert::Target, tr: &Trace) -> Result<crate::convert::Made, ApiError>;
     /// A converted disk's bytes written into its VDI: an HTTP PUT of /import_raw_vdi (at
-    /// `address`, the server whose own storage it's on), `len` bytes, as a VHD (`vhd`) or raw.
-    fn convert_write(&self, vdi: &str, address: Option<&str>, body: Box<dyn Read + Send>, len: u64, vhd: bool, t: &Arc<Transfer>) -> Result<(), ApiError>;
-    /// The pool's Helper VM heartbeat (its other_config "svm-helper-vm"), if it has one.
-    fn helper_vm(&self) -> Result<Option<String>, ApiError>;
-    /// Hands a disk copy to the pool's Helper VM: a task (named `label`) carrying the job in its
-    /// other_config, and a XenAPI secret holding the source's password. (task, secret).
-    fn helper_copy_start(&self, vdi: &str, address: Option<&str>, job: &Value, password: &str, label: &str) -> Result<(String, String), ApiError>;
-    fn helper_copy_poll(&self, task: &str) -> Result<crate::convert::HelperPoll, ApiError>;
-    /// Ends it: the task cancelled first when asked, then it and the secret destroyed.
-    fn helper_copy_end(&self, task: &str, secret: &str, cancel: bool);
+    /// `address`, the server whose own storage it's on), `len` bytes, as a VHD.
+    fn convert_write(&self, vdi: &str, address: Option<&str>, body: Box<dyn Read + Send>, len: u64, t: &Arc<Transfer>) -> Result<(), ApiError>;
     /// A server's own system (its control domain, with its settings; not its VMs' disks) saved in
     /// `to`, a .xbk: an HTTP GET of /host_backup on it (at `address`). The bytes saved.
     fn backup_host(&self, address: &str, to: &Path, t: &Arc<Transfer>) -> Result<u64, ApiError>;
@@ -4887,15 +4879,14 @@ impl Connection for RealConnection {
         Ok(crate::convert::Made { vm, vdis })
     }
 
-    fn convert_write(&self, vdi: &str, address: Option<&str>, body: Box<dyn Read + Send>, len: u64, vhd: bool, t: &Arc<Transfer>) -> Result<(), ApiError> {
+    fn convert_write(&self, vdi: &str, address: Option<&str>, body: Box<dyn Read + Send>, len: u64, t: &Arc<Transfer>) -> Result<(), ApiError> {
         t.total.store(len, Ordering::Relaxed);
         let label = self.call("VDI.get_name_label", vec![json!(vdi)], 30_000).map(|v| val_str(&v)).unwrap_or_default();
         let task = self.call("task.create", vec![json!("Write a converted disk"), json!(label)], 30_000)?.as_str().unwrap_or_default().to_string();
         let (base, session) = self.http_base(address);
-        let format = if vhd { "vhd" } else { "raw" };
-        let url = format!("{}/import_raw_vdi?session_id={}&vdi={}&task_id={}&format={}", base, session, vdi, task, format);
+        let url = format!("{}/import_raw_vdi?session_id={}&vdi={}&task_id={}&format=vhd", base, session, vdi, task);
         if let Some(w) = watched() {
-            w.trace.push(Said::Asked, format!("PUT /import_raw_vdi  vdi=\"{}\"  format={}  ({})", label, format, fmt_bytes(len as i64)));
+            w.trace.push(Said::Asked, format!("PUT /import_raw_vdi  vdi=\"{}\"  format=vhd  ({})", label, fmt_bytes(len as i64)));
         }
         let agent = ureq::AgentBuilder::new()
             .tls_connector(self.tls.clone())
@@ -4928,71 +4919,6 @@ impl Connection for RealConnection {
             Err(e) if e.code != CANCELLED => Err(e),
             _ => Err(put_error.unwrap_or_else(|| ApiError::other("The server didn't finish writing the disk in time."))),
         }
-    }
-
-    fn helper_vm(&self) -> Result<Option<String>, ApiError> {
-        let pool = self.all("pool", 30_000)?.keys().next().cloned().unwrap_or_default();
-        let oc = self.call("pool.get_other_config", vec![json!(pool)], 30_000)?;
-        Ok(Some(s(&oc, crate::convert::HELPER_VM_KEY)).filter(|v| !v.is_empty()))
-    }
-
-    fn helper_copy_start(&self, vdi: &str, address: Option<&str>, job: &Value, password: &str, label: &str) -> Result<(String, String), ApiError> {
-        let t = 30_000;
-        // (said without its value)
-        said("secret.create", &[json!({ "value": "…" })]);
-        let secret = self.call_raw("secret.create", vec![json!({ "value": password, "other_config": {} })], t)?.as_str().unwrap_or_default().to_string();
-        let ok = (|| -> Result<(String, String), ApiError> {
-            let secret_uuid = val_str(&self.call("secret.get_uuid", vec![json!(secret)], t)?);
-            let vdi_uuid = val_str(&self.call("VDI.get_uuid", vec![json!(vdi)], t)?);
-            let task = self.call("task.create", vec![json!(label), json!("A disk copy for the Helper VM (xcp-manager)")], t)?.as_str().unwrap_or_default().to_string();
-            let mut j = job.clone();
-            j["v"] = json!(2);
-            j["vdi"] = json!(vdi_uuid);
-            j["secret"] = json!(secret_uuid);
-            j["address"] = json!(address.unwrap_or(""));
-            j["format"] = json!("raw");
-            let text = j.to_string();
-            let handed = (|| -> Result<(), ApiError> {
-                // The proof that this app asked for the copy: anyone logged in to the pool may make a
-                // task and write in it, even with a read-only role, but only a pool operator (or
-                // above) may make or change a secret. So the copy's secret names its task and holds
-                // its job word for word, and the Helper VM takes no copy without that.
-                let task_uuid = val_str(&self.call("task.get_uuid", vec![json!(task)], t)?);
-                self.call("secret.add_to_other_config", vec![json!(secret), json!(crate::convert::COPY_FOR_TASK), json!(task_uuid)], t)?;
-                self.call("secret.add_to_other_config", vec![json!(secret), json!(crate::convert::COPY_JOB), json!(text)], t)?;
-                self.call("task.add_to_other_config", vec![json!(task), json!(crate::convert::COPY_JOB), json!(text)], t)?;
-                Ok(())
-            })();
-            if let Err(e) = handed {
-                let _ = self.call("task.destroy", vec![json!(task)], t);
-                return Err(e);
-            }
-            Ok((task, secret.clone()))
-        })();
-        if ok.is_err() {
-            let _ = self.call("secret.destroy", vec![json!(secret)], t);
-        }
-        ok
-    }
-
-    fn helper_copy_poll(&self, task: &str) -> Result<crate::convert::HelperPoll, ApiError> {
-        let r = self.call("task.get_record", vec![json!(task)], 30_000)?;
-        let oc = r.get("other_config").cloned().unwrap_or(Value::Null);
-        let info: Vec<String> = r.get("error_info").and_then(|v| v.as_array()).map(|a| a.iter().map(val_str).collect()).unwrap_or_default();
-        let mut error = s(&oc, crate::convert::COPY_ERROR);
-        if error.is_empty() && !info.is_empty() {
-            error = ApiError { code: info[0].clone(), details: info[1..].to_vec() }.message();
-        }
-        let progress = r.get("progress").and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|x| x.parse().ok()))).unwrap_or(0.0);
-        Ok(crate::convert::HelperPoll { status: s(&r, "status"), progress, claimed: s(&oc, crate::convert::COPY_CLAIMED), error })
-    }
-
-    fn helper_copy_end(&self, task: &str, secret: &str, cancel: bool) {
-        if cancel {
-            let _ = self.call("task.cancel", vec![json!(task)], 30_000);
-        }
-        let _ = self.call("task.destroy", vec![json!(task)], 30_000);
-        let _ = self.call("secret.destroy", vec![json!(secret)], 30_000);
     }
 
     fn backup_host(&self, address: &str, to: &Path, t: &Arc<Transfer>) -> Result<u64, ApiError> {
@@ -5427,8 +5353,6 @@ pub struct DemoConnection {
     /// Its messages for people, the limits set on its VMs, servers and storage (by reference),
     /// and its email for alerts.
     alerts: Mutex<(Vec<XenMessage>, HashMap<String, String>, (String, String))>,
-    /// Disk copies handed to its pretend Helper VM, and when.
-    copies: Mutex<HashMap<String, Instant>>,
     /// The servers made ready to install its pretend new version (Rolling Pool Upgrade).
     upgrade_ready: Mutex<Vec<String>>,
     /// The servers that take longer than they may to restart (for the checks).
@@ -5928,7 +5852,7 @@ impl DemoConnection {
         let advice = if helped { demo_advice(&d, 0, "") } else { String::new() };
         let version = if std::env::var("SVM_DEMO_HELPER_OLD").is_ok() { "2.2.0".to_string() } else { crate::helper::LATEST.to_string() };
         let helper = DemoHelper { vm: helped, version, settings: helper_settings, advice, test: None, notes: String::new(), checking: None };
-        DemoConnection { data: Mutex::new(d), helper: Mutex::new(helper), updates: Mutex::new(found), alerts: Mutex::new(alerts), copies: Mutex::new(HashMap::new()), upgrade_ready: Mutex::new(vec![]), late: Mutex::new(vec![]) }
+        DemoConnection { data: Mutex::new(d), helper: Mutex::new(helper), updates: Mutex::new(found), alerts: Mutex::new(alerts), upgrade_ready: Mutex::new(vec![]), late: Mutex::new(vec![]) }
     }
 
     /// New VM from one of the user's templates: the calls a real server gets, with made-up answers.
@@ -7006,9 +6930,9 @@ impl Connection for DemoConnection {
         recompute(&mut d);
         Ok(crate::convert::Made { vm: rref, vdis })
     }
-    /// Reads what it's sent, as fast as it comes (a pretend source's bytes are made on the spot).
-    fn convert_write(&self, _vdi: &str, _address: Option<&str>, mut body: Box<dyn Read + Send>, len: u64, vhd: bool, t: &Arc<Transfer>) -> Result<(), ApiError> {
-        said("PUT /import_raw_vdi", &[json!(if vhd { "vhd" } else { "raw" }), json!(len)]);
+    /// Reads what it's sent, as fast as it comes (a pretend disk's bytes are made on the spot).
+    fn convert_write(&self, _vdi: &str, _address: Option<&str>, mut body: Box<dyn Read + Send>, len: u64, t: &Arc<Transfer>) -> Result<(), ApiError> {
+        said("PUT /import_raw_vdi", &[json!("vhd"), json!(len)]);
         t.total.store(len, Ordering::Relaxed);
         let mut buf = vec![0u8; 1 << 20];
         let mut got = 0u64;
@@ -7028,25 +6952,6 @@ impl Connection for DemoConnection {
             return Err(ApiError::other(format!("The upload stopped at {} of {} bytes.", got, len)));
         }
         Ok(())
-    }
-    fn helper_vm(&self) -> Result<Option<String>, ApiError> {
-        let h = self.helper.lock().unwrap();
-        Ok(h.vm.then(|| demo_heartbeat(&h)))
-    }
-    fn helper_copy_start(&self, _vdi: &str, _address: Option<&str>, _job: &Value, _password: &str, label: &str) -> Result<(String, String), ApiError> {
-        said("task.create", &[json!(label)]);
-        let mut copies = self.copies.lock().unwrap();
-        let id = format!("demo-copy-{}", copies.len());
-        copies.insert(id.clone(), Instant::now());
-        Ok((id, "demo-secret".into()))
-    }
-    fn helper_copy_poll(&self, task: &str) -> Result<crate::convert::HelperPoll, ApiError> {
-        let started = self.copies.lock().unwrap().get(task).copied().unwrap_or_else(Instant::now);
-        let p = (started.elapsed().as_secs_f64() / 8.0).min(1.0);
-        Ok(crate::convert::HelperPoll { status: if p >= 1.0 { "success".into() } else { "pending".into() }, progress: p, claimed: "svm-helper".into(), error: String::new() })
-    }
-    fn helper_copy_end(&self, task: &str, _secret: &str, _cancel: bool) {
-        self.copies.lock().unwrap().remove(task);
     }
     /// Adds the VM to the demo pool, started on the server with the most memory free if asked.
     fn create_vm(&self, v: &NewVm, tr: &Trace) -> Result<String, ApiError> {
@@ -8700,39 +8605,6 @@ mod tests {
         assert_eq!(gone, vec!["OpaqueRef:d-1"]);
         let damaged = crate::helper::Fix { names: vec![], ..fix };
         assert!(c.advisor_fix(&damaged).is_err(), "uuids without the names shown for them");
-    }
-
-    #[test]
-    fn a_helper_copy_comes_with_its_proof() {
-        let c = RealConnection::new("127.0.0.1", "root", "x");
-        let log: Arc<Mutex<Vec<(String, Vec<Value>)>>> = Default::default();
-        let l = log.clone();
-        *c.fake.lock().unwrap() = Some(Arc::new(move |method: &str, args: &[Value]| -> Result<Value, ApiError> {
-            l.lock().unwrap().push((method.to_string(), args.to_vec()));
-            Ok(match method {
-                "secret.create" => json!("OpaqueRef:secret"),
-                "secret.get_uuid" => json!("s-1"),
-                "VDI.get_uuid" => json!("v-1"),
-                "task.create" => json!("OpaqueRef:task"),
-                "task.get_uuid" => json!("t-1"),
-                _ => Value::Null,
-            })
-        }));
-        let job = json!({ "kind": "ssh", "host": "pve.lan", "port": 22, "user": "root", "command": "cat /dev/x", "size": 5 });
-        let (task, secret) = c.helper_copy_start("OpaqueRef:vdi", None, &job, "s3cret", "dc01 disk 1").unwrap();
-        assert_eq!((task.as_str(), secret.as_str()), ("OpaqueRef:task", "OpaqueRef:secret"));
-        let log = log.lock().unwrap();
-        let writes: Vec<(String, String, String)> = log.iter().filter(|(m, _)| m.ends_with("add_to_other_config")).map(|(m, a)| (m.clone(), val_str(&a[1]), val_str(&a[2]))).collect();
-        // the secret names the task and holds the job word for word, before the task has the job
-        // (the Helper VM takes no copy without that: anyone logged in may write in a task)
-        assert_eq!(writes.len(), 3, "{:?}", writes);
-        assert_eq!((writes[0].0.as_str(), writes[0].1.as_str(), writes[0].2.as_str()), ("secret.add_to_other_config", "svm-copy-task", "t-1"));
-        assert_eq!((writes[1].0.as_str(), writes[1].1.as_str()), ("secret.add_to_other_config", "svm-copy"));
-        assert_eq!((writes[2].0.as_str(), writes[2].1.as_str()), ("task.add_to_other_config", "svm-copy"));
-        assert_eq!(writes[1].2, writes[2].2);
-        let j: Value = serde_json::from_str(&writes[2].2).unwrap();
-        assert_eq!((j["v"].as_i64(), s(&j, "secret").as_str(), s(&j, "vdi").as_str(), s(&j, "host").as_str()), (Some(2), "s-1", "v-1", "pve.lan"));
-        assert!(!writes[2].2.contains("s3cret"), "the password is only the secret's value");
     }
 
     #[test]

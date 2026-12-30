@@ -5,8 +5,8 @@
 //! sent: `VhdStream` makes the dynamic VHD that XenServer's /import_raw_vdi takes in
 //! (format=vhd), its 2 MiB blocks only where the disk has something.
 //!
-//! A disk's file is read through `ReadAt`: a file on this computer, a part of one (a disk inside an
-//! .ova), or one on another machine (Proxmox, over SSH).
+//! A disk's file is read through `ReadAt`: a file on this computer, or a part of one (a disk inside an
+//! .ova).
 
 use std::collections::HashMap;
 use std::io::{self, Read};

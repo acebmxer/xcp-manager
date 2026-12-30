@@ -13,7 +13,7 @@
 //!   and warns about disks named /dev/sd* in /etc/fstab.
 
 /// What both print at the end when all went well.
-pub const DONE: &str = "SVM-PREPARED";
+const DONE: &str = "SVM-PREPARED";
 
 /// The drivers turned on at boot (those this Windows has).
 const WINDOWS_DRIVERS: &str = "intelide pciide atapi storahci stornvme";
@@ -21,7 +21,7 @@ const WINDOWS_DRIVERS: &str = "intelide pciide atapi storahci stornvme";
 /// What's run in Windows: each driver set to start at boot (those this Windows has), then a check
 /// that it took (it doesn't without an administrator's rights). No double quotes inside, so it
 /// can go inside `cmd /c "…"` typed in PowerShell too.
-pub fn windows_inner() -> String {
+fn windows_inner() -> String {
     format!(
         "for %s in ({}) do @(reg query HKLM\\SYSTEM\\CurrentControlSet\\Services\\%s >nul 2>&1 && reg add HKLM\\SYSTEM\\CurrentControlSet\\Services\\%s /v Start /t REG_DWORD /d 0 /f >nul && echo %s: starts at boot) & (reg query HKLM\\SYSTEM\\CurrentControlSet\\Services\\pciide /v Start | findstr /c:0x0 >nul && echo {} || echo The drivers did not change: run it as an administrator)",
         WINDOWS_DRIVERS, DONE
@@ -32,22 +32,6 @@ pub fn windows_inner() -> String {
 /// in both).
 pub fn windows_command() -> String {
     format!("cmd /c \"{}\"", windows_inner())
-}
-
-/// Where Windows writes what it printed, when run through the guest tools.
-pub const WINDOWS_LOG: &str = "C:\\Windows\\Temp\\svm-prepare.log";
-pub const LINUX_LOG: &str = "/tmp/svm-prepare.log";
-
-/// The same, as the program and its arguments the guest tools run (what it prints goes to
-/// `WINDOWS_LOG`).
-pub fn windows_program() -> (&'static str, String) {
-    ("C:\\Windows\\System32\\cmd.exe", format!("/c \"({}) > {} 2>&1\"", windows_inner(), WINDOWS_LOG))
-}
-
-/// The Linux script as the program and arguments the guest tools run (what it prints goes to
-/// `LINUX_LOG`).
-pub fn linux_program() -> (&'static str, String) {
-    ("/bin/sh", format!("-c \"echo {} | base64 -d | sh > {} 2>&1\"", super::base64(LINUX_SCRIPT.as_bytes()), LINUX_LOG))
 }
 
 /// The Linux script (POSIX sh, run as root).
@@ -109,17 +93,6 @@ pub fn linux_command() -> String {
     format!("echo {} | base64 -d | sudo sh", super::base64(LINUX_SCRIPT.as_bytes()))
 }
 
-/// The lines worth showing from what it printed: its warnings, and whether it finished.
-pub fn outcome(printed: &str) -> Result<Vec<String>, String> {
-    let warnings: Vec<String> = printed.lines().filter_map(|l| l.trim().strip_prefix("WARNING:").map(|w| w.trim().to_string())).collect();
-    if printed.contains(DONE) {
-        Ok(warnings)
-    } else {
-        let last = printed.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
-        Err(if last.is_empty() { "It didn't finish.".into() } else { format!("It didn't finish: {}", last) })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,15 +116,5 @@ mod tests {
         assert!(c.contains("echo SVM-PREPARED ||"));
         // no quotes inside it (PowerShell would end the string there)
         assert_eq!(c.matches('"').count(), 2);
-        let (prog, args) = windows_program();
-        assert!(prog.ends_with("cmd.exe"));
-        assert!(args.starts_with("/c \"(for %s"));
-        assert!(args.ends_with("svm-prepare.log 2>&1\""));
-    }
-
-    #[test]
-    fn what_it_printed() {
-        assert_eq!(outcome("x\nWARNING: fstab\nSVM-PREPARED\n").unwrap(), vec!["fstab".to_string()]);
-        assert!(outcome("Run it as root (with sudo).\n").unwrap_err().contains("root"));
     }
 }

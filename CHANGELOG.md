@@ -31,6 +31,8 @@ All notable changes to xcp-manager are listed here. The format follows
 
 - The XenServer license pages: the License window, its rows and warnings in the pool's
   pages, and its part of Settings. XCP-ng has no license.
+- Bringing VMs over from a VMware or Proxmox server. VM Conversion still reads disk
+  files: .ova, .ovf, .vmx, .vmdk, .vhd, .vhdx, .qcow2, .vdi and .img.
 
 ### Fixed
 

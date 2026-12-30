@@ -1,121 +1,47 @@
-//! The VM Conversion page (the toolbar's Convert): VMs from VMware ESXi or vCenter, Proxmox, and
-//! disk files (.ova, .vmx, .vmdk…), made into VMs of a pool. Its VMs tab lists a source's VMs:
-//! tick some, then Convert opens a dialog in two steps (where they go, what each network becomes,
-//! each one's template; then each one's preparation, and what happens before and after). Its
-//! Conversions tab follows each conversion, step by step.
+//! The VM Conversion page (the toolbar's Convert): VMs from other hypervisors' disk files (.ova,
+//! .vmx, .vmdk…), made into VMs of a pool. Its VMs tab lists the VMs in the files added: tick
+//! some, then Convert opens a dialog in two steps (where they go, what each network becomes, each
+//! one's template; then each one's preparation, and what happens after). Its Conversions tab
+//! follows each conversion, step by step.
 
 use super::performance::segmented;
 use super::*;
-use crate::convert::run::{Job, Mark, NetPlan, NetTo, Plan, VmPlan};
-use crate::convert::{self, Family, HelperVm, Kind, Power, Source, SourceConf, SourceVm};
+use crate::convert::run::{converted_from, Job, Mark, NetPlan, Plan, VmPlan};
+use crate::convert::{self, Family, SourceVm, FILES_KEY};
 use crate::newvm::{combo, combo_style};
-
-/// How a source stands.
-#[derive(Clone, PartialEq)]
-pub(crate) enum SrcState {
-    /// Its password isn't known (not saved, or the keychain is locked).
-    Locked,
-    Connecting,
-    Ready,
-    Failed(String),
-}
-
-pub(crate) struct SourceEntry {
-    pub conf: SourceConf,
-    pub source: Option<Arc<dyn Source>>,
-    pub files: Option<Arc<convert::files::Files>>,
-    pub state: SrcState,
-    pub about: String,
-    pub vms: Vec<SourceVm>,
-}
-
-impl SourceEntry {
-    fn key(&self) -> String {
-        self.conf.key()
-    }
-    /// It can run things in its VMs (through their guest tools).
-    fn runs_in_vms(&self) -> bool {
-        matches!(self.conf.kind, Kind::Vmware | Kind::Proxmox | Kind::Demo)
-    }
-    fn kind_word(&self) -> &'static str {
-        match self.conf.kind {
-            Kind::Demo if self.conf.address.starts_with("pve") => "Proxmox",
-            Kind::Demo => "VMware",
-            k => k.name(),
-        }
-    }
-}
 
 #[derive(Default)]
 pub(crate) struct ConvView {
-    pub sources: Vec<SourceEntry>,
-    pub current: usize,
+    /// The VMs in the files added.
+    pub vms: Vec<SourceVm>,
+    /// Shown: 0 all, 1 those brought over.
     pub filter: usize,
     pub search: String,
-    /// The VMs ticked, by id, at the source shown.
+    /// The VMs ticked, by id.
     pub picked: HashSet<String>,
-    /// VMs marked prepared: source key, VM id, when.
+    /// VMs marked prepared: where they're from, VM id, when.
     pub prepared: Vec<(String, String, i64)>,
-    /// Preparations under way (None) or failed (why), by source key and VM id.
-    pub preparing: HashMap<(String, String), Option<String>>,
-    /// Their warnings, once prepared.
-    pub prep_notes: HashMap<(String, String), Vec<String>>,
     pub jobs: Vec<Arc<Job>>,
     /// Each job's pool and its plan (with just its VM), for Try Again.
     pub plans: HashMap<u64, (u32, Plan)>,
     pub dialog: Option<ConvDialog>,
     pub next_job: u64,
     pub loaded: bool,
-    /// Each pool's Helper VM, as last read (None inside: it has none).
-    pub helper_vm: HashMap<u32, Option<HelperVm>>,
-    /// A screenshot's state to set up once the demo's VMware is listed (see `--show`).
-    pub shot: Option<String>,
-    /// The header's Add Files… and Look Again, clicked: done by the page.
+    /// The header's Add Files…, clicked: done by the page.
     pub pick_files: bool,
-    pub look_again: bool,
 }
 
 pub(crate) enum ConvMsg {
-    Listed { key: String, result: Result<(String, Vec<SourceVm>), String> },
-    Unlocked { key: String, password: Option<String> },
-    FilesAdded { results: Vec<Result<usize, String>> },
+    /// Files read: each one's path, and the VMs it holds (or why it can't be read).
+    FilesRead(Vec<(String, Result<Vec<SourceVm>, String>)>),
     /// Files chosen with Add Files….
     FilesPicked(Vec<PathBuf>),
-    Prepared { key: String, vm: String, result: Result<String, String> },
     JobDone { id: u64 },
-    HelperVm { sid: u32, result: Option<HelperVm> },
 }
 
 pub(crate) enum ConvDialog {
-    Source(SourceForm),
     Convert(Box<Wizard>),
     Message(String, String),
-}
-
-/// Add a Source (or its password again).
-pub(crate) struct SourceForm {
-    kind: usize,
-    address: String,
-    user: String,
-    password: String,
-    remember: bool,
-    error: String,
-    busy: bool,
-    /// An existing source whose password is asked for again.
-    again: Option<String>,
-}
-
-impl SourceForm {
-    fn new() -> SourceForm {
-        SourceForm { kind: 0, address: String::new(), user: "root".into(), password: String::new(), remember: true, error: String::new(), busy: false, again: None }
-    }
-    fn kind(&self) -> Kind {
-        if self.kind == 1 {
-            Kind::Proxmox
-        } else {
-            Kind::Vmware
-        }
-    }
 }
 
 /// A VM in the Convert dialog.
@@ -123,30 +49,23 @@ pub(crate) struct WizVm {
     vm: SourceVm,
     name: String,
     template: String,
-    /// The account in it for VMware's guest operations.
-    user: String,
-    password: String,
 }
 
-/// What a source's network becomes.
+/// What a network of the files' VMs becomes.
 #[derive(Clone, PartialEq)]
 enum NetChoice {
     Existing(String),
-    /// A new network: its name, the card (device) and VLAN it's on.
-    New(String, String, i64),
     /// None: the VMs' cards on it are left out (one can be added later, in a VM's Overview).
     Without,
 }
 
 struct WizNet {
     source: String,
-    vlan: Option<i64>,
     users: Vec<String>,
     choice: NetChoice,
 }
 
 pub(crate) struct Wizard {
-    key: String,
     step: u8,
     sid: u32,
     vms: Vec<WizVm>,
@@ -155,7 +74,6 @@ pub(crate) struct Wizard {
     sr: String,
     nets: Vec<WizNet>,
     keep_macs: bool,
-    shutdown: bool,
     start: bool,
     /// A command just copied (VM id), for its "Mark Prepared".
     copied: HashSet<String>,
@@ -169,7 +87,7 @@ struct PoolView {
     srs: Vec<(String, String, Option<String>, i64, bool, i64, i64)>,
     nets: Vec<(String, String, String, i64)>,
     templates: Vec<(String, String)>,
-    /// The card the pool is managed through ("eth0"), for a new VLAN.
+    /// The card the pool is managed through ("eth0").
     card: String,
     default_sr: Option<String>,
 }
@@ -191,11 +109,8 @@ impl PoolView {
     }
 }
 
-fn sources_file() -> Option<PathBuf> {
-    convert::proxmox::config_file("convert-sources.txt")
-}
 fn prepared_file() -> Option<PathBuf> {
-    convert::proxmox::config_file("convert-prepared.txt")
+    config_dir().map(|d| d.join("convert-prepared.txt"))
 }
 
 /// "4 CPUs · 8 GB".
@@ -224,12 +139,9 @@ fn boot_words(v: &SourceVm) -> String {
     s
 }
 
-fn power_words(p: Power) -> &'static str {
-    match p {
-        Power::On => "Running",
-        Power::Off => "Off",
-        Power::Paused => "Suspended",
-        Power::Unknown => "—",
+impl ConvView {
+    fn is_prepared(&self, vm: &str) -> bool {
+        self.prepared.iter().any(|(k, v, _)| k == FILES_KEY && v == vm)
     }
 }
 
@@ -241,62 +153,15 @@ fn fit(p: &egui::Painter, text: &str, font: FontId, col: Color32, w: f32) -> std
 }
 
 impl App {
-    /// The page opened: the remembered sources (each connects once its password comes from the
-    /// keychain), the files one, and in the demo its pretend servers.
-    pub(super) fn convert_open(&mut self, ctx: &egui::Context) {
+    /// The page opened: the prepared marks read, and in the demo its pretend files.
+    pub(super) fn convert_open(&mut self) {
         if self.conv.loaded {
             return;
         }
         self.conv.loaded = true;
         self.conv.prepared = prepared_file().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| convert::parse_prepared(&t)).unwrap_or_default();
-        let demo = self.servers.iter().any(|s| s.conn.is_demo()) && self.shot_show != "convert-empty";
-        if demo {
-            for (address, src) in [("esxi-01.lan", convert::demo::DemoSource::vmware()), ("pve.lan", convert::demo::DemoSource::proxmox())] {
-                let source: Arc<dyn Source> = Arc::new(src);
-                self.conv.sources.push(SourceEntry { conf: SourceConf { kind: Kind::Demo, address: address.into(), user: "root".into() }, source: Some(source), files: None, state: SrcState::Connecting, about: String::new(), vms: vec![] });
-                self.convert_list(self.conv.sources.len() - 1, ctx);
-            }
-        }
-        // (a screenshot shows only the demo's)
-        let saved = if self.shot_path.is_some() { vec![] } else { sources_file().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| convert::parse_sources(&t)).unwrap_or_default() };
-        for conf in saved {
-            let key = conf.key();
-            let (host, user) = (conf.keychain_host(), conf.user.clone());
-            self.conv.sources.push(SourceEntry { conf, source: None, files: None, state: SrcState::Connecting, about: String::new(), vms: vec![] });
-            let (tx, ctx2) = (self.tx.clone(), ctx.clone());
-            std::thread::spawn(move || {
-                let password = crate::secrets::load(&host, &user);
-                let _ = tx.send(Msg::Convert(ConvMsg::Unlocked { key, password }));
-                ctx2.request_repaint();
-            });
-        }
-        let files = Arc::new(convert::files::Files::default());
-        self.conv.sources.push(SourceEntry { conf: SourceConf { kind: Kind::Files, address: "Disk files".into(), user: String::new() }, source: Some(files.clone()), files: Some(files), state: SrcState::Ready, about: "On this computer".into(), vms: vec![] });
-    }
-
-    /// Lists a source's VMs again, in the background.
-    fn convert_list(&mut self, i: usize, ctx: &egui::Context) {
-        let Some(e) = self.conv.sources.get_mut(i) else { return };
-        let Some(src) = e.source.clone() else { return };
-        if e.conf.kind != Kind::Files {
-            e.state = SrcState::Connecting;
-        }
-        let key = e.key();
-        let (tx, ctx2) = (self.tx.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let result = src.list().map(|vms| (src.describe(), vms));
-            let _ = tx.send(Msg::Convert(ConvMsg::Listed { key, result }));
-            ctx2.request_repaint();
-        });
-    }
-
-    fn save_sources(&self) {
-        let list: Vec<SourceConf> = self.conv.sources.iter().map(|e| e.conf.clone()).collect();
-        if let Some(p) = sources_file() {
-            if let Some(d) = p.parent() {
-                let _ = std::fs::create_dir_all(d);
-            }
-            let _ = std::fs::write(p, convert::sources_text(&list));
+        if self.servers.iter().any(|s| s.conn.is_demo()) && self.shot_show != "convert-empty" {
+            self.conv.vms = convert::demo::vms();
         }
     }
 
@@ -309,97 +174,47 @@ impl App {
         }
     }
 
-    fn mark_prepared(&mut self, key: &str, vm: &str) {
-        self.conv.prepared.retain(|(k, v, _)| !(k == key && v == vm));
-        self.conv.prepared.push((key.to_string(), vm.to_string(), unix_now()));
+    fn mark_prepared(&mut self, vm: &str) {
+        self.conv.prepared.retain(|(k, v, _)| !(k == FILES_KEY && v == vm));
+        self.conv.prepared.push((FILES_KEY.to_string(), vm.to_string(), unix_now()));
         self.save_prepared();
     }
 
-    fn is_prepared(&self, key: &str, vm: &str) -> bool {
-        self.conv.prepared.iter().any(|(k, v, _)| k == key && v == vm)
+    fn is_prepared(&self, vm: &str) -> bool {
+        self.conv.is_prepared(vm)
     }
 
     /// Files added (picked or dropped): read in the background.
     pub(super) fn convert_files(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
-        self.convert_open(ctx);
-        let Some(i) = self.conv.sources.iter().position(|e| e.conf.kind == Kind::Files) else { return };
-        self.conv.current = i;
+        self.convert_open();
         self.conv.picked.clear();
-        let Some(files) = self.conv.sources[i].files.clone() else { return };
         let (tx, ctx2) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let results = paths.iter().filter(|p| convert::files::is_convertible(p)).map(|p| files.add(p).map(|v| v.len()).map_err(|e| e.to_string())).collect();
-            let _ = tx.send(Msg::Convert(ConvMsg::FilesAdded { results }));
+            let read = paths.iter().filter(|p| convert::files::is_convertible(p)).map(|p| (p.display().to_string(), convert::files::read_file(p))).collect();
+            let _ = tx.send(Msg::Convert(ConvMsg::FilesRead(read)));
             ctx2.request_repaint();
         });
     }
 
     pub(super) fn on_convert_msg(&mut self, m: ConvMsg, ctx: &egui::Context) {
         match m {
-            ConvMsg::Listed { key, result } => {
-                let Some(e) = self.conv.sources.iter_mut().find(|e| e.key() == key) else { return };
-                match result {
-                    Ok((about, vms)) => {
-                        e.about = about;
-                        e.vms = vms;
-                        e.state = SrcState::Ready;
-                        if key == "demo:esxi-01.lan" {
-                            if let Some(shot) = self.conv.shot.take() {
-                                self.convert_shot(&shot, ctx);
-                                return;
-                            }
+            ConvMsg::FilesRead(read) => {
+                let mut errors = vec![];
+                for (path, found) in read {
+                    match found {
+                        // (a file added again replaces its VMs)
+                        Ok(vms) => {
+                            self.conv.vms.retain(|v| !v.id.starts_with(&path));
+                            self.conv.vms.extend(vms);
                         }
-                        if let Some(ConvDialog::Source(f)) = &self.conv.dialog {
-                            if f.busy {
-                                self.conv.dialog = None;
-                            }
-                        }
+                        Err(why) => errors.push(why),
                     }
-                    Err(why) => {
-                        e.state = SrcState::Failed(why.clone());
-                        if let Some(ConvDialog::Source(f)) = &mut self.conv.dialog {
-                            if f.busy {
-                                f.busy = false;
-                                f.error = why;
-                            }
-                        }
-                    }
-                }
-            }
-            ConvMsg::Unlocked { key, password } => {
-                let Some(i) = self.conv.sources.iter().position(|e| e.key() == key) else { return };
-                match password {
-                    Some(p) => {
-                        let e = &mut self.conv.sources[i];
-                        e.source = Some(make_source(&e.conf, &p));
-                        self.convert_list(i, ctx);
-                    }
-                    None => self.conv.sources[i].state = SrcState::Locked,
-                }
-            }
-            ConvMsg::FilesAdded { results } => {
-                let errors: Vec<String> = results.iter().filter_map(|r| r.as_ref().err().cloned()).collect();
-                if let Some(i) = self.conv.sources.iter().position(|e| e.conf.kind == Kind::Files) {
-                    self.convert_list(i, ctx);
                 }
                 if !errors.is_empty() {
                     self.conv.dialog = Some(ConvDialog::Message("Add Files".into(), errors.join("\n\n")));
                 }
             }
             ConvMsg::FilesPicked(paths) => self.convert_files(paths, ctx),
-            ConvMsg::Prepared { key, vm, result } => {
-                let k = (key.clone(), vm.clone());
-                match result.and_then(|printed| convert::prep::outcome(&printed)) {
-                    Ok(notes) => {
-                        self.conv.preparing.remove(&k);
-                        self.mark_prepared(&key, &vm);
-                        self.conv.prep_notes.insert(k, notes);
-                    }
-                    Err(why) => {
-                        self.conv.preparing.insert(k, Some(why));
-                    }
-                }
-            }
             ConvMsg::JobDone { id } => {
                 let Some(job) = self.conv.jobs.iter().find(|j| j.id == id).cloned() else { return };
                 let st = job.snapshot();
@@ -408,30 +223,23 @@ impl App {
                     Some(Ok(_)) => {
                         let started = st.steps.iter().any(|s| s.0 == "Start" && s.1 == Mark::Done);
                         let failed_start = st.steps.iter().any(|s| s.0 == "Start" && s.1 == Mark::Failed);
-                        let text = format!("Converted '{}' from {} (in {}){}", job.name, job.from, took, if started { ", and started it" } else if failed_start { ", but it didn't start" } else { "" });
+                        let text = format!("Converted '{}' from disk files (in {}){}", job.name, took, if started { ", and started it" } else if failed_start { ", but it didn't start" } else { "" });
                         self.end_log(job.log, if failed_start { "Failed" } else { "Done" }, Some(text));
                     }
                     Some(Err(why)) => {
                         let status = if job.cancel.load(std::sync::atomic::Ordering::Relaxed) { "Cancelled" } else { "Failed" };
-                        self.end_log(job.log, status, Some(format!("Couldn't convert '{}' from {}: {}", job.name, job.from, why)));
+                        self.end_log(job.log, status, Some(format!("Couldn't convert '{}' from disk files: {}", job.name, why)));
                     }
                     None => {}
                 }
                 if let Some((sid, _)) = self.conv.plans.get(&id) {
                     self.refresh_soon(*sid);
                 }
-                // its source's VMs again (one shut down is off now)
-                if let Some(i) = self.conv.sources.iter().position(|e| e.conf.address == job.from && e.conf.kind != Kind::Files) {
-                    self.convert_list(i, ctx);
-                }
-            }
-            ConvMsg::HelperVm { sid, result } => {
-                self.conv.helper_vm.insert(sid, result);
             }
         }
     }
 
-    /// The header's action next to the page's tabs: Add a Source, or Clear Finished.
+    /// The header's action next to the page's tabs: Add Files…, or Clear Finished.
     pub(super) fn convert_actions(&mut self, ui: &mut Ui, free: Rect, conversions: bool) {
         let pal = self.pal;
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(free).layout(egui::Layout::right_to_left(egui::Align::Center)));
@@ -443,92 +251,53 @@ impl App {
                 self.conv.jobs.retain(|j| j.snapshot().outcome.is_none());
             }
         } else {
-            // Add a Source; and the shown source's own: Add Files…, or Look Again
-            let current = self.conv.sources.get(self.conv.current);
-            let files = current.is_none_or(|e| e.conf.kind == Kind::Files);
-            let second = if files { "Add Files…" } else { "Look Again" };
-            let compact = free.width() < flat_button_width(&child, "Add a Source") + flat_button_width(&child, second) + 16.0 + SEP_W;
-            if flat_button(&mut child, "plus", "Add a Source", Some(pal.accent), true, compact, &pal).on_hover_text("A VMware ESXi or vCenter, or a Proxmox server, whose VMs you want to bring over").clicked() {
-                self.conv.dialog = Some(ConvDialog::Source(SourceForm::new()));
-            }
-            if files {
-                if flat_button(&mut child, "folder", "Add Files…", None, true, compact, &pal).on_hover_text("An .ova, .ovf, .vmx, or a disk image (.vmdk, .vhd, .vhdx, .qcow2, .vdi, .img); dropping them on the window adds them too").clicked() {
-                    self.conv.pick_files = true;
-                }
-            } else if let Some(e) = current {
-                let ready = e.source.is_some() && e.state != SrcState::Connecting;
-                if flat_button(&mut child, "rescan", "Look Again", None, ready, compact, &pal).on_hover_text(format!("List {}'s VMs again", e.conf.address)).clicked() {
-                    self.conv.look_again = true;
-                }
+            let compact = free.width() < flat_button_width(&child, "Add Files…") + 16.0 + SEP_W;
+            if flat_button(&mut child, "folder", "Add Files…", Some(pal.accent), true, compact, &pal).on_hover_text("An .ova, .ovf, .vmx, or a disk image (.vmdk, .vhd, .vhdx, .qcow2, .vdi, .img); dropping them on the window adds them too").clicked() {
+                self.conv.pick_files = true;
             }
         }
         vsep(&mut child, &pal);
     }
 
-    /// The VMs tab: the sources as cards, then the shown source's VMs to tick.
+    /// The VMs tab: the VMs in the files added, to tick.
     pub(super) fn convert_page(&mut self, ui: &mut Ui, _out: &mut Vec<Intent>) {
         let pal = self.pal;
         let ctx = ui.ctx().clone();
-        self.convert_open(&ctx);
+        self.convert_open();
         let has_pool = self.servers.iter().any(|s| s.data.is_some());
         ui.add_space(10.0);
-        // the pool's own VMs converted already: "Converted from 'name' on source"
+        // the pool's own VMs converted already: "Converted from 'name' on Disk files"
         let converted: Vec<String> = self.servers.iter().filter_map(|s| s.data.as_ref()).flat_map(|d| d.vms.iter().map(|v| v.description.clone())).filter(|d| d.starts_with("Converted from '")).collect();
-        let mut act_list: Option<usize> = None;
-        let mut act_forget: Option<usize> = None;
-        let mut act_unlock: Option<usize> = None;
         let mut act_convert = false;
-        let mut act_add_source = false;
-        // what the header's buttons asked for (Add Files…, Look Again)
+        // what the header's buttons asked for (Add Files…)
         let mut act_pick_files = std::mem::take(&mut self.conv.pick_files);
-        if std::mem::take(&mut self.conv.look_again) {
-            act_list = Some(self.conv.current);
-        }
         egui::ScrollArea::vertical().id_salt("convert-page").auto_shrink([false; 2]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
-            let only_files = self.conv.sources.len() == 1 && self.conv.sources[0].conf.kind == Kind::Files;
-            if only_files && self.conv.sources[0].vms.is_empty() {
-                // nothing to convert yet: what the page is for, and its two ways in
+            if self.conv.vms.is_empty() {
+                // nothing to convert yet: what the page is for, and its way in
                 ui.add_space(48.0);
                 centered(ui, 540.0, 28.0, |ui| {
                     ui.vertical_centered(|ui| {
                         ui.label(egui::RichText::new("Bring your VMs over").size(15.0).color(pal.ink));
                         ui.add_space(4.0);
-                        let text = "From disk files on this computer (an .ova or .vmx, or a .vmdk, .vhd, .vhdx, .qcow2 or .vdi disk), or from a VMware ESXi, vCenter or Proxmox server. Their VMs are listed here: tick them and Convert. The originals stay as they are.";
+                        let text = "From disk files on this computer: an .ova or .vmx, or a .vmdk, .vhd, .vhdx, .qcow2 or .vdi disk. Their VMs are listed here: tick them and Convert. The files stay as they are.";
                         ui.add(egui::Label::new(egui::RichText::new(text).color(pal.ink_soft)).wrap());
                         ui.add_space(12.0);
-                        let w = flat_button_width(ui, "Add Files…") + flat_button_width(ui, "Add a Source") + 10.0;
-                        ui.allocate_ui_with_layout(vec2(w, 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 10.0;
-                            if flat_button(ui, "folder", "Add Files…", None, true, false, &pal).on_hover_text("An .ova, .ovf, .vmx, or a disk image (.vmdk, .vhd, .vhdx, .qcow2, .vdi, .img)").clicked() {
-                                act_pick_files = true;
-                            }
-                            if flat_button(ui, "plus", "Add a Source", Some(pal.accent), true, false, &pal).on_hover_text("A VMware ESXi or vCenter, or a Proxmox server, whose VMs you want to bring over").clicked() {
-                                act_add_source = true;
-                            }
-                        });
+                        if flat_button(ui, "folder", "Add Files…", Some(pal.accent), true, false, &pal).on_hover_text("An .ova, .ovf, .vmx, or a disk image (.vmdk, .vhd, .vhdx, .qcow2, .vdi, .img)").clicked() {
+                            act_pick_files = true;
+                        }
                         ui.add_space(8.0);
                         ui.label(egui::RichText::new("Dropping the files on the window adds them too.").size(12.0).color(pal.ink_faint));
                     });
                 });
                 return;
             }
-            let Some(e) = self.conv.sources.get(self.conv.current) else { return };
-            let key = e.key();
-            let files = e.conf.kind == Kind::Files;
-            let lines: Vec<&SourceVm> = e.vms.iter().collect();
-            let brought = |v: &SourceVm| converted.iter().any(|d| d.starts_with(&format!("Converted from '{}' on {} ", v.name, e.conf.address)));
+            let lines: Vec<&SourceVm> = self.conv.vms.iter().collect();
+            let brought = |v: &SourceVm| converted.iter().any(|d| d.starts_with(&format!("{} ", converted_from(&v.name))));
             let picked: Vec<&SourceVm> = lines.iter().copied().filter(|v| self.conv.picked.contains(&v.id) && v.blocked.is_none()).collect();
             // what's here and what's ticked (as the ISO Library's line), then how it goes
             let n = lines.len();
-            let vms = format!("{} VM{}", n, if n == 1 { "" } else { "s" });
-            let mut head = match &e.state {
-                _ if files => format!("{} from disk files", vms),
-                SrcState::Ready => format!("{} on {}  ·  {}", vms, e.conf.address, e.about),
-                SrcState::Connecting => format!("Connecting to {}…", e.conf.address),
-                SrcState::Locked => format!("{}'s VMs", e.conf.address),
-                SrcState::Failed(_) => format!("{}'s VMs", e.conf.address),
-            };
+            let mut head = format!("{} VM{} from disk files", n, if n == 1 { "" } else { "s" });
             if !picked.is_empty() {
                 let disks: usize = picked.iter().map(|v| v.disks.len()).sum();
                 let size: u64 = picked.iter().map(|v| v.size()).sum();
@@ -536,101 +305,10 @@ impl App {
                 head.push_str(&format!("  ·  {} ticked: {} disk{}, {} ({} written)", picked.len(), disks, if disks == 1 { "" } else { "s" }, fmt_bytes(size as i64), fmt_bytes(written as i64)));
             }
             ui.label(egui::RichText::new(head).color(pal.ink_soft));
-            let (sub, col) = match &e.state {
-                SrcState::Failed(why) => (format!("Couldn't list them: {}", why), pal.red),
-                SrcState::Locked => ("Its password is needed: click its card to give it.".to_string(), pal.orange),
-                SrcState::Ready if n == 0 && !files => ("It has no VMs.".to_string(), pal.ink_faint),
-                _ => {
-                    let mut s = String::from("Tick the VMs to bring over, then Convert; the originals stay where they are.");
-                    if files {
-                        s.push_str(" Drop more files on the window to add them.");
-                    } else if self.conv.sources.len() > 1 {
-                        s.push_str(" Right-click a source to look again or forget it.");
-                    }
-                    (s, pal.ink_faint)
-                }
-            };
-            ui.add(egui::Label::new(egui::RichText::new(sub).size(12.0).color(col)).wrap());
-            // the sources, as cards (as the ISO Library's), when there's more than the files
-            if self.conv.sources.len() > 1 {
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
-                    let w = ((ui.available_width() - 20.0) / 3.0 - 1.0).floor().clamp(220.0, 300.0).min(ui.available_width());
-                    for (i, e) in self.conv.sources.iter().enumerate() {
-                        let on = i == self.conv.current;
-                        let (r, resp) = ui.allocate_exact_size(vec2(w, 58.0), Sense::click());
-                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                        let p = ui.painter();
-                        let bg = if resp.hovered() && !on { pal.hover } else { pal.surface };
-                        let stroke = if on { Stroke::new(1.5_f32, pal.accent) } else { Stroke::new(1.0_f32, pal.border.gamma_multiply(0.7)) };
-                        p.rect(r, Rounding::same(10.0), bg, stroke);
-                        let (dot, state) = match &e.state {
-                            SrcState::Ready => (if e.conf.kind == Kind::Files { None } else { Some(pal.green) }, (format!("{} VM{}", e.vms.len(), if e.vms.len() == 1 { "" } else { "s" }), pal.ink_soft)),
-                            SrcState::Connecting => (Some(pal.accent), ("Connecting…".to_string(), pal.ink_soft)),
-                            SrcState::Locked => (Some(pal.orange), ("Password?".to_string(), pal.orange)),
-                            SrcState::Failed(_) => (Some(pal.red), ("Not answering".to_string(), pal.red)),
-                        };
-                        let icon = Rect::from_min_size(r.min + vec2(14.0, 13.0), vec2(16.0, 16.0));
-                        match dot {
-                            Some(c) => {
-                                p.circle_filled(icon.center(), 4.0, c);
-                            }
-                            None => paint_glyph(p, icon, "folder", pal.ink_soft),
-                        }
-                        let st = p.text(pos2(r.max.x - 14.0, r.min.y + 21.0), Align2::RIGHT_CENTER, &state.0, FontId::proportional(12.5), state.1);
-                        let name = if e.conf.kind == Kind::Files { "Disk files" } else { e.conf.address.as_str() };
-                        let g = fit(p, name, FontId::new(14.0, FontFamily::Name("bold".into())), pal.ink, (st.min.x - r.min.x - 50.0).max(30.0));
-                        p.galley(pos2(r.min.x + 38.0, r.min.y + 21.0 - g.size().y / 2.0), g, pal.ink);
-                        let line2 = match &e.state {
-                            _ if e.conf.kind == Kind::Files => "On this computer".to_string(),
-                            SrcState::Ready => format!("{}  ·  {}", e.about, e.conf.user),
-                            _ => format!("{}  ·  {}", e.kind_word(), e.conf.user),
-                        };
-                        let g = fit(p, &line2, FontId::proportional(12.0), pal.ink_faint, r.width() - 52.0);
-                        p.galley(pos2(r.min.x + 38.0, r.min.y + 40.0 - g.size().y / 2.0), g, pal.ink_faint);
-                        let tip = match &e.state {
-                            SrcState::Failed(why) => why.clone(),
-                            _ if e.conf.kind == Kind::Files => "Disk files on this computer: Add Files…, or drop them on the window".into(),
-                            _ => format!("{} {}  ·  right-click to look again or forget it", e.kind_word(), e.conf.address),
-                        };
-                        let resp = resp.on_hover_text(tip);
-                        if resp.clicked() {
-                            if self.conv.current != i {
-                                self.conv.picked.clear();
-                            }
-                            self.conv.current = i;
-                            if e.state == SrcState::Locked {
-                                act_unlock = Some(i);
-                            }
-                        }
-                        resp.context_menu(|ui| {
-                            if e.conf.kind != Kind::Files && ui.button("Look again").clicked() {
-                                act_list = Some(i);
-                                ui.close_menu();
-                            }
-                            if matches!(e.conf.kind, Kind::Vmware | Kind::Proxmox) && ui.button("Forget this source").clicked() {
-                                act_forget = Some(i);
-                                ui.close_menu();
-                            }
-                        });
-                    }
-                });
-            }
+            let sub = "Tick the VMs to bring over, then Convert; the files stay where they are. Drop more files on the window to add them.";
+            ui.add(egui::Label::new(egui::RichText::new(sub).size(12.0).color(pal.ink_faint)).wrap());
             // the buttons for what's ticked (as the Snapshots page's), with the filters at the right
-            let kinds: Vec<(usize, &str, usize)> = [
-                (0, "All", lines.len()),
-                (1, "Off", lines.iter().filter(|v| v.power == Power::Off).count()),
-                (2, "Running", lines.iter().filter(|v| v.power == Power::On).count()),
-                (3, "Brought over", lines.iter().filter(|v| brought(v)).count()),
-            ]
-            .into_iter()
-            // (files are neither off nor running)
-            .filter(|k| !files || k.0 == 0 || k.0 == 3)
-            .collect();
-            if !kinds.iter().any(|k| k.0 == self.conv.filter) {
-                self.conv.filter = 0;
-            }
+            let kinds = [("All", lines.len()), ("Brought over", lines.iter().filter(|v| brought(v)).count())];
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 ui.set_min_height(34.0);
@@ -651,10 +329,9 @@ impl App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
                         search_box(ui, &pal, &mut self.conv.search, "Search VMs", 180.0);
-                        let labels: Vec<String> = kinds.iter().map(|(_, k, n)| format!("{}  {}", k, n)).collect();
-                        let at = kinds.iter().position(|k| k.0 == self.conv.filter).unwrap_or(0);
-                        if let Some(i) = segmented(ui, &pal, &labels, at) {
-                            self.conv.filter = kinds[i].0;
+                        let labels: Vec<String> = kinds.iter().map(|(k, n)| format!("{}  {}", k, n)).collect();
+                        if let Some(i) = segmented(ui, &pal, &labels, self.conv.filter) {
+                            self.conv.filter = i;
                         }
                     });
                 }
@@ -664,12 +341,7 @@ impl App {
             let shown: Vec<&SourceVm> = lines
                 .iter()
                 .copied()
-                .filter(|v| match filter {
-                    1 => v.power == Power::Off,
-                    2 => v.power == Power::On,
-                    3 => brought(v),
-                    _ => true,
-                })
+                .filter(|v| filter == 0 || brought(v))
                 .filter(|v| q.is_empty() || v.name.to_lowercase().contains(&q) || v.os.to_lowercase().contains(&q))
                 .collect();
             if shown.is_empty() && !lines.is_empty() {
@@ -681,7 +353,7 @@ impl App {
             }
             // the table; columns go in a narrow window (Boot, System, then Disks)
             let avail = ui.available_width();
-            let (with_system, with_boot, with_disks, with_there) = (avail >= 760.0, avail >= 940.0, avail >= 600.0, avail >= 640.0);
+            let (with_system, with_boot, with_disks) = (avail >= 760.0, avail >= 940.0, avail >= 600.0);
             let mut headers = vec!["", "VM"];
             if with_system {
                 headers.push("System");
@@ -693,30 +365,20 @@ impl App {
             if with_boot {
                 headers.push("Boot");
             }
-            if with_there {
-                headers.push("There");
-            }
             headers.push("Ready?");
             let ready = |v: &SourceVm| -> (String, Color32) {
-                let k = (key.clone(), v.id.clone());
                 if let Some(b) = &v.blocked {
                     return (b.clone(), pal.red);
                 }
                 if brought(v) {
                     return ("Brought over".into(), pal.ink_faint);
                 }
-                if self.is_prepared(&key, &v.id) {
+                if self.is_prepared(&v.id) {
                     return ("Prepared".into(), pal.green);
                 }
-                match self.conv.preparing.get(&k) {
-                    Some(None) => return ("Preparing…".into(), pal.accent),
-                    Some(Some(why)) => return (format!("Preparing failed: {}", why), pal.red),
-                    None => {}
-                }
-                match (v.family, files) {
-                    (Family::Other, _) => ("—".into(), pal.ink_faint),
-                    (_, true) => ("Not known (prepared before export?)".into(), pal.ink_soft),
-                    _ => ("Prepare it first".into(), pal.orange),
+                match v.family {
+                    Family::Other => ("—".into(), pal.ink_faint),
+                    _ => ("Not known (prepared before export?)".into(), pal.ink_soft),
                 }
             };
             let measure = |t: &str| ui.painter().layout_no_wrap(t.to_string(), FontId::proportional(13.0), pal.ink).size().x;
@@ -734,10 +396,6 @@ impl App {
                     if with_boot {
                         r.push(Cell::Text(boot_words(v)));
                     }
-                    if with_there {
-                        let there = if files { "File" } else { power_words(v.power) };
-                        r.push(Cell::by_text(there, Cell::Custom(measure(there) + 14.0)));
-                    }
                     let (text, _) = ready(v);
                     // (cut short, whole under the mouse: a long reason mustn't push the table wider)
                     r.push(Cell::by_text(&text, Cell::Custom(measure(&text).min((avail * 0.2).clamp(110.0, 300.0)))));
@@ -746,7 +404,6 @@ impl App {
                 .collect();
             let ticks = self.conv.picked.clone();
             let col_ready = headers.len() - 1;
-            let col_there = if with_there { headers.len() - 2 } else { usize::MAX };
             let mut toggled: Option<String> = None;
             let readies: Vec<(String, Color32)> = shown.iter().map(|v| ready(v)).collect();
             let opened = self.table_with(ui, "convert-vms", &headers, &rows, true, &mut |ui, row, col, r, hot| {
@@ -772,19 +429,6 @@ impl App {
                     }
                     return;
                 }
-                if col == col_there {
-                    let (dot, text) = match (files, v.power) {
-                        (true, _) => (pal.ink_faint, "File"),
-                        (_, Power::On) => (pal.green, "Running"),
-                        (_, Power::Paused) => (pal.blue, "Suspended"),
-                        (_, Power::Off) => (pal.ink_faint, "Off"),
-                        _ => (pal.ink_faint, "—"),
-                    };
-                    p.circle_filled(pos2(r.min.x + 4.0, r.center().y), 3.5, dot);
-                    let g = fit(&p, text, font, pal.ink, r.width() - 14.0);
-                    p.galley(pos2(r.min.x + 13.0, r.center().y - g.size().y / 2.0), g, pal.ink);
-                    return;
-                }
                 if col == col_ready {
                     let (text, colr) = &readies[row];
                     let g = fit(&p, text, font, *colr, r.width());
@@ -801,26 +445,6 @@ impl App {
                 }
             }
         });
-        if let Some(i) = act_list {
-            self.convert_list(i, &ctx);
-        }
-        if let Some(i) = act_unlock {
-            let c = self.conv.sources[i].conf.clone();
-            let mut f = SourceForm::new();
-            f.kind = if c.kind == Kind::Proxmox { 1 } else { 0 };
-            f.address = c.address.clone();
-            f.user = c.user.clone();
-            f.again = Some(c.key());
-            self.conv.dialog = Some(ConvDialog::Source(f));
-        }
-        if let Some(i) = act_forget {
-            let c = self.conv.sources.remove(i).conf;
-            let (host, user) = (c.keychain_host(), c.user.clone());
-            std::thread::spawn(move || crate::secrets::forget(&host, &user));
-            self.conv.current = 0;
-            self.conv.picked.clear();
-            self.save_sources();
-        }
         if act_pick_files {
             let (tx, ctx2) = (self.tx.clone(), ctx.clone());
             std::thread::spawn(move || {
@@ -833,24 +457,20 @@ impl App {
             });
         }
         if act_convert {
-            self.open_wizard(&ctx);
-        }
-        if act_add_source {
-            self.conv.dialog = Some(ConvDialog::Source(SourceForm::new()));
+            self.open_wizard();
         }
     }
 
-    /// A screenshot's state, once the demo's VMware is listed: two of its VMs ticked; the Convert
-    /// dialog open (at its second step); or their conversion started.
-    fn convert_shot(&mut self, shot: &str, ctx: &egui::Context) {
-        self.conv.current = 0;
-        self.conv.picked = ["vm-12", "vm-13"].iter().map(|s| s.to_string()).collect();
+    /// A screenshot's state: two of the demo's VMs ticked; the Convert dialog open (at its second
+    /// step); or their conversion started.
+    pub(super) fn convert_shot(&mut self, shot: &str, ctx: &egui::Context) {
+        self.conv.picked = ["/demo/dc01.ova", "/demo/nextcloud.ova"].iter().map(|s| s.to_string()).collect();
         if shot == "convert" {
             return;
         }
-        self.open_wizard(ctx);
-        // (the demo's VMware Tools ran it in nextcloud already)
-        self.mark_prepared_quietly("demo:esxi-01.lan", "vm-13");
+        // (as if its command was run in nextcloud before the export; not kept in the file)
+        self.conv.prepared.push((FILES_KEY.to_string(), "/demo/nextcloud.ova".to_string(), unix_now()));
+        self.open_wizard();
         if let Some(ConvDialog::Convert(w)) = &mut self.conv.dialog {
             if shot != "convert-wizard" {
                 w.step = 2;
@@ -858,40 +478,23 @@ impl App {
         }
         if shot == "conversions" {
             if let Some(ConvDialog::Convert(w)) = self.conv.dialog.take() {
-                let Some(src) = self.conv.sources.iter().find(|e| e.key() == w.key).and_then(|e| e.source.clone()) else { return };
                 let Some(pool) = self.server(w.sid).and_then(|s| s.data.as_ref()).map(PoolView::of) else { return };
-                self.start_conversion(&w, src, "esxi-01.lan", "VMware", false, &pool, ctx);
+                self.start_conversion(&w, &pool, ctx);
             }
         }
     }
 
-    /// Marks it prepared for a screenshot (not kept in the file).
-    fn mark_prepared_quietly(&mut self, key: &str, vm: &str) {
-        self.conv.prepared.push((key.to_string(), vm.to_string(), unix_now()));
-    }
-
     /// The Convert dialog, for the VMs ticked.
-    fn open_wizard(&mut self, ctx: &egui::Context) {
-        let Some(e) = self.conv.sources.get(self.conv.current) else { return };
-        let vms: Vec<SourceVm> = e.vms.iter().filter(|v| self.conv.picked.contains(&v.id) && v.blocked.is_none()).cloned().collect();
+    fn open_wizard(&mut self) {
+        let vms: Vec<SourceVm> = self.conv.vms.iter().filter(|v| self.conv.picked.contains(&v.id) && v.blocked.is_none()).cloned().collect();
         if vms.is_empty() {
             return;
         }
-        let key = e.key();
         let pools: Vec<u32> = self.servers.iter().filter(|s| s.data.is_some()).map(|s| s.id).collect();
         let sid = self.selected_pool().filter(|s| pools.contains(s)).or(pools.first().copied());
         let Some(sid) = sid else { return };
-        let mut w = Wizard { key, step: 1, sid, vms: vec![], host: None, sr: String::new(), nets: vec![], keep_macs: true, shutdown: true, start: true, copied: HashSet::new() };
+        let mut w = Wizard { step: 1, sid, vms: vec![], host: None, sr: String::new(), nets: vec![], keep_macs: true, start: true, copied: HashSet::new() };
         self.wizard_for_pool(&mut w, vms);
-        // whether the pool has a Helper VM that copies disks
-        if let Some(s) = self.server(sid) {
-            let (conn, tx, ctx2) = (s.conn.clone(), self.tx.clone(), ctx.clone());
-            std::thread::spawn(move || {
-                let result = conn.helper_vm().ok().flatten().and_then(|t| HelperVm::parse(&t, unix_now()));
-                let _ = tx.send(Msg::Convert(ConvMsg::HelperVm { sid, result }));
-                ctx2.request_repaint();
-            });
-        }
         self.conv.dialog = Some(ConvDialog::Convert(Box::new(w)));
     }
 
@@ -907,8 +510,7 @@ impl App {
         // storage: the pool's default, else the one with the most room
         w.sr = pv.default_sr.clone().filter(|r| pv.srs.iter().any(|x| x.0 == *r)).or_else(|| pv.srs.iter().max_by_key(|x| x.3).map(|x| x.0.clone())).unwrap_or_default();
         w.host = pv.srs.iter().find(|x| x.0 == w.sr).and_then(|x| x.2.clone());
-        // each source network: the pool's of that name, else of that VLAN, else a new VLAN, else
-        // the management card's
+        // each of their networks: the pool's of that name, else the management card's
         let mut nets: Vec<WizNet> = vec![];
         for v in &vms {
             for n in &v.nics {
@@ -918,36 +520,27 @@ impl App {
                             x.users.push(v.name.clone());
                         }
                     }
-                    None => nets.push(WizNet { source: n.network.clone(), vlan: n.vlan, users: vec![v.name.clone()], choice: NetChoice::Existing(String::new()) }),
+                    None => nets.push(WizNet { source: n.network.clone(), users: vec![v.name.clone()], choice: NetChoice::Existing(String::new()) }),
                 }
             }
         }
         let main = pv.nets.iter().find(|x| x.2 == pv.card && x.3 < 0).or(pv.nets.first()).map(|x| x.0.clone()).unwrap_or_default();
         for x in nets.iter_mut() {
             let by_name = pv.nets.iter().find(|n| n.1.eq_ignore_ascii_case(&x.source));
-            let by_vlan = x.vlan.and_then(|v| pv.nets.iter().find(|n| n.3 == v));
-            x.choice = match (by_name, by_vlan, x.vlan) {
-                (Some(n), _, _) => NetChoice::Existing(n.0.clone()),
-                (_, Some(n), _) => NetChoice::Existing(n.0.clone()),
-                (_, _, Some(v)) => NetChoice::New(x.source.clone(), pv.card.clone(), v),
-                _ => NetChoice::Existing(main.clone()),
-            };
+            x.choice = NetChoice::Existing(by_name.map_or(main.clone(), |n| n.0.clone()));
         }
         w.nets = nets;
         let taken: Vec<String> = d.vms.iter().map(|v| v.name.clone()).collect();
-        let windows = |v: &SourceVm| v.family == Family::Windows;
         w.vms = vms
             .into_iter()
             .map(|v| {
                 let template = convert::pick_template(&v, &d.templates).or_else(|| d.templates.iter().find(|t| t.name == OTHER_MEDIA)).map(|t| t.rref.clone()).unwrap_or_default();
-                let user = if windows(&v) { "Administrator" } else { "root" }.to_string();
-                WizVm { name: unique_name(&v.name, &taken), template, user, password: String::new(), vm: v }
+                WizVm { name: unique_name(&v.name, &taken), template, vm: v }
             })
             .collect();
-        w.shutdown = w.vms.iter().any(|v| v.vm.power == Power::On);
     }
 
-    /// The page's dialogs (Add a Source, Convert), over the window when no other dialog is open.
+    /// The page's dialogs (Convert, a message), over the window when no other dialog is open.
     pub(super) fn convert_dialogs(&mut self, ctx: &egui::Context) {
         if !matches!(self.dialog, Dialog::None) {
             return;
@@ -969,7 +562,6 @@ impl App {
                 });
                 open
             }
-            ConvDialog::Source(f) => self.source_form(ctx, f),
             ConvDialog::Convert(w) => self.wizard_ui(ctx, w),
         };
         // (a dialog may have been replaced meanwhile: a message after a failure)
@@ -978,118 +570,16 @@ impl App {
         }
     }
 
-    /// Add a Source: its kind, address, user and password; connects and lists its VMs.
-    fn source_form(&mut self, ctx: &egui::Context, f: &mut SourceForm) -> bool {
-        let pal = self.pal;
-        let mut keep = true;
-        let mut connect = false;
-        let title = if f.again.is_some() { "Its Password" } else { "Add a Source" };
-        dialog_window(ctx, title).show(ctx, |ui| {
-            ui.set_width(520.0);
-            ui.add(egui::Label::new(egui::RichText::new("Where the VMs you want to bring over are. The app only reads from it: it lists the VMs and copies their disks. It changes nothing there, except shutting down the ones you convert, if you ask it to.").color(pal.ink_soft)).wrap());
-            ui.add_space(10.0);
-            let lw = 90.0;
-            ui.add_enabled_ui(!f.busy && f.again.is_none(), |ui| {
-                ui.horizontal(|ui| {
-                    field_label(ui, "Kind:", lw);
-                    let mut k = f.kind;
-                    if crate::isolib::segmented(ui, &pal, &["VMware ESXi or vCenter", "Proxmox"], &mut k, ui.available_width()) {
-                        f.kind = k;
-                        f.user = if k == 1 { "root@pam".into() } else { "root".into() };
-                    }
-                });
-                ui.horizontal(|ui| {
-                    field_label(ui, "Address:", lw);
-                    text_field(ui, &pal, &mut f.address, ui.available_width(), false);
-                });
-                ui.horizontal(|ui| {
-                    field_label(ui, "User:", lw);
-                    text_field(ui, &pal, &mut f.user, ui.available_width(), false);
-                });
-            });
-            ui.horizontal(|ui| {
-                field_label(ui, "Password:", lw);
-                let r = text_field(ui, &pal, &mut f.password, ui.available_width(), true);
-                if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                    connect = true;
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.add_space(lw + ui.spacing().item_spacing.x);
-                tick(ui, &pal, &mut f.remember, "Remember password");
-            });
-            ui.add_space(4.0);
-            let note = if f.kind == 1 {
-                "Proxmox's API lists the VMs, but can't hand their disks out: those are read over SSH (port 22), as root with the same password. A cluster shows the VMs of all its nodes."
-            } else {
-                "A vCenter shows the VMs of all its ESXi servers. The password is kept in your system's keychain."
-            };
-            ui.horizontal(|ui| {
-                ui.add_space(lw + ui.spacing().item_spacing.x);
-                ui.add(egui::Label::new(egui::RichText::new(note).size(12.0).color(pal.ink_faint)).wrap());
-            });
-            if !f.error.is_empty() {
-                ui.add_space(6.0);
-                ui.add(egui::Label::new(egui::RichText::new(f.error.as_str()).color(pal.red)).wrap());
-            }
-            ui.add_space(12.0);
-            dialog_buttons(ui, |ui| {
-                if dialog_button(ui, &pal, "close", "Cancel", Look::Plain, true) || ui.input(|i| i.key_pressed(Key::Escape)) {
-                    keep = false;
-                }
-                let ok = !f.busy && !f.address.trim().is_empty() && !f.password.is_empty();
-                if dialog_button(ui, &pal, "connect", if f.busy { "Connecting…" } else { "Connect" }, Look::Primary, ok) {
-                    connect = true;
-                }
-            });
-        });
-        if connect && !f.busy && !f.address.trim().is_empty() && !f.password.is_empty() {
-            let conf = SourceConf { kind: f.kind(), address: f.address.trim().to_string(), user: f.user.trim().to_string() };
-            let key = conf.key();
-            let source = make_source(&conf, &f.password);
-            match self.conv.sources.iter().position(|e| e.key() == key) {
-                Some(i) => {
-                    self.conv.sources[i].source = Some(source);
-                    self.conv.sources[i].conf = conf.clone();
-                    self.conv.current = i;
-                }
-                None => {
-                    // (before the files card, which stays last)
-                    let at = self.conv.sources.iter().position(|e| e.conf.kind == Kind::Files).unwrap_or(self.conv.sources.len());
-                    self.conv.sources.insert(at, SourceEntry { conf: conf.clone(), source: Some(source), files: None, state: SrcState::Connecting, about: String::new(), vms: vec![] });
-                    self.conv.current = at;
-                }
-            }
-            self.conv.picked.clear();
-            self.save_sources();
-            if f.remember {
-                let (host, user, pw) = (conf.keychain_host(), conf.user.clone(), f.password.clone());
-                std::thread::spawn(move || {
-                    let _ = crate::secrets::save(&host, &user, &pw);
-                });
-            }
-            f.busy = true;
-            f.error.clear();
-            let i = self.conv.current;
-            self.convert_list(i, ctx);
-        }
-        keep
-    }
-
     /// The Convert dialog: step 1 (where, networks, each VM), step 2 (preparation, then go).
     fn wizard_ui(&mut self, ctx: &egui::Context, w: &mut Wizard) -> bool {
         let pal = self.pal;
         let Some(pool) = self.server(w.sid).and_then(|s| s.data.as_ref()).map(PoolView::of) else { return false };
         let pools: Vec<(u32, String)> = self.servers.iter().filter(|s| s.data.is_some()).map(|s| (s.id, s.name())).collect();
-        let Some(src) = self.conv.sources.iter().find(|e| e.key() == w.key) else { return false };
-        let (from, kind, runs, files, source) = (src.conf.address.clone(), src.kind_word(), src.runs_in_vms(), src.conf.kind == Kind::Files, src.source.clone());
-        let helper = self.conv.helper_vm.get(&w.sid).cloned().flatten().filter(|h| h.copies && h.fresh);
         let mut keep = true;
         let mut go = false;
-        let mut run_prep: Option<usize> = None;
         let mut mark: Option<String> = None;
         let mut new_pool: Option<u32> = None;
-        let title = format!("Convert {} from {}", if w.vms.len() == 1 { "1 VM".to_string() } else { format!("{} VMs", w.vms.len()) }, from);
+        let title = format!("Convert {} from disk files", if w.vms.len() == 1 { "1 VM".to_string() } else { format!("{} VMs", w.vms.len()) });
         let max_h = ctx.screen_rect().height() - 120.0;
         dialog_window(ctx, &title).show(ctx, |ui| {
             ui.set_width(720.0f32.min(ctx.screen_rect().width() - 60.0));
@@ -1119,7 +609,7 @@ impl App {
                 if w.step == 1 {
                     self.wizard_where(ui, w, &pool, &pools, &mut new_pool);
                 } else {
-                    wizard_prepare(ui, &pal, w, &self.conv, runs, files, kind, &helper, &mut run_prep, &mut mark);
+                    wizard_prepare(ui, &pal, w, &self.conv, &mut mark);
                 }
             });
             ui.add_space(10.0);
@@ -1142,11 +632,6 @@ impl App {
                     if dialog_button(ui, &pal, "back", "Back", Look::Plain, true) {
                         w.step = 1;
                     }
-                    let unprepared: Vec<&str> = w.vms.iter().filter(|v| v.vm.family != Family::Other && !self.is_prepared(&w.key, &v.vm.id) && !files).map(|v| v.name.as_str()).collect();
-                    if !unprepared.is_empty() {
-                        let t = if unprepared.len() == 1 { format!("{} isn't prepared: it may not start", unprepared[0]) } else { format!("{} aren't prepared: they may not start", unprepared.len()) };
-                        ui.label(egui::RichText::new(t).size(12.5).color(pal.orange));
-                    }
                 }
             });
         });
@@ -1156,26 +641,11 @@ impl App {
             self.wizard_for_pool(w, vms);
         }
         if let Some(m) = mark {
-            let key = w.key.clone();
-            self.mark_prepared(&key, &m);
-        }
-        if let (Some(i), Some(src)) = (run_prep, source.clone()) {
-            let v = &w.vms[i];
-            let k = (w.key.clone(), v.vm.id.clone());
-            self.conv.preparing.insert(k, None);
-            let (vm, login) = (v.vm.clone(), (v.user.clone(), v.password.clone()));
-            let (key, tx, ctx2) = (w.key.clone(), self.tx.clone(), ctx.clone());
-            std::thread::spawn(move || {
-                let result = src.prepare(&vm, Some((&login.0, &login.1)));
-                let _ = tx.send(Msg::Convert(ConvMsg::Prepared { key, vm: vm.id.clone(), result }));
-                ctx2.request_repaint();
-            });
+            self.mark_prepared(&m);
         }
         if go {
-            if let Some(src) = source {
-                self.start_conversion(w, src, &from, kind, helper.is_some(), &pool, ctx);
-                return false;
-            }
+            self.start_conversion(w, &pool, ctx);
+            return false;
         }
         keep
     }
@@ -1293,10 +763,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
                             ui.set_width(200.0);
-                            let name = match x.vlan {
-                                Some(v) => format!("{}  ·  VLAN {}", if x.source.is_empty() { "(no network)" } else { &x.source }, v),
-                                None => if x.source.is_empty() { "(no network)".to_string() } else { x.source.clone() },
-                            };
+                            let name = if x.source.is_empty() { "(no network)" } else { x.source.as_str() };
                             ui.label(egui::RichText::new(name).color(pal.ink));
                             ui.label(egui::RichText::new(x.users.join(", ")).size(11.5).color(pal.ink_soft));
                         });
@@ -1304,20 +771,12 @@ impl App {
                         ui.painter().arrow(r.left_center() + vec2(2.0, 0.0), vec2(16.0, 0.0), Stroke::new(1.5_f32, pal.grey));
                         let shown = match &x.choice {
                             NetChoice::Existing(r) => pool.nets.iter().find(|n| n.0 == *r).map(|n| net_label(n)).unwrap_or_else(|| "Choose…".into()),
-                            NetChoice::New(name, card, v) => format!("New network “{}”  ·  VLAN {} on {}", name, v, card),
                             NetChoice::Without => "No network card (add one later)".into(),
                         };
                         combo(&format!("conv-net-{}", k), shown, ui.available_width() - 8.0).show_ui(ui, |ui| {
                             for n in &pool.nets {
                                 if ui.selectable_label(x.choice == NetChoice::Existing(n.0.clone()), net_label(n)).clicked() {
                                     x.choice = NetChoice::Existing(n.0.clone());
-                                }
-                            }
-                            if let Some(v) = x.vlan {
-                                let name = if x.source.is_empty() { format!("VLAN {}", v) } else { x.source.clone() };
-                                let new = NetChoice::New(name.clone(), pool.card.clone(), v);
-                                if ui.selectable_label(x.choice == new, format!("New network “{}”  ·  VLAN {} on {}", name, v, pool.card)).clicked() {
-                                    x.choice = new;
                                 }
                             }
                             ui.separator();
@@ -1332,11 +791,6 @@ impl App {
                 tick(ui, &pal, &mut w.keep_macs, "Keep their MAC addresses");
                 ui.label(egui::RichText::new("·  the same addresses from DHCP, and licences tied to a card").size(12.0).color(pal.ink_soft));
             });
-            for x in &w.nets {
-                if let NetChoice::New(name, card, v) = &x.choice {
-                    ui.label(egui::RichText::new(format!("The pool has nothing on VLAN {}: the app makes “{}” on {} first, on every server.", v, name, card)).size(12.0).color(pal.ink_soft));
-                }
-            }
             if w.nets.iter().any(|x| x.choice == NetChoice::Without) {
                 ui.label(egui::RichText::new("A card left out isn't made: the VM starts without it. Add one later in its Overview, under Networking.").size(12.0).color(pal.ink_soft));
             }
@@ -1365,12 +819,11 @@ impl App {
                 ui.label(egui::RichText::new(n.as_str()).size(12.0).color(pal.orange));
             }
         }
-        ui.label(egui::RichText::new("The template gives XenServer the right settings for the VM's system; it's picked from what the source says it runs. Its CPUs, memory, boot mode (UEFI or BIOS) and the order of its disks stay as they were.").size(12.0).color(pal.ink_soft));
+        ui.label(egui::RichText::new("The template gives XenServer the right settings for the VM's system; it's picked from what the file says it runs. Its CPUs, memory, boot mode (UEFI or BIOS) and the order of its disks stay as they were.").size(12.0).color(pal.ink_soft));
     }
 
     /// Makes the jobs and starts them (one after another, in the background), and shows them.
-    #[allow(clippy::too_many_arguments)]
-    fn start_conversion(&mut self, w: &Wizard, source: Arc<dyn Source>, from: &str, kind: &str, helper: bool, pool: &PoolView, ctx: &egui::Context) {
+    fn start_conversion(&mut self, w: &Wizard, pool: &PoolView, ctx: &egui::Context) {
         let Some(s) = self.server(w.sid) else { return };
         let (conn, server) = (s.conn.clone(), s.name());
         let sr_host = pool.srs.iter().find(|x| x.0 == w.sr).and_then(|x| x.2.clone());
@@ -1392,34 +845,25 @@ impl App {
         let nets: Vec<NetPlan> = w
             .nets
             .iter()
-            .filter_map(|x| {
-                let to = match &x.choice {
-                    NetChoice::Existing(r) => NetTo::Existing(r.clone()),
-                    NetChoice::New(name, card, v) => NetTo::New(NewNetwork { name: name.clone(), description: format!("Made for VMs converted from {}", from), mtu: 1500, vlan: Some((card.clone(), *v)) }),
-                    NetChoice::Without => return None,
-                };
-                Some(NetPlan { source: x.source.clone(), to })
+            .filter_map(|x| match &x.choice {
+                NetChoice::Existing(r) => Some(NetPlan { source: x.source.clone(), to: r.clone() }),
+                NetChoice::Without => None,
             })
             .collect();
         let plan = Plan {
-            source,
-            from: from.into(),
-            kind: kind.into(),
             host: w.host.clone(),
             address,
             sr: w.sr.clone(),
             nets,
             keep_macs: w.keep_macs,
-            shutdown: w.shutdown,
             start: w.start,
-            helper,
             vms: w.vms.iter().map(|v| VmPlan { vm: v.vm.clone(), name: v.name.trim().to_string(), template: v.template.clone() }).collect(),
             names,
         };
         let to = format!("{}{}", pool.srs.iter().find(|x| x.0 == w.sr).map(|x| x.1.clone()).unwrap_or_default(), w.host.as_ref().and_then(|h| pool.hosts.iter().find(|x| x.0 == *h)).map(|x| format!(" on {}", x.1)).unwrap_or_default());
         let mut jobs = vec![];
         for vp in &plan.vms {
-            let text = format!("Converting '{}' from {}", vp.vm.name, from);
+            let text = format!("Converting '{}' from disk files", vp.vm.name);
             let log = self.add_log(w.sid, &server, None, &vp.name, &text, "In progress");
             self.if_closed(log, "The copy stops, and the VM half made on the pool is left there: delete it.".into());
             let prog = self.progress(log);
@@ -1427,7 +871,6 @@ impl App {
             let job = Arc::new(Job::new(self.conv.next_job, &plan, vp, &to, log, prog));
             let mut one = plan.clone();
             one.vms = vec![vp.clone()];
-            // (its networks are made by then)
             self.conv.plans.insert(job.id, (w.sid, one));
             jobs.push(job);
         }
@@ -1444,29 +887,18 @@ impl App {
         });
     }
 
-    /// Try Again: the same VM's conversion as a new job (its source looked at again first).
+    /// Try Again: the same VM's conversion as a new job (as its file was last read).
     fn retry_job(&mut self, id: u64, ctx: &egui::Context) {
         let Some((sid, mut plan)) = self.conv.plans.get(&id).cloned() else { return };
         let Some(s) = self.server(sid) else { return };
         let (conn, server) = (s.conn.clone(), s.name());
-        // the networks it made the first time are there now
-        if let Some(d) = s.data.as_ref() {
-            for n in plan.nets.iter_mut() {
-                if let NetTo::New(nw) = &n.to {
-                    if let Some(x) = d.networks.iter().find(|x| x.name == nw.name) {
-                        n.to = NetTo::Existing(x.rref.clone());
-                    }
-                }
-            }
-        }
         let Some(vp) = plan.vms.first().cloned() else { return };
-        // its state now at the source
-        let fresh = self.conv.sources.iter().find(|e| e.conf.address == plan.from).and_then(|e| e.vms.iter().find(|v| v.id == vp.vm.id).cloned());
+        let fresh = self.conv.vms.iter().find(|v| v.id == vp.vm.id).cloned();
         if let Some(v) = fresh {
             plan.vms[0].vm = v;
         }
         let to = self.conv.jobs.iter().find(|j| j.id == id).map(|j| j.to.clone()).unwrap_or_default();
-        let log = self.add_log(sid, &server, None, &vp.name, &format!("Converting '{}' from {} (again)", vp.vm.name, plan.from), "In progress");
+        let log = self.add_log(sid, &server, None, &vp.name, &format!("Converting '{}' from disk files (again)", vp.vm.name), "In progress");
         self.if_closed(log, "The copy stops, and the VM half made on the pool is left there: delete it.".into());
         let prog = self.progress(log);
         self.conv.next_job += 1;
@@ -1499,7 +931,6 @@ impl App {
         let going = states.iter().filter(|s| s.1.outcome.is_none()).count();
         let done = states.iter().filter(|s| matches!(s.1.outcome, Some(Ok(_)))).count();
         let failed = states.len() - going - done;
-        let through_here = states.iter().any(|s| s.1.outcome.is_none() && !s.1.via_helper);
         let mut retry: Option<u64> = None;
         egui::ScrollArea::vertical().id_salt("conversions").auto_shrink([false; 2]).show(ui, |ui| {
             ui.set_max_width(ui.available_width().min(1000.0));
@@ -1516,7 +947,7 @@ impl App {
             }
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(parts.join(" · ")).color(pal.ink));
-                if through_here {
+                if going > 0 {
                     ui.label(egui::RichText::new("The disks pass through this computer: keep it on and on the network until they're done.").size(12.5).color(pal.ink_soft));
                 }
             });
@@ -1549,7 +980,7 @@ impl App {
                             (Some(_), Some(e)) => format!("  ·  ended {} ago", fmt_took(e.elapsed())),
                             _ => String::new(),
                         };
-                        ui.label(egui::RichText::new(format!("{} → {}{}", job.from, job.to, when)).size(12.5).color(pal.ink_soft));
+                        ui.label(egui::RichText::new(format!("Disk files → {}{}", job.to, when)).size(12.5).color(pal.ink_soft));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             match &st.outcome {
@@ -1612,8 +1043,7 @@ impl App {
                                 let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
                                 progress_bar(ui.painter(), r, frac, pal.accent, &pal);
                                 ui.horizontal(|ui| {
-                                    let via = if st.via_helper { "  ·  by the Helper VM, straight from the source" } else { "" };
-                                    ui.label(egui::RichText::new(format!("{} of {}{}", fmt_bytes(st.sent as i64), fmt_bytes(st.total as i64), via)).size(12.0).color(pal.ink_soft));
+                                    ui.label(egui::RichText::new(format!("{} of {}", fmt_bytes(st.sent as i64), fmt_bytes(st.total as i64))).size(12.0).color(pal.ink_soft));
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         if let Some(rate) = job.rate() {
                                             let left = ((st.total - st.sent.min(st.total)) as f64 / rate.max(1.0)) as u64;
@@ -1643,11 +1073,10 @@ impl App {
     }
 }
 
-/// Step 2: each VM's preparation (run in it, or the command to paste), then what happens before
-/// and after; how much is copied, and by what.
-#[allow(clippy::too_many_arguments)]
-fn wizard_prepare(ui: &mut Ui, pal: &Pal, w: &mut Wizard, conv: &ConvView, runs: bool, files: bool, kind: &str, helper: &Option<HelperVm>, run_prep: &mut Option<usize>, mark: &mut Option<String>) {
-    ui.label(egui::RichText::new(if files { "PREPARE EACH ONE" } else { "PREPARE EACH ONE  ·  WHILE IT STILL RUNS ON ITS SOURCE" }).size(11.0).color(pal.ink_faint));
+/// Step 2: each VM's preparation (the command to run in it before its export), then what happens
+/// after; and how much is copied.
+fn wizard_prepare(ui: &mut Ui, pal: &Pal, w: &mut Wizard, conv: &ConvView, mark: &mut Option<String>) {
+    ui.label(egui::RichText::new("PREPARE EACH ONE").size(11.0).color(pal.ink_faint));
     ui.add(
         egui::Label::new(
             egui::RichText::new("So it starts on XenServer. Windows needs the disk drivers XenServer shows it turned on, or it stops at a blue screen (0x7B). Linux needs Xen's drivers in its boot image, and its cards keep their names so its network settings still fit.")
@@ -1656,67 +1085,27 @@ fn wizard_prepare(ui: &mut Ui, pal: &Pal, w: &mut Wizard, conv: &ConvView, runs:
         )
         .wrap(),
     );
-    if files {
-        ui.add(egui::Label::new(egui::RichText::new("A file can't be prepared any more: the command is run in the VM on its old hypervisor, before it's exported. If it wasn't, it may not start; export it again after running it.").size(12.5).color(pal.orange)).wrap());
-    }
+    ui.add(egui::Label::new(egui::RichText::new("A file can't be prepared any more: the command is run in the VM on its old hypervisor, before it's exported. If it wasn't, it may not start; export it again after running it.").size(12.5).color(pal.orange)).wrap());
     let ctx = ui.ctx().clone();
-    for (i, v) in w.vms.iter_mut().enumerate() {
-        let k = (w.key.clone(), v.vm.id.clone());
-        let prepared = conv.prepared.iter().any(|(s, id, _)| *s == w.key && *id == v.vm.id);
-        let state = conv.preparing.get(&k);
+    for v in &w.vms {
+        let prepared = conv.is_prepared(&v.vm.id);
         egui::Frame::none().stroke(Stroke::new(1.0_f32, pal.border)).rounding(Rounding::same(8.0)).inner_margin(egui::Margin::symmetric(10.0, 8.0)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(v.name.as_str()).strong().color(pal.ink));
-                let what = convert::os_name(&v.vm.os);
-                let tools = match (v.vm.agent, kind) {
-                    (true, "VMware") => " · VMware Tools running",
-                    (true, _) => " · its guest agent answers",
-                    _ => "",
-                };
-                ui.label(egui::RichText::new(format!("{}{}", what, tools)).size(12.0).color(pal.ink_soft));
+                ui.label(egui::RichText::new(convert::os_name(&v.vm.os)).size(12.0).color(pal.ink_soft));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (text, col) = match (v.vm.family, prepared, state) {
-                        (Family::Other, _, _) => ("Nothing to prepare".to_string(), pal.ink_faint),
-                        (_, true, _) => ("Prepared".to_string(), pal.green),
-                        (_, _, Some(None)) => ("Preparing…".to_string(), pal.accent),
-                        (_, _, Some(Some(_))) => ("Preparing failed".to_string(), pal.red),
-                        _ if files => ("Not known".to_string(), pal.ink_soft),
-                        _ => ("Not prepared yet".to_string(), pal.orange),
+                    let (text, col) = match (v.vm.family, prepared) {
+                        (Family::Other, _) => ("Nothing to prepare", pal.ink_faint),
+                        (_, true) => ("Prepared", pal.green),
+                        _ => ("Not known", pal.ink_soft),
                     };
                     ui.label(egui::RichText::new(text).size(12.5).color(col));
                 });
             });
-            if v.vm.family == Family::Other {
+            if v.vm.family == Family::Other || prepared {
                 return;
             }
-            if let Some(Some(why)) = state {
-                ui.add(egui::Label::new(egui::RichText::new(why.as_str()).size(12.5).color(pal.red)).wrap());
-            }
-            if let Some(notes) = conv.prep_notes.get(&k) {
-                for n in notes {
-                    ui.add(egui::Label::new(egui::RichText::new(format!("Note: {}", n)).size(12.5).color(pal.orange)).wrap());
-                }
-            }
-            if prepared {
-                return;
-            }
-            // run it there
-            if runs && !files && v.vm.agent {
-                ui.horizontal(|ui| {
-                    if kind == "VMware" {
-                        ui.label(egui::RichText::new(if v.vm.family == Family::Windows { "Windows administrator:" } else { "Its root account:" }).size(12.5));
-                        text_field(ui, pal, &mut v.user, 140.0, false);
-                        text_field(ui, pal, &mut v.password, 130.0, true);
-                    }
-                    let busy = matches!(state, Some(None));
-                    let ok = !busy && (kind != "VMware" || (!v.user.is_empty() && !v.password.is_empty()));
-                    if dialog_button(ui, pal, "start", if busy { "Running…" } else { "Run it for me" }, Look::Primary, ok) {
-                        *run_prep = Some(i);
-                    }
-                });
-            }
-            // or paste it
             let cmd = if v.vm.family == Family::Windows { convert::prep::windows_command() } else { convert::prep::linux_command() };
             egui::Frame::none().fill(pal.rail).stroke(Stroke::new(1.0_f32, pal.border)).rounding(Rounding::same(6.0)).inner_margin(egui::Margin::symmetric(8.0, 5.0)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1742,26 +1131,16 @@ fn wizard_prepare(ui: &mut Ui, pal: &Pal, w: &mut Wizard, conv: &ConvView, runs:
                     });
                 });
             });
-            let how = match (v.vm.family, runs && !files && v.vm.agent, kind) {
-                (Family::Windows, true, "VMware") => "“Run it for me” goes through VMware Tools, with that Windows account. Or paste it in an administrator Command Prompt or PowerShell.",
-                (Family::Windows, true, _) => "“Run it for me” goes through its guest agent. Or paste it in an administrator Command Prompt or PowerShell.",
-                (Family::Windows, false, _) => "Paste it in an administrator Command Prompt or PowerShell in the VM.",
-                (_, true, "VMware") => "“Run it for me” goes through VMware Tools, as root. Or paste it in a terminal in the VM (it asks for sudo).",
-                (_, true, _) => "“Run it for me” goes through its guest agent. Or paste it in a terminal in the VM (it asks for sudo).",
+            let how = match v.vm.family {
+                Family::Windows => "Paste it in an administrator Command Prompt or PowerShell in the VM.",
                 _ => "Paste it in a terminal in the VM (it asks for sudo).",
             };
             ui.label(egui::RichText::new(how).size(12.0).color(pal.ink_faint));
         });
     }
-    // before and after
+    // after
     ui.add_space(4.0);
     ui.label(egui::RichText::new("THEN").size(11.0).color(pal.ink_faint));
-    if w.vms.iter().any(|v| v.vm.power == Power::On) {
-        ui.horizontal(|ui| {
-            tick(ui, pal, &mut w.shutdown, format!("Shut them down on {} first", kind));
-            ui.label(egui::RichText::new("·  cleanly, through their guest tools; a disk is only copied while its VM is off").size(12.0).color(pal.ink_soft));
-        });
-    }
     tick(ui, pal, &mut w.start, "Start each one when it's done");
     let written: u64 = w.vms.iter().map(|v| v.vm.written()).sum();
     let mins = (written / (110 << 20)).div_ceil(60);
@@ -1770,14 +1149,7 @@ fn wizard_prepare(ui: &mut Ui, pal: &Pal, w: &mut Wizard, conv: &ConvView, runs:
         2..=89 => format!("{} minutes", mins),
         _ => format!("{:.1} hours", mins as f64 / 60.0),
     };
-    let mut text = format!("{} to copy: about {} at 1 Gbit/s. ", fmt_bytes(written as i64), about);
-    match helper {
-        Some(h) if !files => text.push_str(&format!("The pool's Helper VM ({}) copies the disks it can read itself straight from the source; the others pass through this computer. ", h.machine)),
-        _ => text.push_str("The disks pass through this computer. "),
-    }
-    if !files {
-        text.push_str(&format!("The originals stay on {}, off; delete them there once the new ones work.", kind));
-    }
+    let text = format!("{} to copy: about {} at 1 Gbit/s. The disks pass through this computer.", fmt_bytes(written as i64), about);
     egui::Frame::none().fill(pal.hover).rounding(Rounding::same(8.0)).inner_margin(egui::Margin::symmetric(10.0, 8.0)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.add(egui::Label::new(egui::RichText::new(text).size(12.5).color(pal.ink)).wrap());
@@ -1828,12 +1200,4 @@ fn legend(ui: &mut Ui, pal: &Pal, col: Color32, text: &str) {
 /// Whether `text` is cut short at width `w`.
 fn g_elided(text: &str, w: f32, p: &egui::Painter) -> bool {
     p.layout_no_wrap(text.to_string(), FontId::proportional(13.0), Color32::WHITE).size().x > w
-}
-
-/// A source's connection, from what's remembered and its password.
-fn make_source(conf: &SourceConf, password: &str) -> Arc<dyn Source> {
-    match conf.kind {
-        Kind::Proxmox => Arc::new(convert::proxmox::Proxmox::new(&conf.address, &conf.user, password)),
-        _ => Arc::new(convert::vmware::Vmware::new(&conf.address, &conf.user, password)),
-    }
 }
