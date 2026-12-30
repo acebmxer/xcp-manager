@@ -180,189 +180,6 @@ def serve(handler, context=None):
     return srv, srv.server_address[1]
 
 
-class Source(http.server.BaseHTTPRequestHandler):
-    """An ESXi datastore's flat file, behind basic auth (root:secret)."""
-
-    data = bytes(range(256)) * 4096
-
-    def do_GET(self):
-        if self.headers.get("Authorization") != "Basic cm9vdDpzZWNyZXQ=":
-            self.send_response(401)
-            self.end_headers()
-            return
-        self.send_response(200)
-        self.send_header("Content-Length", str(len(Source.data)))
-        self.end_headers()
-        self.wfile.write(Source.data)
-
-    def log_message(self, *a):
-        pass
-
-
-def tls_source(handler=None):
-    """A source over HTTPS: (server, port, the sources that approve it)."""
-    key, crt, fp = make_cert(TMP)
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.load_cert_chain(crt, key)
-    srv, port = serve(handler or Source, ctx)
-    return srv, port, {"https:127.0.0.1:%d" % port: {"fingerprint": fp}}
-
-
-SSH_SOURCES = {"ssh:pve.lan:22": {"keys": ["pve.lan ssh-ed25519 AAAATEST"]}}
-
-
-class Copies(unittest.TestCase):
-    """The disk copies xcp-manager hands over (VM Conversion)."""
-
-    def test_an_http_source(self):
-        srv, port, sources = tls_source()
-        try:
-            job = {"kind": "http", "url": "https://127.0.0.1:%d/folder/dc01/dc01-flat.vmdk?dcPath=ha-datacenter&dsName=datastore1" % port, "user": "root", "size": len(Source.data)}
-            src, size, end = h.open_source(job, "secret", sources)
-            self.assertEqual(size, len(Source.data))
-            self.assertEqual(src.read(size), Source.data)
-            end()
-            with self.assertRaises(h.PoolError) as e:
-                h.open_source(job, "wrong", sources)
-            self.assertIn("401", str(e.exception))
-            with self.assertRaises(h.PoolError) as e:
-                h.open_source(dict(job, size=5), "secret", sources)
-            self.assertIn("for a disk of 5", str(e.exception))
-        finally:
-            srv.shutdown()
-
-    def test_an_ssh_source(self):
-        # a pretend ssh: it asks SSH_ASKPASS for the password, as the real one does, then runs
-        # the command here
-        bin_dir = os.path.join(TMP, "bin")
-        os.makedirs(bin_dir, exist_ok=True)
-        fake = os.path.join(bin_dir, "ssh")
-        with open(fake, "w") as f:
-            f.write('#!/bin/sh\n[ "$("$SSH_ASKPASS")" = secret ] || { echo "root@pve: Permission denied (password)." >&2; exit 255; }\nfor last; do :; done\nexec sh -c "$last"\n')
-        os.chmod(fake, 0o755)
-        old = os.environ["PATH"]
-        os.environ["PATH"] = bin_dir + os.pathsep + old
-        try:
-            job = {"kind": "ssh", "host": "pve.lan", "port": 22, "user": "root", "command": "printf '5\\nhello'", "size": 5}
-            src, size, end = h.open_source(job, "secret", SSH_SOURCES)
-            self.assertEqual((size, src.read(5)), (5, b"hello"))
-            end()
-            with self.assertRaises(h.PoolError) as e:
-                h.open_source(job, "wrong", SSH_SOURCES)
-            self.assertIn("Permission denied", str(e.exception))
-        finally:
-            os.environ["PATH"] = old
-
-    @staticmethod
-    def pretend_pool(tasks, secrets):
-        """XenAPI's task and secret calls on these tasks (ref: record) and secrets (uuid: other_config)."""
-        def add(ref, k, v):
-            if k in tasks[ref]["other_config"]:
-                raise Exception("MAP_DUPLICATE_KEY")
-            tasks[ref]["other_config"][k] = v
-
-        def by_uuid(u):
-            if u not in secrets:
-                raise Exception("UUID_INVALID")
-            return "OpaqueRef:" + u
-
-        x = NS()
-        x.task = NS()
-        x.task.get_all_records = lambda: tasks
-        x.task.add_to_other_config = add
-        x.task.get_uuid = lambda ref: tasks[ref]["uuid"]
-        x.secret = NS()
-        x.secret.get_by_uuid = by_uuid
-        x.secret.get_other_config = lambda ref: secrets[ref[len("OpaqueRef:"):]]
-        return x
-
-    @staticmethod
-    def asked(task_uuid, job):
-        """A task as xcp-manager makes it: its job, and the job's secret naming the task and
-        holding the job word for word."""
-        text = json.dumps(job)
-        return {"uuid": task_uuid, "status": "pending", "other_config": {"svm-copy": text}}, {"svm-copy-task": task_uuid, "svm-copy": text}
-
-    JOB = {"v": 2, "kind": "ssh", "host": "pve.lan", "port": 22, "user": "root", "command": "cat /dev/x", "size": 5, "vdi": "vdi-1", "secret": "s-1", "address": "", "format": "raw"}
-
-    def test_each_copy_is_claimed_once(self):
-        t1, s1 = self.asked("t-1", self.JOB)
-        tasks = {
-            "T1": t1,
-            "T2": {"uuid": "t-2", "status": "pending", "other_config": {"svm-copy": "{}", "svm-copy-claimed": "other"}},
-            "T3": {"uuid": "t-3", "status": "success", "other_config": {"svm-copy": "{}"}},
-            "T4": {"uuid": "t-4", "status": "pending", "other_config": {}},
-        }
-        x = self.pretend_pool(tasks, {"s-1": s1})
-        got = h.claim_copies(x, "svm-helper", {})
-        self.assertEqual(got, [("T1", self.JOB)])
-        self.assertEqual(tasks["T1"]["other_config"]["svm-copy-claimed"], "svm-helper")
-        self.assertEqual(h.claim_copies(x, "another", {}), [])
-
-    def test_a_copy_the_app_didnt_ask_for_is_left_alone(self):
-        # anyone logged in to the pool can make a task with a job in it, but not the secret that
-        # proves the app asked for it
-        own, own_secret = self.asked("t-1", self.JOB)
-        evil = dict(self.JOB, vdi="the-domain-controller", url="https://evil.example/disk.raw", kind="http", secret="s-1")
-        tasks = {
-            # no secret at all
-            "A": {"uuid": "t-a", "status": "pending", "other_config": {"svm-copy": json.dumps(dict(self.JOB, secret="s-none"))}},
-            # the app's real secret, but for another task
-            "B": {"uuid": "t-b", "status": "pending", "other_config": {"svm-copy": json.dumps(evil)}},
-            # the app's task, its job changed after the app wrote it
-            "C": own,
-        }
-        tasks["C"]["other_config"]["svm-copy"] = json.dumps(dict(self.JOB, vdi="the-domain-controller"))
-        x = self.pretend_pool(tasks, {"s-1": own_secret})
-        refused = set()
-        self.assertEqual(h.claim_copies(x, "svm-helper", {}, refused), [])
-        self.assertEqual(refused, {"A", "B", "C"})
-        self.assertTrue(all("svm-copy-claimed" not in t["other_config"] for t in tasks.values()), "none claimed")
-
-    def test_a_job_that_isnt_one_is_left_alone(self):
-        bad = [
-            dict(self.JOB, host="-oKnownHostsCommand=/bin/sh -c id"),  # an ssh option, not a server
-            dict(self.JOB, host="pve.lan; reboot"),
-            dict(self.JOB, user="-oProxyCommand=x"),
-            dict(self.JOB, port="22 -oX=y"),
-            dict(self.JOB, kind="http", url="http://esxi.lan/folder/x-flat.vmdk"),  # not https
-            dict(self.JOB, kind="file"),
-            dict(self.JOB, vdi=""),
-        ]
-        for job in bad:
-            self.assertIsNotNone(h.job_problem(job), job)
-        self.assertIsNone(h.job_problem(self.JOB))
-        self.assertIsNone(h.job_problem(dict(self.JOB, host="[fe80::1%eth0]")))
-        self.assertIsNone(h.job_problem({"kind": "http", "url": "https://esxi.lan/folder/a-flat.vmdk?dcPath=ha-datacenter&dsName=ds1", "user": "root", "size": 1, "vdi": "v", "secret": "s"}))
-        # even with the app's proof (a pool operator could write one)
-        for i, job in enumerate(bad):
-            t, sec = self.asked("t-%d" % i, dict(job, secret="s-%d" % i))
-            x = self.pretend_pool({"T": t}, {"s-%d" % i: sec})
-            self.assertEqual(h.claim_copies(x, "svm-helper", {}), [], job)
-
-    def test_ssh_never_takes_the_address_for_an_option(self):
-        # what open_source runs: the address after "--"
-        bin_dir = os.path.join(TMP, "bin-args")
-        os.makedirs(bin_dir, exist_ok=True)
-        fake = os.path.join(bin_dir, "ssh")
-        said = os.path.join(TMP, "ssh-args")
-        with open(fake, "w") as f:
-            f.write('#!/bin/sh\nprintf "%%s\\n" "$@" > %s\necho 0\n' % said)
-        os.chmod(fake, 0o755)
-        old = os.environ["PATH"]
-        os.environ["PATH"] = bin_dir + os.pathsep + old
-        try:
-            src, size, end = h.open_source(dict(self.JOB, size=0), "secret", SSH_SOURCES)
-            end()
-        finally:
-            os.environ["PATH"] = old
-        with open(said) as f:
-            args = f.read().splitlines()
-        self.assertEqual(args[-3:], ["--", "pve.lan", "cat /dev/x"])
-        self.assertIn("StrictHostKeyChecking=yes", args)
-        self.assertNotIn("StrictHostKeyChecking=accept-new", args)
-
-
 class Logic(unittest.TestCase):
     def test_last_expected_on_the_pool_clock(self):
         # a daily run at 19:45 on a pool 3 hours behind UTC is due at 22:45 UTC
@@ -856,7 +673,6 @@ class FakeXapi:
     """Answers XAPI's XML-RPC (as a coordinator, or a member that sends you to it) and GET /export."""
 
     def __init__(self, coordinator=None, export_ok=True):
-        self.imported = {}
         self.coordinator = coordinator
         self.address = ""
         self.snapshots = 0
@@ -945,15 +761,6 @@ class FakeXapi:
                 self.end_headers()
                 self.wfile.write(b"XVA" * 100000)
 
-            def do_PUT(self):
-                q = dict(p.split("=", 1) for p in self.path.split("?", 1)[1].split("&"))
-                assert q["session_id"] == "OpaqueRef%3Asession"
-                body = self.rfile.read(int(self.headers["Content-Length"]))
-                api.imported[urllib.parse.unquote(q["vdi"])] = body
-                api.tasks[urllib.parse.unquote(q["task_id"])] = "success"
-                self.send_response(200)
-                self.end_headers()
-
             def log_message(self, *a):
                 pass
 
@@ -1025,21 +832,6 @@ class Connection(unittest.TestCase):
         self.assertEqual(conf["pool"], {"hosts": [self.caddr], "user": "root", "pins": [self.fp]})
         self.assertEqual(sec["pool_password"], "secret")
         self.assertEqual(name, "home")
-
-    def test_a_disk_copy_goes_into_its_vdi(self):
-        srv, port, sources = tls_source()
-        h.save_config(h.merged(h.load_config(), {"sources": sources}))
-        try:
-            p = h.Pool(self.conf(self.caddr), {"pool_password": "secret"}).connect()
-            task = p.x.task.create("Write a converted disk", "dc01 disk")
-            job = {"kind": "http", "url": "https://127.0.0.1:%d/folder/x-flat.vmdk" % port, "user": "root", "size": len(Source.data), "vdi": "u-vdi1", "format": "raw"}
-            self.assertEqual(h.copy_disk(p, task, job, "secret"), len(Source.data))
-            self.assertEqual(self.coord_api.imported["OpaqueRef:vdi1"], Source.data)
-            self.assertEqual(p.x.task.get_status(task), "success")
-            p.close()
-        finally:
-            srv.shutdown()
-            os.remove(h.CONFIG)
 
 
 # A pretend 'claude setup-token': its screen as Claude Code draws it (words placed by cursor
@@ -1280,51 +1072,19 @@ class Kept(unittest.TestCase):
         self.assertEqual(fp.other_config["svm-helper"], "old")
 
 
-class Sources(unittest.TestCase):
-    """Issue 4 and the redirect: the password goes only to an approved server."""
-
-    def job(self, port):
-        return {"kind": "http", "url": "https://127.0.0.1:%d/folder/a-flat.vmdk" % port, "user": "root", "size": 0}
-
-    def handler(self, seen, redirect=None):
-        class H(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                seen.append(self.headers.get("Authorization"))
-                self.send_response(302 if redirect else 200)
-                if redirect:
-                    self.send_header("Location", redirect)
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-
-            def log_message(self, *a):
-                pass
-
-        return H
-
-    def test_not_approved_and_changed_certificate_send_nothing(self):
-        seen = []
-        srv, port, sources = tls_source(self.handler(seen))
-        try:
-            for given in ({}, {k: {"fingerprint": "00" * 32} for k in sources}):
-                with self.assertRaises(h.PoolError) as e:
-                    h.open_source(self.job(port), "secret", given)
-                self.assertIn("approve", str(e.exception))
-            self.assertEqual(seen, [])
-        finally:
-            srv.shutdown()
-
-    def test_a_redirect_is_not_followed(self):
-        elsewhere, seen = [], []
-        other, oport = serve(self.handler(elsewhere))
-        srv, port, sources = tls_source(self.handler(seen, "http://127.0.0.1:%d/x" % oport))
-        try:
-            with self.assertRaises(h.PoolError) as e:
-                h.open_source(self.job(port), "secret", sources)
-            self.assertIn("302", str(e.exception))
-            self.assertEqual((len(seen), elsewhere), (1, []))
-        finally:
-            srv.shutdown()
-            other.shutdown()
+class OldSettings(unittest.TestCase):
+    def test_servers_approved_for_disk_copies_are_dropped(self):
+        """A helper from 0.2.0 or older may have approved sources saved: the rest of its settings stay."""
+        old = dict(language="es", sources={"https:esx.lan:443": {"fingerprint": "00" * 32}})
+        with mock.patch.object(h, "CONFIG", os.path.join(TMP, "old-config.json")):
+            with open(h.CONFIG, "w") as f:
+                json.dump(old, f)
+            try:
+                conf = h.load_config()
+            finally:
+                os.remove(h.CONFIG)
+        self.assertEqual(conf["language"], "es")
+        self.assertNotIn("sources", conf)
 
 
 class Updates(unittest.TestCase):

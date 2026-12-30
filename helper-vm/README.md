@@ -16,8 +16,7 @@ approach to passwords and updates, and is not made or supported by that app's au
 - **Every hour:** checks the servers' clocks.
 - **Every day:** the checklist for xcp-manager's Advisor page, explained by Claude.
 - **Every week:** a health review, written by Claude or as a plain summary.
-- **When the app asks:** checks now, sends a test, copies disks for VMware and Proxmox
-  conversions.
+- **When the app asks:** checks now, sends a test.
 
 Quiet hours hold alerts that aren't critical and send them when quiet hours end.
 
@@ -67,18 +66,11 @@ finds that one.
 | `sudo svm-helper xapi 'expr'` | one Python expression on the pool's API (`x` = `session.xenapi`) |
 | `sudo svm-helper shell` | a Python shell on the pool's API |
 | `sudo svm-helper trust` | pin the servers' certificates again, after you renew one |
-| `sudo svm-helper approve vmware\|proxmox ADDRESS` | allow a conversion source (`approve list`, `approve remove ADDRESS`) |
 | `sudo svm-helper setup` | the questions again |
 | `sudo svm-helper update` | install the newest signed release |
 | `svm-helper version` | its version |
 
 `svm-helper`, the name the app's hints use, works too.
-
-## Converting from VMware or Proxmox
-
-Before the first conversion from a server, run `sudo svm-helper approve vmware ADDRESS` or
-`sudo svm-helper approve proxmox ADDRESS` on the helper VM. Compare the fingerprint it shows
-with the one the server shows. Without this the helper does not send that server's password.
 
 ## Claude
 

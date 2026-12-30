@@ -41,6 +41,6 @@ Every `svm-helper` command needs sudo.
 - Prefer the clean calls: `VM.clean_shutdown` over `VM.hard_shutdown`, and take a snapshot
   before a risky change to a VM.
 - Never unlock, print or copy the pool's password, the API key or a token (`secrets.cred`, `state.json`).
-- Never run `sudo svm-helper approve`, `trust`, `setup` or `update` for the owner: they are theirs.
+- Never run `sudo svm-helper trust`, `setup` or `update` for the owner: they are theirs.
 - When a server isn't answering, say so; don't guess its state.
 - Answer in the owner's language, in plain words. They know their pool, not every XenServer term.

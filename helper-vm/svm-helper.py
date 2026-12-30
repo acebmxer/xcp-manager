@@ -17,7 +17,7 @@
 # server checked; an unreachable pool reported; named services watched; full storage; a missed
 # snapshot schedule run once; shared storage mounted again; VMs started in order after the pool
 # starts. Hourly: the servers' clocks. Daily: the Advisor's checklist. Weekly: a health review.
-# When the app asks: a check, a test alert, disk copies for VMware / Proxmox conversions.
+# When the app asks: a check, a test alert.
 # It updates on "sudo svm-helper update" or the app's "Update it", and only to a newer release
 # signed with the release key.
 #
@@ -25,7 +25,6 @@
 # Claude's token or key, encrypted by systemd-creds, with the VM's TPM when it has one). The pool's
 # other_config keys are the ones the desktop app reads, unchanged.
 
-import base64
 import calendar
 import code
 import codecs
@@ -97,7 +96,6 @@ DEFAULT_CONFIG = {
     "self_vm": "",
     "watch": {"hosts": True, "clocks": True, "services": []},
     "helper_id": "",
-    "sources": {},
     "claude": {"auth": "", "model": MODEL, "cli_model": "", "explain": True, "explain_priority": 2, "explain_per_day": 10, "review": {"on": True, "day": "Monday", "at": "08:00"}, "advice": {"on": True, "at": "07:00"}},
 }
 
@@ -357,7 +355,9 @@ def merged(base, over):
 
 
 def load_config():
-    return merged(DEFAULT_CONFIG, load_json(CONFIG, {}))
+    conf = merged(DEFAULT_CONFIG, load_json(CONFIG, {}))
+    conf.pop("sources", None)  # (the servers approved for disk copies, which are no more)
+    return conf
 
 
 def tpm_device():
@@ -722,31 +722,6 @@ class Pool:
             if r.status != 200:
                 raise PoolError("the server said %d %s" % (r.status, r.reason))
             return body
-        finally:
-            conn.close()
-
-    def upload(self, path, query, src, size, address=None, quiet=900):
-        """An HTTP PUT of `size` bytes read from `src` (anything with .read(n)) to `path` on the
-        coordinator (or `address`), in 1 MiB pieces (an import's task, if any, is in `query`)."""
-        q = dict(query, session_id=self.sid)
-        conn = PinnedConnection(bracket(address or self.address), self.pins, timeout=quiet)
-        try:
-            conn.putrequest("PUT", path + "?" + urllib.parse.urlencode(q))
-            conn.putheader("Content-Length", str(size))
-            conn.putheader("User-Agent", "svm-helper/" + VERSION)
-            conn.endheaders()
-            left = size
-            while left > 0:
-                chunk = src.read(min(1 << 20, left))
-                if not chunk:
-                    raise PoolError("the source stopped after %d of %d bytes" % (size - left, size))
-                conn.send(chunk)
-                left -= len(chunk)
-            r = conn.getresponse()
-            r.read()
-            if r.status != 200:
-                raise PoolError("the pool said %d %s" % (r.status, r.reason))
-            return size
         finally:
             conn.close()
 
@@ -1682,7 +1657,6 @@ def heartbeat(look, started, force=False):
         "review": {"on": on(conf, "claude", "review", "on", default=True), "last": r.get("at", 0)},
         "watching": len((conf.get("watch") or {}).get("services") or []),
         "advice": {"on": on(conf, "claude", "advice", "on", default=True), "last": adv.get("at", 0), "request": adv.get("request", 0), "bad": adv.get("bad", 0), "warn": adv.get("warn", 0)},
-        "copy": 1,
         "requests": 1,  # it answers the app's requests (REQUEST_KEY)
         "updates": 1 if can_update() else 0,  # it updates itself when asked
     }
@@ -2622,8 +2596,6 @@ class Helper:
         log("Helper VM %s started" % VERSION)
         if not (self.conf.get("pool") or {}).get("hosts"):
             log("no pool set yet: run 'sudo svm-helper setup'")
-        if self.run_jobs:
-            threading.Thread(target=copies, args=(self,), name="copies", daemon=True).start()
         while not self.stop.is_set():
             t0 = time.time()
             try:
@@ -2633,265 +2605,6 @@ class Helper:
             self.stop.wait(max(5, 60 - (time.time() - t0)))
         self.drop()
         log("Helper VM stopped")
-
-
-# ---------------------------------------------------------------- disk copies (VM Conversion)
-
-COPY_JOB = "svm-copy"
-COPY_CLAIMED = "svm-copy-claimed"
-COPY_ERROR = "svm-copy-error"
-# The copy's secret names its task here, and holds its job under COPY_JOB: see copy_proven.
-COPY_FOR_TASK = "svm-copy-task"
-
-# What a copy's job may name: a server's name or address (never one starting with "-", which ssh
-# would take for one of its options), and a user.
-JOB_HOST = re.compile(r"^[A-Za-z0-9._:\[\]%-]{1,253}$")
-JOB_USER = re.compile(r"^[A-Za-z0-9._@-]{1,64}$")
-
-
-def askpass_script():
-    """A tiny program that answers ssh's password question from the environment."""
-    path = os.path.join(STATE_DIR, "askpass.sh")
-    if not os.path.exists(path):
-        with open(path, "w") as f:
-            f.write('#!/bin/sh\nprintf \'%s\\n\' "$SVM_SSH_PASSWORD"\n')
-        os.chmod(path, 0o700)
-    return path
-
-
-def source_of(job):
-    """(kind, address, port) of where a copy's job reads from."""
-    if job.get("kind") == "http":
-        u = urllib.parse.urlsplit(job.get("url") or "")
-        if u.scheme.lower() != "https" or not u.hostname or u.username or u.password:
-            raise PoolError("a source that isn't a plain https:// address")
-        return "https", u.hostname.lower(), u.port or 443
-    return "ssh", str(job.get("host", "")).strip("[]").lower(), int(job.get("port") or 22)
-
-
-def source_key(kind, address, port):
-    return "%s:%s:%d" % (kind, address, port)
-
-
-def approved_source(sources, job):
-    """What was approved for the job's source; refuses (before anything is sent) otherwise."""
-    kind, address, port = source_of(job)
-    entry = (sources or {}).get(source_key(kind, address, port))
-    if not entry:
-        shown = bracket(address) if port == (443 if kind == "https" else 22) else "%s:%d" % (bracket(address), port)
-        raise PoolError("%s isn't approved, so its password wasn't sent: on the helper VM run 'sudo svm-helper approve %s %s'" % (address, "vmware" if kind == "https" else "proxmox", shown))
-    return entry
-
-
-def open_source(job, password, sources):
-    """A disk's bytes at its source, as xcp-manager's job says: (something with .read(n),
-    its size, what ends it). "http": an ESXi datastore's flat file; "ssh": a command on a Proxmox
-    server that prints the size on its first line, then the bytes. Only a source approved on this
-    VM, and only with the certificate or host key approved then."""
-    kind = job.get("kind")
-    size = int(job.get("size") or 0)
-    if kind not in ("http", "ssh"):
-        raise PoolError("a copy of a kind not known (%s)" % kind)
-    entry = approved_source(sources, job)
-    _, address, port = source_of(job)
-    if kind == "http":
-        u = urllib.parse.urlsplit(job["url"])
-        # (http.client follows no redirect, so the password goes to this server only)
-        conn = PinnedConnection("%s:%d" % (bracket(address), port), {entry.get("fingerprint")}, timeout=120)
-        token = base64.b64encode(("%s:%s" % (job.get("user", ""), password)).encode()).decode()
-        try:
-            conn.request("GET", (u.path or "/") + ("?" + u.query if u.query else ""), headers={"User-Agent": "svm-helper/" + VERSION, "Authorization": "Basic " + token})
-            r = conn.getresponse()
-        except CertificateChanged as e:
-            raise PoolError("%s answers with a different certificate than the approved one (%s...): nothing was sent; approve it again if you changed it" % (address, e.fingerprint[:16]))
-        if r.status != 200:
-            conn.close()
-            raise PoolError("the source said %d %s" % (r.status, r.reason))
-        n = int(r.headers.get("Content-Length") or 0)
-        if size and n and n != size:
-            conn.close()
-            raise PoolError("the source sends %d bytes for a disk of %d" % (n, size))
-        return r, n or size, conn.close
-    home = os.environ.get("HOME") or STATE_DIR
-    os.makedirs(os.path.join(home, ".ssh"), mode=0o700, exist_ok=True)
-    fd, known = tempfile.mkstemp(prefix="known-", dir=os.path.join(home, ".ssh"))
-    with os.fdopen(fd, "w") as f:
-        f.write("".join(k + "\n" for k in entry.get("keys") or []))
-    env = dict(os.environ, SSH_ASKPASS=askpass_script(), SSH_ASKPASS_REQUIRE="force", DISPLAY=os.environ.get("DISPLAY", ":0"), SVM_SSH_PASSWORD=password)
-    cmd = [
-        "ssh", "-F", "none", "-T", "-o", "BatchMode=no", "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=" + known,
-        "-o", "GlobalKnownHostsFile=/dev/null", "-o", "UpdateHostKeys=no",
-        "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=30", "-o", "NumberOfPasswordPrompts=1",
-        "-o", "PubkeyAuthentication=no", "-o", "PreferredAuthentications=password,keyboard-interactive",
-        "-p", str(port), "-l", job.get("user") or "root", "--", address, job["command"],
-    ]
-    try:
-        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, start_new_session=True)
-    except FileNotFoundError:
-        os.unlink(known)
-        raise PoolError("this machine has no ssh client: run setup.sh again (it installs one)")
-
-    def end():
-        proc.kill()
-        proc.wait()
-        try:
-            os.unlink(known)
-        except OSError:
-            pass
-
-    first = proc.stdout.readline()
-    try:
-        n = int(first.strip())
-    except ValueError:
-        end()
-        said = [l for l in proc.stderr.read().decode(errors="replace").splitlines() if l.strip()]
-        raise PoolError("ssh to %s: %s" % (address, (said[-1] if said else first.decode(errors="replace").strip()) or "no answer"))
-    if size and n != size:
-        end()
-        raise PoolError("the disk is %d bytes there, not %d" % (n, size))
-    return proc.stdout, n, end
-
-
-def copy_disk(pool, task, job, password):
-    """One disk into its VDI: the source's bytes sent on to PUT /import_raw_vdi with the app's
-    task, which the pool moves along and ends (the app follows it, and destroys it)."""
-    vdi = pool.x.VDI.get_by_uuid(job["vdi"])
-    src, size, end = open_source(job, password, load_config().get("sources"))
-    try:
-        pool.upload("/import_raw_vdi", {"vdi": vdi, "task_id": task, "format": job.get("format") or "raw"}, src, size, address=job.get("address") or None)
-    finally:
-        end()
-    return size
-
-
-def copy_job(helper, task, job):
-    """A claimed copy, in its own thread with its own session; why it failed goes on the task."""
-    p = None
-    try:
-        p = Pool(helper.conf, helper.secrets).connect()
-        password = p.x.secret.get_value(p.x.secret.get_by_uuid(job["secret"])) if job.get("secret") else ""
-        log("copying a disk for xcp-manager (%s, %s)" % (job.get("kind"), gb(int(job.get("size") or 0))))
-        t0 = time.time()
-        size = copy_disk(p, task, job, password)
-        log("copied a disk for xcp-manager (%s in %s)" % (gb(size), span(time.time() - t0)))
-    except Exception as e:
-        why = short_error(e)
-        log("a disk copy failed: %s" % why)
-        try:
-            p = p or Pool(helper.conf, helper.secrets).connect()
-            p.x.task.add_to_other_config(task, COPY_ERROR, why)
-        except Exception:
-            pass
-    finally:
-        if p:
-            p.close()
-
-
-def job_problem(job):
-    """What's wrong with a copy's job, or None: only what xcp-manager asks for is done."""
-    if not isinstance(job, dict):
-        return "not a job"
-    for k in ("vdi", "secret"):
-        if not isinstance(job.get(k), str) or not job[k]:
-            return "no %s" % k
-    kind = job.get("kind")
-    if kind == "http":
-        url = job.get("url")
-        if not isinstance(url, str) or not url.lower().startswith("https://"):
-            return "a source that isn't https://"
-    elif kind == "ssh":
-        host, user, port = job.get("host"), job.get("user") or "root", job.get("port") or 22
-        if not isinstance(host, str) or not JOB_HOST.match(host) or host.startswith("-"):
-            return "a server's address that isn't one"
-        if not isinstance(user, str) or not JOB_USER.match(user) or user.startswith("-"):
-            return "a user name that isn't one"
-        if not isinstance(port, int) or isinstance(port, bool) or not 0 < port < 65536:
-            return "a port that isn't one"
-        if not isinstance(job.get("command"), str) or not job["command"]:
-            return "no command"
-    else:
-        return "a copy of a kind not known (%s)" % kind
-    return None
-
-
-def copy_proven(x, task, job, text):
-    """Whether xcp-manager asked for this copy. Anyone logged in to the pool may make a task
-    and write in it, even with a read-only role; only a pool operator (or above) may make or change
-    a secret. So the app gives each copy a secret that names its task and holds its job word for
-    word, and a copy without one is left alone: it could have this helper (logged in as root)
-    write over any disk, or read any secret."""
-    try:
-        oc = x.secret.get_other_config(x.secret.get_by_uuid(job["secret"]))
-        mine = x.task.get_uuid(task)
-    except Exception:
-        return False
-    return bool(mine) and oc.get(COPY_FOR_TASK) == mine and oc.get(COPY_JOB) == text
-
-
-def claim_copies(x, machine, running, refused=None):
-    """The copies xcp-manager asked for and nobody took yet: each claimed (a key XAPI adds
-    once only, so two helpers can't both take one). (task, job) of those claimed. A copy it didn't
-    ask for (see copy_proven) is left alone, and said once (`refused`: the tasks said so far)."""
-    out = []
-    refused = refused if refused is not None else set()
-    for ref, t in x.task.get_all_records().items():
-        oc = t.get("other_config") or {}
-        if COPY_JOB not in oc or COPY_CLAIMED in oc or t.get("status") != "pending" or ref in running or ref in refused:
-            continue
-        try:
-            job = json.loads(oc[COPY_JOB])
-        except ValueError:
-            continue
-        why = job_problem(job)
-        if why is None and not copy_proven(x, ref, job, oc[COPY_JOB]):
-            why = "it doesn't come with xcp-manager's proof (an older xcp-manager, or not the app at all)"
-        if why:
-            refused.add(ref)
-            log("a disk copy asked for in task %s was left alone: %s" % (t.get("uuid") or ref, why))
-            continue
-        try:
-            x.task.add_to_other_config(ref, COPY_CLAIMED, machine)
-        except Exception:
-            continue  # (another took it first)
-        out.append((ref, job))
-    return out
-
-
-def copies(helper):
-    """The copies thread: every few seconds, the disk copies xcp-manager hands over (tasks
-    carrying "svm-copy"), each run in its own thread."""
-    machine = socket.gethostname()
-    running = {}
-    refused = set()
-    pool = None
-    while not helper.stop.is_set():
-        if not (helper.conf.get("pool") or {}).get("hosts"):
-            helper.stop.wait(30)
-            continue
-        try:
-            if pool is None:
-                pool = Pool(helper.conf, helper.secrets).connect()
-            for ref, job in claim_copies(pool.x, machine, running, refused):
-                t = threading.Thread(target=copy_job, args=(helper, ref, job), name="copy", daemon=True)
-                running[ref] = t
-                t.start()
-            for ref in [r for r, t in running.items() if not t.is_alive()]:
-                del running[ref]
-            helper.stop.wait(3)
-        except CertificateChanged as e:
-            log("disk copies wait: %s" % e)
-            if pool:
-                pool.close()
-            pool = None
-            helper.stop.wait(300)
-        except Exception as e:
-            log("disk copies: %s" % short_error(e))
-            if pool:
-                pool.close()
-            pool = None
-            helper.stop.wait(30)
-    if pool:
-        pool.close()
 
 
 class TickLock:
@@ -3743,66 +3456,6 @@ def cmd_setup(args):
     print()
 
 
-# ---------------------------------------------------------------- approving a conversion's source
-
-def ssh_host_keys(address, port):
-    """A server's SSH host keys as known_hosts lines, and their fingerprints."""
-    r = subprocess.run(["ssh-keyscan", "-T", "10", "-p", str(port), "--", address], capture_output=True, text=True, timeout=60)
-    keys = sorted(l for l in r.stdout.splitlines() if l.strip() and not l.startswith("#"))
-    if not keys:
-        raise PoolError("no SSH server answered at %s port %d" % (address, port))
-    f = subprocess.run(["ssh-keygen", "-l", "-f", "-"], input="\n".join(keys) + "\n", capture_output=True, text=True, timeout=30)
-    return keys, f.stdout.strip().splitlines()
-
-
-def cmd_approve(args):
-    """approve vmware|proxmox ADDRESS[:PORT] | approve list | approve remove ADDRESS[:PORT]"""
-    conf = load_config()
-    sources = conf.setdefault("sources", {})
-    usage = "Usage: sudo svm-helper approve vmware|proxmox ADDRESS[:PORT]  (or: approve list, approve remove ADDRESS[:PORT])"
-    if args == ["list"]:
-        for k in sorted(sources):
-            ui.info(k)
-        if not sources:
-            ui.info("No source is approved yet.")
-        return
-    if len(args) != 2 or args[0] not in ("vmware", "proxmox", "remove"):
-        die(usage)
-    what, where = args
-    address, port = split_port(where, 0)
-    address = address.lower()
-    if not JOB_HOST.match(address) or address.startswith("-"):
-        die("That isn't a server's name or address.")
-    if what == "remove":
-        gone = [k for k in sources if k.split(":", 1)[1].rsplit(":", 1)[0] == address and (not port or k.endswith(":%d" % port))]
-        for k in gone:
-            del sources[k]
-        save_config(conf)
-        ui.ok("Removed %d" % len(gone))
-        return
-    kind = "https" if what == "vmware" else "ssh"
-    port = port or (443 if kind == "https" else 22)
-    try:
-        if kind == "https":
-            fp = cert_fingerprint(bracket(address), port)
-            l1, l2 = pretty_fingerprint(fp)
-            print("          SHA-256  %s\n                   %s" % (ui.bold(l1), ui.bold(l2)))
-            entry = {"fingerprint": fp}
-        else:
-            keys, prints = ssh_host_keys(address, port)
-            for line in prints:
-                print("          " + ui.bold(line))
-            entry = {"keys": keys}
-    except (OSError, PoolError) as e:
-        die("Couldn't reach %s: %s" % (address, short_error(e)))
-    ui.note("Compare this with what the server itself shows. Approving means the password of that server is sent to it, and only while it shows exactly this.")
-    if not ui.yes("Approve %s?" % address, False):
-        die("Not approved.")
-    sources[source_key(kind, address, port)] = entry
-    save_config(conf)
-    ui.ok("Approved: start the conversion again in xcp-manager.")
-
-
 # ---------------------------------------------------------------- updates: signed releases only
 
 RELEASES = "https://github.com/acebmxer/xcp-manager/releases/latest/download/"
@@ -3925,7 +3578,6 @@ COMMANDS = {
     "shell": (cmd_shell, "a Python shell on the pool's API"),
     "trust": (cmd_trust, "read and pin the servers' certificates again"),
     "setup": (cmd_setup, "the questions"),
-    "approve": (cmd_approve, "approve a VMware or Proxmox server before a conversion"),
     "update": (cmd_update, "install the newest signed release"),
     "version": (lambda a: print(VERSION), "its version"),
     "fetch-claude": (lambda a: fetch_claude_code(a[0]), None),
@@ -3944,7 +3596,7 @@ def drop_privileges():
 
 
 # These stay root: they write root's files.
-AS_ROOT = ("setup", "trust", "approve", "update")
+AS_ROOT = ("setup", "trust", "update")
 
 
 def main(argv):
