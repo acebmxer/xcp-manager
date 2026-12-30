@@ -26,6 +26,11 @@ All notable changes to xcp-manager are listed here. The format follows
 - The app looks for new versions in this repository. It does not install them
   itself yet.
 
+### Removed
+
+- The XenServer rolling upgrade to a new major version. XCP-ng is upgraded with its
+  installer ISO.
+
 ### Fixed
 
 - The window and taskbar show the app's icon instead of a plain "e" (#4).

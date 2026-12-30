@@ -16,7 +16,6 @@ use crate::newvm::{NewVmAction, NewVmDialog};
 use crate::movevm::{migrate_to, MoveAction, MoveDialog, MoveManyAction, MoveManyDialog};
 use crate::pool_update::{PlanSr, PlanVm, PoolUpdateAction, PoolUpdateDialog, PoolView, UpdateRun};
 use crate::update_schedule::{self, Scheduled, Turn};
-use crate::pool_upgrade::{UpHost, UpgradeAction, UpgradeDialog, UpgradeRun, UpgradeView};
 use crate::upload::{UploadAction, UploadDialog};
 use crate::xva::{ExportAction, ExportDialog, ExportManyAction, ExportManyDialog, Exported};
 use crate::vmss::{EditAction, ListAction, PickAction, PickDialog, SchedNews, SchedPool, ScheduleDialog};
@@ -31,7 +30,7 @@ use eframe::egui::{self, pos2, vec2, Align2, Color32, FontFamily, FontId, Key, M
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod alerts;
@@ -219,8 +218,6 @@ enum Msg {
     LicenseTried { sid: u32, log: usize, moved_to: Option<(String, String)>, results: Vec<(String, Result<(), ApiError>)> },
     PoolSynced { sid: u32, log: usize, result: Result<String, ApiError> },
     PoolUpdated { sid: u32, log: usize, result: Result<String, String> },
-    /// A pool's Rolling Pool Upgrade ended.
-    PoolUpgraded { sid: u32, log: usize, result: Result<String, String> },
     /// A server is restarting for an update, or is back from it.
     UpdateRestarting { host: String, back: bool },
     /// Making a storage the pool's default ended.
@@ -595,8 +592,6 @@ enum Dialog {
     ExportMany(Box<ExportManyDialog>),
     /// A pool's updates: what's waiting, fetching, installing.
     PoolUpdate(Box<PoolUpdateDialog>),
-    /// A pool's Rolling Pool Upgrade, to a new version (pool_upgrade.rs).
-    PoolUpgrade(Box<UpgradeDialog>),
     /// A pool's license, looked at closely (license.rs).
     License(Box<LicenseDialog>),
     /// Moving a VM to another server or storage.
@@ -763,8 +758,6 @@ enum Intent {
     AskDeleteNetwork(u32, String),
     /// A pool's updates (this pool's, else the first).
     PoolUpdates(Option<u32>),
-    /// A pool's Rolling Pool Upgrade (the selected one's when None).
-    PoolUpgrade(Option<u32>),
     /// A pool's license, looked at closely (this pool's, else the first).
     License(Option<u32>),
     RescanSr(u32, String),
@@ -1041,10 +1034,6 @@ pub struct App {
     unseen_runs: HashSet<u32>,
     /// Keeps the computer awake for them.
     awake: Option<crate::awake::Awake>,
-    /// Rolling Pool Upgrades under way (or ended, till their dialog's opened again), and the last
-    /// question one asked that its dialog showed.
-    pool_upgrades: HashMap<u32, Arc<UpgradeRun>>,
-    upgrade_asked: Option<(u32, crate::pool_upgrade::Prompt)>,
     /// Servers being asked to take VMs again.
     host_enabling: HashSet<String>,
     /// A new VM to select (and the tab to show) once it's in the tree.
@@ -1198,8 +1187,6 @@ impl App {
             show_scheduled: None,
             unseen_runs: HashSet::new(),
             awake: None,
-            pool_upgrades: HashMap::new(),
-            upgrade_asked: None,
             host_enabling: HashSet::new(),
             pending_select: None,
             creating: 0,
@@ -2213,7 +2200,7 @@ impl App {
         if self.pool_syncing.contains(&sid) {
             return Err("the pool was still fetching updates from its channel".into());
         }
-        if self.pool_runs.get(&sid).map_or(false, |r| r.ended().is_none()) || self.pool_upgrades.get(&sid).map_or(false, |r| r.steps.ended().is_none()) {
+        if self.pool_runs.get(&sid).map_or(false, |r| r.ended().is_none()) {
             return Err("another update of the pool was under way".into());
         }
         // its list as it is now: one read before is read again (see poll_pool_updates); one that
@@ -2280,78 +2267,6 @@ impl App {
             };
             let result = crate::pool_update::run(conn.as_ref(), &plan, &run, &restarting);
             let _ = tx.send(Msg::PoolUpdated { sid, log, result });
-            ctx.request_repaint();
-        });
-    }
-
-    /// Opens a pool's Rolling Pool Upgrade: the one under way, else a new one (one that ended is
-    /// behind it).
-    fn open_upgrade(&mut self, sid: u32) {
-        if self.pool_upgrades.get(&sid).map_or(false, |r| r.steps.ended().is_some()) {
-            self.pool_upgrades.remove(&sid);
-        }
-        self.dialog = Dialog::PoolUpgrade(Box::new(UpgradeDialog::new(sid)));
-    }
-
-    /// What the Rolling Pool Upgrade dialog shows of a pool.
-    fn upgrade_view(&self, sid: u32) -> UpgradeView {
-        let s = self.server(sid);
-        let d = s.and_then(|s| s.data.as_ref());
-        let mut hosts: Vec<UpHost> = d.map(|d| d.hosts.iter().map(|h| UpHost { rref: h.rref.clone(), name: h.name.clone(), version: h.version.clone(), coordinator: h.is_master, up: h.is_up() }).collect()).unwrap_or_default();
-        hosts.sort_by_key(|h| (!h.coordinator, h.name.to_lowercase()));
-        let brand = d.and_then(|d| d.hosts.iter().min_by_key(|h| !h.is_master)).map(|h| h.brand.clone()).filter(|b| !b.is_empty()).unwrap_or_else(|| "XenServer".into());
-        UpgradeView {
-            pools: self.servers.iter().filter(|s| s.data.is_some()).map(|s| (s.id, s.name())).collect(),
-            name: s.map(|s| s.name()).unwrap_or_default(),
-            brand,
-            hosts,
-            vm_names: d.map(|d| d.vms.iter().map(|v| (v.rref.clone(), v.name.clone())).collect()).unwrap_or_default(),
-            run: self.pool_upgrades.get(&sid).cloned(),
-        }
-    }
-
-    /// Checks a pool can be upgraded as asked, in the background, into its dialog.
-    fn upgrade_check(&mut self, ask: crate::pool_upgrade::Ask, ctx: &egui::Context) {
-        let Dialog::PoolUpgrade(d) = &self.dialog else { return };
-        let sid = d.sid;
-        let Some(conn) = self.server(sid).map(|s| s.conn.clone()) else { return };
-        let brand = self.upgrade_view(sid).brand;
-        let slot = Arc::new(Mutex::new(None));
-        if let Dialog::PoolUpgrade(d) = &mut self.dialog {
-            d.checking = Some((Instant::now(), slot.clone()));
-        }
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let checked = crate::pool_upgrade::check(conn.as_ref(), &ask, &brand);
-            *slot.lock().unwrap() = Some(checked);
-            ctx.request_repaint();
-        });
-    }
-
-    /// Upgrades a pool as `plan` says, in the background: its steps in the Rolling Pool Upgrade
-    /// dialog, the calls in Activities.
-    fn upgrade_pool(&mut self, sid: u32, plan: crate::pool_upgrade::Plan, ctx: &egui::Context) {
-        let Some((conn, server)) = self.server(sid).map(|s| (s.conn.clone(), s.name())) else { return };
-        if self.pool_upgrades.get(&sid).map_or(false, |r| r.steps.ended().is_none()) {
-            return;
-        }
-        let log = self.add_log(sid, &server, None, &server, &format!("Upgrading {} to {}", server, plan.to()), "In progress");
-        self.if_closed(
-            log,
-            "It stops after the step under way: the server being reinstalled carries on by itself, but it may be left not taking VMs, its VMs aren't brought back, and the servers after it aren't upgraded.".into(),
-        );
-        let prog = self.progress(log);
-        let run = Arc::new(UpgradeRun::new(UpdateRun::new(prog.trace.clone())));
-        self.pool_upgrades.insert(sid, run.clone());
-        let (tx, ctx) = (self.tx.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            crate::conn::watch(&prog);
-            let say = tx.clone();
-            let restarting = move |host: &str, back: bool| {
-                let _ = say.send(Msg::UpdateRestarting { host: host.to_string(), back });
-            };
-            let result = crate::pool_upgrade::run(conn.as_ref(), &plan, &run, &restarting);
-            let _ = tx.send(Msg::PoolUpgraded { sid, log, result });
             ctx.request_repaint();
         });
     }
@@ -4338,18 +4253,6 @@ impl App {
                         run.finish(result);
                     }
                 }
-                Msg::PoolUpgraded { sid, log, result } => {
-                    self.pool_updates.remove(&sid);
-                    self.refresh_soon(sid);
-                    let server = self.server(sid).map(|s| s.name()).unwrap_or_default();
-                    match &result {
-                        Ok(said) => self.end_log(log, "Done", Some(format!("Rolling Pool Upgrade of {}: {}", server, said))),
-                        Err(why) => self.end_log(log, "Failed", Some(format!("Couldn't upgrade {}: {}", server, why))),
-                    }
-                    if let Some(run) = self.pool_upgrades.get(&sid) {
-                        run.steps.finish(result);
-                    }
-                }
                 Msg::DefaultSrSet { sid, log, name, result } => {
                     match result {
                         Ok(()) => self.end_log(log, "Done", None),
@@ -5359,12 +5262,6 @@ impl App {
                             self.pool_runs.remove(&sid);
                         }
                         self.dialog = Dialog::PoolUpdate(Box::new(PoolUpdateDialog::new(sid, self.schedule_of(sid))));
-                    }
-                }
-                Intent::PoolUpgrade(sid) => {
-                    let pools: Vec<u32> = self.servers.iter().filter(|s| s.data.is_some()).map(|s| s.id).collect();
-                    if let Some(sid) = sid.or(sel.sid).filter(|id| pools.contains(id)).or(pools.first().copied()) {
-                        self.open_upgrade(sid);
                     }
                 }
                 Intent::License(sid) => {
@@ -9445,27 +9342,6 @@ impl App {
             _ => None,
         };
         let mut pool_action = PoolUpdateAction::None;
-        // an upgrade by hand that asks something new: its dialog opens (when no other is), so the
-        // question isn't missed
-        let asking = self.pool_upgrades.iter().find_map(|(sid, r)| r.asking().map(|p| (*sid, p)));
-        if asking.is_none() {
-            self.upgrade_asked = None;
-        } else if asking != self.upgrade_asked {
-            if matches!(self.dialog, Dialog::None) {
-                if let Some((sid, _)) = &asking {
-                    self.dialog = Dialog::PoolUpgrade(Box::new(UpgradeDialog::new(*sid)));
-                }
-            }
-            if matches!(self.dialog, Dialog::PoolUpgrade(_)) {
-                self.upgrade_asked = asking;
-            }
-        }
-        // the Rolling Pool Upgrade dialog: what it shows of its pool, and what's asked of it
-        let upgrade_view = match &self.dialog {
-            Dialog::PoolUpgrade(d) => Some(self.upgrade_view(d.sid)),
-            _ => None,
-        };
-        let mut upgrade_action = UpgradeAction::None;
         // the License dialog: what it shows of its pool, and what's asked of it
         let license_view = match &self.dialog {
             Dialog::License(d) => Some(self.license_view(d.sid)),
@@ -9580,15 +9456,6 @@ impl App {
             Dialog::PoolUpdate(d) => {
                 if let Some(v) = &pool_view {
                     pool_action = d.ui(ctx, &pal, v);
-                }
-            }
-            Dialog::PoolUpgrade(d) => {
-                if let Some(v) = &upgrade_view {
-                    upgrade_action = d.ui(ctx, &pal, v);
-                    // (a screenshot's: checked, then started, as if clicked)
-                    if self.shot_path.is_some() && matches!(upgrade_action, UpgradeAction::None) && matches!(self.shot_show.as_str(), "pool-upgrade-checked" | "pool-upgrade-blocked" | "pool-upgrading" | "pool-upgrade-by-hand") {
-                        upgrade_action = d.next_for_shot(v, matches!(self.shot_show.as_str(), "pool-upgrading" | "pool-upgrade-by-hand"));
-                    }
                 }
             }
             Dialog::License(d) => {
@@ -10833,24 +10700,6 @@ impl App {
                     }
                 }
             }
-            PoolUpdateAction::Upgrade => {
-                if let Dialog::PoolUpdate(d) = &self.dialog {
-                    let sid = d.sid;
-                    self.open_upgrade(sid);
-                }
-            }
-        }
-        match upgrade_action {
-            UpgradeAction::None => {}
-            UpgradeAction::Close => close = true,
-            UpgradeAction::Pick(sid) => self.open_upgrade(sid),
-            UpgradeAction::Check(ask) => self.upgrade_check(ask, ctx),
-            UpgradeAction::Start(plan) => {
-                if let Dialog::PoolUpgrade(d) = &self.dialog {
-                    let sid = d.sid;
-                    self.upgrade_pool(sid, plan, ctx);
-                }
-            }
         }
         if let Some((host, trusted)) = cert {
             close = true;
@@ -11440,15 +11289,6 @@ impl eframe::App for App {
                         let at = unix_now() + if missed.is_some() { -5 * 3600 } else { 16 * 3600 };
                         self.set_schedule(&host, Some(Scheduled { host: host.clone(), at: at - at.rem_euclid(3600), restart: true, stuck: crate::pool_update::Stuck::Carry, awake: true, missed }));
                         out.push(Intent::PoolUpdates(Some(sid)));
-                    }
-                }
-                // Rolling Pool Upgrade: the address typed; checked (a VM that can't move stopping it,
-                // or to be shut down for it); under way by itself; by hand, waiting on its question
-                "pool-upgrade" | "pool-upgrade-checked" | "pool-upgrade-blocked" | "pool-upgrading" | "pool-upgrade-by-hand" => {
-                    if let Some(sid) = sel.sid {
-                        let how = if self.shot_show == "pool-upgrade-by-hand" { crate::pool_upgrade::How::ByHand } else { crate::pool_upgrade::How::ByItself };
-                        let stuck = if self.shot_show == "pool-upgrade-blocked" { crate::pool_update::Stuck::Keep } else { crate::pool_update::Stuck::ShutDown };
-                        self.dialog = Dialog::PoolUpgrade(Box::new(UpgradeDialog::new(sid).shot(how, "http://files.demo.lan/xenserver9/", stuck)));
                     }
                 }
                 // the License dialog (SVM_DEMO_LICENSE=grace|unreachable|soon|expired|trial says how it
