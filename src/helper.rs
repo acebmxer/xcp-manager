@@ -94,11 +94,11 @@ const SIGNERS: &str = include_str!("../helper-vm/release-signers");
 /// The commands that set it up, in a Linux VM's terminal (Debian, Ubuntu, Fedora, Rocky, Arch):
 /// download the newest release, then check its signature, unpack it and run its setup.
 pub fn setup_commands() -> [String; 2] {
-    let files = format!("https://github.com/{}/releases/latest/download/svm-vmhelper.tar.gz", crate::update::REPO);
-    let signer = SIGNERS.lines().find(|l| l.starts_with("svm-vmhelper-release ")).unwrap_or_default();
+    let files = format!("https://github.com/{}/releases/latest/download/svm-helper.tar.gz", crate::update::REPO);
+    let signer = SIGNERS.lines().find(|l| l.starts_with("svm-helper-release ")).unwrap_or_default();
     [
         format!("wget -N {files} {files}.sig"),
-        format!("echo '{signer}' > signers && ssh-keygen -Y verify -f signers -I svm-vmhelper-release -n svm-vmhelper-release -s svm-vmhelper.tar.gz.sig < svm-vmhelper.tar.gz && tar -xzf svm-vmhelper.tar.gz && sudo bash svm-vmhelper/setup.sh"),
+        format!("echo '{signer}' > signers && ssh-keygen -Y verify -f signers -I svm-helper-release -n svm-helper-release -s svm-helper.tar.gz.sig < svm-helper.tar.gz && tar -xzf svm-helper.tar.gz && sudo bash svm-helper/setup.sh"),
     ]
 }
 
@@ -662,7 +662,7 @@ mod tests {
         let st = |text: &str| VmStatus::parse(text).unwrap();
         assert!(st(r#"{"release": "0.1.1"}"#).old());
         assert!(!st(&format!(r#"{{"release": "{}"}}"#, LATEST)).old() && !st(r#"{"version": "2.0.3"}"#).old());
-        let helper = include_str!("../helper-vm/svm-vmhelper.py");
+        let helper = include_str!("../helper-vm/svm-helper.py");
         let told = helper.lines().find_map(|l| l.strip_prefix("APP_VERSION = \"")?.strip_suffix('"')).expect("APP_VERSION");
         assert!(older("2.5.0", told), "{}", told);
         assert!(older("2.2.10", "2.3") && !older(LATEST, LATEST) && !older("2.10.0", "2.9.9"));
@@ -671,7 +671,7 @@ mod tests {
     #[test]
     fn setup_checks_the_signature_first() {
         let [get, run] = setup_commands();
-        assert!(get.contains("acebmxer/xcp-manager/releases/latest/download/svm-vmhelper.tar.gz.sig"), "{}", get);
-        assert!(run.starts_with("echo 'svm-vmhelper-release ssh-ed25519 ") && run.find("ssh-keygen -Y verify").unwrap() < run.find("setup.sh").unwrap(), "{}", run);
+        assert!(get.contains("acebmxer/xcp-manager/releases/latest/download/svm-helper.tar.gz.sig"), "{}", get);
+        assert!(run.starts_with("echo 'svm-helper-release ssh-ed25519 ") && run.find("ssh-keygen -Y verify").unwrap() < run.find("setup.sh").unwrap(), "{}", run);
     }
 }

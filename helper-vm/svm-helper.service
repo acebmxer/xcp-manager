@@ -1,22 +1,22 @@
-# svm-vmhelper: looks after a XenServer / XCP-ng pool through its API.
-# Installed by setup.sh; settings in /etc/svm-vmhelper (sudo svm-vmhelper setup).
+# svm-helper: looks after a XenServer / XCP-ng pool through its API.
+# Installed by setup.sh; settings in /etc/svm-helper (sudo svm-helper setup).
 [Unit]
-Description=svm-vmhelper (looks after a XenServer pool)
+Description=svm-helper (looks after a XenServer pool)
 Documentation=https://github.com/acebmxer/xcp-manager/tree/main/helper-vm
 Wants=network-online.target
 After=network-online.target time-sync.target remote-fs.target
 
 [Service]
 Type=simple
-User=svm-vmhelper
-Group=svm-vmhelper
+User=svm-helper
+Group=svm-helper
 # systemd unlocks the secrets (with the TPM when they're bound to it) for this service only
-LoadCredentialEncrypted=secrets:/etc/svm-vmhelper/secrets.cred
-ExecStart=/opt/svm-vmhelper/venv/bin/python /opt/svm-vmhelper/svm-vmhelper.py run
+LoadCredentialEncrypted=secrets:/etc/svm-helper/secrets.cred
+ExecStart=/opt/svm-helper/venv/bin/python /opt/svm-helper/svm-helper.py run
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=20
-StateDirectory=svm-vmhelper
+StateDirectory=svm-helper
 StateDirectoryMode=0700
 UMask=0077
 Environment=PYTHONUNBUFFERED=1
@@ -24,7 +24,7 @@ Environment=PYTHONUNBUFFERED=1
 # It needs the network and its own folder; nothing else of the system.
 NoNewPrivileges=yes
 ProtectSystem=strict
-ReadWritePaths=/var/lib/svm-vmhelper
+ReadWritePaths=/var/lib/svm-helper
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

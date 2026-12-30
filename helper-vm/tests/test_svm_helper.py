@@ -1,5 +1,5 @@
-"""Tests of svm-vmhelper: its logic against a pretend pool, and its connection against a pretend
-XAPI server over HTTPS. Run: python3 tests/test_svm_vmhelper.py  (needs the packages of
+"""Tests of svm-helper: its logic against a pretend pool, and its connection against a pretend
+XAPI server over HTTPS. Run: python3 tests/test_svm_helper.py  (needs the packages of
 requirements.txt, openssl, ssh-keygen and gpg; CI runs them all).
 
 Adapted from helper-vm/tests of Simple VM Manager 1.33.0.
@@ -34,13 +34,13 @@ import xmlrpc.server
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TMP = tempfile.mkdtemp(prefix="svm-vmhelper-test-")
-os.environ["SVM_VMHELPER_STATE"] = os.path.join(TMP, "state")
-os.environ["SVM_VMHELPER_CONF"] = os.path.join(TMP, "conf")
-os.makedirs(os.environ["SVM_VMHELPER_STATE"])
-os.makedirs(os.environ["SVM_VMHELPER_CONF"])
+TMP = tempfile.mkdtemp(prefix="svm-helper-test-")
+os.environ["SVM_HELPER_STATE"] = os.path.join(TMP, "state")
+os.environ["SVM_HELPER_CONF"] = os.path.join(TMP, "conf")
+os.makedirs(os.environ["SVM_HELPER_STATE"])
+os.makedirs(os.environ["SVM_HELPER_CONF"])
 sys.dont_write_bytecode = True
-loader = importlib.machinery.SourceFileLoader("svm_helper_vm", os.path.join(HERE, "..", "svm-vmhelper.py"))
+loader = importlib.machinery.SourceFileLoader("svm_helper_vm", os.path.join(HERE, "..", "svm-helper.py"))
 spec = importlib.util.spec_from_loader("svm_helper_vm", loader)
 h = importlib.util.module_from_spec(spec)
 loader.exec_module(h)
@@ -1341,16 +1341,16 @@ class Updates(unittest.TestCase):
     def signers(self, key):
         path = os.path.join(self.dir, "signers")
         with open(path, "w") as f, open(key + ".pub") as pub:
-            f.write("# keys\nsvm-vmhelper-release " + pub.read())
+            f.write("# keys\nsvm-helper-release " + pub.read())
         return path
 
     def release(self, version, key=None):
         tree = tempfile.mkdtemp(dir=self.dir)
-        os.makedirs(os.path.join(tree, "svm-vmhelper"))
-        with open(os.path.join(tree, "svm-vmhelper", "VERSION"), "w") as f:
+        os.makedirs(os.path.join(tree, "svm-helper"))
+        with open(os.path.join(tree, "svm-helper", "VERSION"), "w") as f:
             f.write(version + "\n")
-        archive = os.path.join(tree, "svm-vmhelper.tar.gz")
-        subprocess.run(["tar", "-czf", archive, "-C", tree, "svm-vmhelper"], check=True)
+        archive = os.path.join(tree, "svm-helper.tar.gz")
+        subprocess.run(["tar", "-czf", archive, "-C", tree, "svm-helper"], check=True)
         if key:
             subprocess.run(["ssh-keygen", "-Y", "sign", "-f", key, "-n", h.SIGNER, archive], check=True, capture_output=True)
         return archive
@@ -1438,14 +1438,14 @@ class Checked(unittest.TestCase):
     def test_commands_are_shown_with_sudo(self):
         import ast
         import re
-        with open(os.path.join(HERE, "..", "svm-vmhelper.py")) as f:
+        with open(os.path.join(HERE, "..", "svm-helper.py")) as f:
             tree = ast.parse(f.read())
         docs = {id(n.body[0].value) for n in ast.walk(tree) if getattr(n, "body", None) and isinstance(n.body, list) and isinstance(n.body[0], ast.Expr)}
         names = "|".join(k for k in h.COMMANDS if k not in ("version", "run", "fetch-claude"))
         shown = [n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in docs]
-        bare = [s for s in shown if re.search(r"(?<!sudo )(?<!by )svm-vmhelper (%s)\b" % names, s)]
+        bare = [s for s in shown if re.search(r"(?<!sudo )(?<!by )svm-helper (%s)\b" % names, s)]
         self.assertEqual(bare, [])
-        self.assertTrue([s for s in shown if "sudo svm-vmhelper status" in s])
+        self.assertTrue([s for s in shown if "sudo svm-helper status" in s])
 
     def test_setup_keeps_the_curl_that_is_there(self):
         # the full curl can't be installed beside Rocky and Alma 9's curl-minimal

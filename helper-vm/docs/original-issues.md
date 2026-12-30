@@ -9,7 +9,7 @@ Found by reading helper 2.5.0 of Simple VM Manager (commit 84d51ef), not by runn
 | 1 | The root password and the Claude token or API key were plain text in `/etc/svm-helper/secrets.json`. | Encrypted with `systemd-creds`, tied to the TPM when the VM has one. Without a TPM the key is on the VM's own disk, and setup says so. |
 | 2 | Setup and updates ran code from GitHub as root with no signature check; the install used the moving `main` branch. | Releases are signed, and checked before anything in them is unpacked. |
 | 3 | An update could go back to an older version. | An older version is refused. |
-| 4 | ESXi and vCenter certificates were not checked when the password was sent, and an unknown Proxmox SSH key was accepted the first time. | Each server has to be approved on the VM (`sudo svm-vmhelper approve`). Its certificate or SSH key is checked on every copy. |
+| 4 | ESXi and vCenter certificates were not checked when the password was sent, and an unknown Proxmox SSH key was accepted the first time. | Each server has to be approved on the VM (`sudo svm-helper approve`). Its certificate or SSH key is checked on every copy. |
 | 5 | The phone sign-in page for Claude was plain HTTP on every network address. | There is no page. Setup shows Claude's own link, and the code is pasted into the terminal. |
 | 6 | Claude Code was installed by piping a download into a shell. | The download is checked against Anthropic's signed list of checksums before it is run. |
 | 7 | Python packages had no checksums, and their dependencies were not pinned. | Every package is pinned with its checksum. |

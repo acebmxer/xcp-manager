@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Prepares a Linux machine (a small VM is ideal) as svm-vmhelper, a helper VM for Simple VM
+# Prepares a Linux machine (a small VM is ideal) as svm-helper, a helper VM for Simple VM
 # Manager: it looks after your XenServer / XCP-ng pool from outside it, through the pool's API.
 # Nothing is installed on the servers.
 #
@@ -12,21 +12,32 @@
 # It installs only the files beside it: nothing of the helper is fetched from the internet.
 #
 # It installs Python and a few tools from your system's packages, then:
-#   /opt/svm-vmhelper/          the helper (its Python packages in venv/, at the versions and
+#   /opt/svm-helper/          the helper (its Python packages in venv/, at the versions and
 #                               checksums in requirements.txt)
-#   /usr/local/bin/svm-vmhelper its command (and svm-helper, the name the desktop app's hints use),
-#                               linked from /usr/bin: sudo on Rocky and Alma looks only there
-#   /etc/svm-vmhelper/          config.json and secrets.cred (encrypted; root only)
-#   /var/lib/svm-vmhelper/      what it keeps (its log, state, last review)
-#   svm-vmhelper.service        the service, as the unprivileged user svm-vmhelper
-#   svm-vmhelper-update.path/.service  installs the newest signed release when the app asks
-#   /var/lib/svm-vmhelper-update/      how its last update went (written by root)
-# and asks its questions (svm-vmhelper setup). Run it again to repair it; your answers stay.
+#   /usr/local/bin/svm-helper its command, linked from /usr/bin: sudo on Rocky and Alma looks
+#                               only there
+#   /etc/svm-helper/          config.json and secrets.cred (encrypted; root only)
+#   /var/lib/svm-helper/      what it keeps (its log, state, last review)
+#   svm-helper.service        the service, as the unprivileged user svm-helper
+#   svm-helper-update.path/.service  installs the newest signed release when the app asks
+#   /var/lib/svm-helper-update/      how its last update went (written by root)
+# and asks its questions (svm-helper setup). Run it again to repair it; your answers stay.
+#
+# Versions up to 0.2.0 of this helper were called svm-vmhelper. Run on a machine that has one,
+# it moves everything over (answers, the pool's password, Claude's sign-in, pinned certificates,
+# state), checks that the new service runs, and only then removes the old helper. If anything
+# fails the old helper is started again and keeps working. The original Simple VM Manager's own
+# helper (also called svm-helper) is never overwritten: setup stops before changing anything.
 set -euo pipefail
+# an update started by the helper itself runs with its strict umask: the venv would be unreadable to the service
+umask 022
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-APP=/opt/svm-vmhelper
-LOG=/var/log/svm-vmhelper-setup.log
+APP=/opt/svm-helper
+LOG=/var/log/svm-helper-setup.log
+OLD=svm-vmhelper  # this helper's name up to version 0.2.0
+# (an older helper asking for this update by itself passes its own name for this variable)
+if [[ -n "${SVM_VMHELPER_NO_QUESTIONS:-}" ]]; then SVM_HELPER_NO_QUESTIONS=1; fi
 TOTAL=6
 
 # ---------------------------------------------------------------- looks
@@ -93,7 +104,7 @@ ask_yes() {  # ask_yes "question" default(y/n)
 
 trap 'echo; fail "Stopped."; exit 130' INT
 
-banner "svm-vmhelper" "looks after your XenServer pool from this machine"
+banner "svm-helper" "looks after your XenServer pool from this machine"
 note "This prepares this machine: a few packages, the helper and its service. Then it asks about your pool, where alerts go and Claude. Enter takes what's in [brackets]."
 
 # ---------------------------------------------------------------- 1. this machine
@@ -103,6 +114,20 @@ step 1 "This machine"
 command -v systemctl >/dev/null && [[ -d /run/systemd/system ]] || die "It needs systemd, and this machine doesn't run it."
 . /etc/os-release
 ok "${PRETTY_NAME:-$ID} · $(uname -m) · $(hostname)"
+# The original's own helper has these names too, and its settings (in plain text) are not ours.
+if [[ -e /etc/svm-helper/secrets.json || ( -e /opt/svm-helper && ! -e /opt/svm-helper/release-signers ) ]]; then
+  fail "The helper of the original Simple VM Manager is installed here (in /opt/svm-helper)."
+  note "This one is not installed over it, and nothing was changed. To use this one, remove the original's first (its settings are not carried over), or install this on another VM."
+  echo; exit 1
+fi
+OLD_HERE=
+for p in /opt/$OLD /etc/$OLD /var/lib/$OLD "/etc/systemd/system/$OLD.service"; do [[ -e $p ]] && OLD_HERE=1; done
+if [[ -n "$OLD_HERE" && -e /etc/svm-helper/config.json && ! -e /var/lib/svm-helper/.moving ]]; then
+  fail "Both $OLD and svm-helper have settings here."
+  note "Setup doesn't guess which to keep, and nothing was changed. Remove the one you don't want (/etc/$OLD or /etc/svm-helper, with its other folders), then run it again."
+  echo; exit 1
+fi
+[[ -z "$OLD_HERE" ]] || info "Found $OLD, this helper under its old name: it moves over to svm-helper"
 if [[ "${ID:-}" == ubuntu ]] && ! printf '%s\n24.04\n' "${VERSION_ID:-0}" | sort -V -C -r; then
   die "Ubuntu ${VERSION_ID:-?} is too old (it can't encrypt the password): use 24.04 or newer."
 fi
@@ -131,7 +156,7 @@ free_kb=$(df -Pk /opt | awk 'NR==2 {print $4}')
 (( free_kb > 600000 )) && ok "$((free_kb / 1024)) MB free" || die "Only $((free_kb / 1024)) MB free on /opt: it needs about 600 MB."
 tz=$(timedatectl show -p Timezone --value 2>/dev/null || echo UTC)
 info "Time zone: ${B}$tz${N}  ${D}(the weekly review and the daily check go by it)${N}"
-if [[ ( "$tz" == "UTC" || "$tz" == "Etc/UTC" ) && -z "${SVM_VMHELPER_NO_QUESTIONS:-}" ]]; then
+if [[ ( "$tz" == "UTC" || "$tz" == "Etc/UTC" ) && -z "${SVM_HELPER_NO_QUESTIONS:-}" ]]; then
   read -r -p "        ${C}?${N} Your time zone ${D}(like America/Sao_Paulo; Enter keeps UTC)${N}: " newtz </dev/tty || newtz=""
   if [[ -n "$newtz" ]]; then
     timedatectl set-timezone "$newtz" 2>>"$LOG" && ok "Time zone: $newtz" || warn "Couldn't set $newtz (see 'timedatectl list-timezones')"
@@ -177,23 +202,23 @@ fi
 [[ -n "$PY" ]] || die "It needs Python 3.10 or newer; this system has $(python3 -V 2>&1). Use Debian 12, Ubuntu 24.04 or newer."
 ok "$("$PY" -V)"
 
-getent group svm-vmhelper >/dev/null || groupadd --system svm-vmhelper
-if ! id svm-vmhelper >/dev/null 2>&1; then
-  useradd --system --gid svm-vmhelper --home-dir /var/lib/svm-vmhelper --no-create-home --shell /usr/sbin/nologin svm-vmhelper
-  ok "User svm-vmhelper (the service runs as it, without root)"
+getent group svm-helper >/dev/null || groupadd --system svm-helper
+if ! id svm-helper >/dev/null 2>&1; then
+  useradd --system --gid svm-helper --home-dir /var/lib/svm-helper --no-create-home --shell /usr/sbin/nologin svm-helper
+  ok "User svm-helper (the service runs as it, without root)"
 fi
 install -d -m 0755 "$APP"
-install -d -m 0750 -o root -g svm-vmhelper /etc/svm-vmhelper
-install -d -m 0700 -o svm-vmhelper -g svm-vmhelper /var/lib/svm-vmhelper
-install -d -m 0750 -o root -g svm-vmhelper /var/lib/svm-vmhelper-update  # root's: how an update went
+install -d -m 0750 -o root -g svm-helper /etc/svm-helper
+install -d -m 0700 -o svm-helper -g svm-helper /var/lib/svm-helper
+install -d -m 0750 -o root -g svm-helper /var/lib/svm-helper-update  # root's: how an update went
 
 # its files: only those beside this script
-for f in svm-vmhelper.py svm-vmhelper.service svm-vmhelper-update.service svm-vmhelper-update.path VERSION release-signers pool-CLAUDE.md requirements.txt requirements-build.txt LICENSE; do
+for f in svm-helper.py svm-helper.service svm-helper-update.service svm-helper-update.path VERSION release-signers pool-CLAUDE.md requirements.txt requirements-build.txt LICENSE; do
   [[ -f "$HERE/$f" ]] || die "$f isn't beside setup.sh: run it from an unpacked release."
   install -m 0644 "$HERE/$f" "$APP/$f.new"
   mv -f "$APP/$f.new" "$APP/$f"
 done
-chmod 0755 "$APP/svm-vmhelper.py"
+chmod 0755 "$APP/svm-helper.py"
 ok "The helper, from $HERE"
 
 if [[ ! -x "$APP/venv/bin/python" ]]; then
@@ -204,33 +229,104 @@ pip() { "$APP/venv/bin/pip" install -q --require-hashes "$@"; }
 run "The tools that build Python packages" pip -r "$APP/requirements-build.txt" || die "Couldn't install the Python packages."
 run "Its Python packages (checked against their checksums)" pip --no-build-isolation -r "$APP/requirements.txt" || die "Couldn't install the Python packages."
 
-cat >/usr/local/bin/svm-vmhelper <<EOF
-#!/bin/sh
-exec $APP/venv/bin/python $APP/svm-vmhelper.py "\$@"
-EOF
-chmod 0755 /usr/local/bin/svm-vmhelper
-ln -sfn svm-vmhelper /usr/local/bin/svm-helper
-# sudo on Rocky and Alma doesn't look in /usr/local/bin
-for name in svm-vmhelper svm-helper; do
-  if [[ -e "/usr/bin/$name" && ! -L "/usr/bin/$name" ]]; then
-    warn "/usr/bin/$name is another program: left as it is"
-  else
-    ln -sfn /usr/local/bin/svm-vmhelper "/usr/bin/$name"
+# Moves an install of the old name over. The old service stops only while its files are copied;
+# the new one has to run before anything of the old is removed, and if it doesn't, the old one
+# is started again.
+move_from_old() {
+  local was_active="" was_enabled="" i restarts
+  systemctl is-active --quiet "$OLD" && was_active=1
+  systemctl is-enabled --quiet "$OLD" 2>/dev/null && was_enabled=1
+  undo() {
+    systemctl stop svm-helper >>"$LOG" 2>&1 || true
+    systemctl disable svm-helper >>"$LOG" 2>&1 || true
+    find /etc/svm-helper /var/lib/svm-helper /var/lib/svm-helper-update -mindepth 1 -delete 2>>"$LOG" || true
+    [[ -z "$was_active" ]] || systemctl start "$OLD" >>"$LOG" 2>&1 || true
+    fail "$1"
+    note "The old helper ($OLD) is as it was, and nothing of it was removed. What happened is in $LOG."
+    return 1
+  }
+  # (a copy a stopped earlier run left is thrown away: the old one is where the answers are)
+  touch /var/lib/svm-helper/.moving
+  find /etc/svm-helper /var/lib/svm-helper-update -mindepth 1 -delete
+  find /var/lib/svm-helper -mindepth 1 ! -name .moving -delete
+  [[ -z "$was_active" ]] || systemctl stop "$OLD" >>"$LOG" 2>&1 || { undo "Couldn't stop $OLD."; return 1; }
+  if [[ -d /etc/$OLD ]]; then cp -a "/etc/$OLD/." /etc/svm-helper/ >>"$LOG" 2>&1 || { undo "Couldn't copy /etc/$OLD."; return 1; }; fi
+  if [[ -d /var/lib/$OLD ]]; then cp -a "/var/lib/$OLD/." /var/lib/svm-helper/ >>"$LOG" 2>&1 || { undo "Couldn't copy /var/lib/$OLD."; return 1; }; fi
+  if [[ -d /var/lib/$OLD-update ]]; then cp -a "/var/lib/$OLD-update/." /var/lib/svm-helper-update/ >>"$LOG" 2>&1 || { undo "Couldn't copy /var/lib/$OLD-update."; return 1; }; fi
+  chgrp -R svm-helper /etc/svm-helper /var/lib/svm-helper-update >>"$LOG" 2>&1 || { undo "Couldn't set who owns the copied files."; return 1; }
+  chown -R svm-helper:svm-helper /var/lib/svm-helper >>"$LOG" 2>&1 || { undo "Couldn't set who owns the copied files."; return 1; }
+  # what points at the old folders (Claude Code's links and settings) points at the new ones
+  find /var/lib/svm-helper -type l | while read -r l; do
+    t=$(readlink "$l")
+    [[ $t == /var/lib/$OLD/* || $t == /var/lib/$OLD ]] && ln -sfn "/var/lib/svm-helper${t#/var/lib/$OLD}" "$l"
+  done
+  { find /etc/svm-helper /var/lib/svm-helper -xdev -type f -size -1M ! -path '*/versions/*' -print0 |
+      xargs -0 grep -IlZ -e "$OLD" 2>/dev/null | xargs -0 -r sed -i -e "s#/var/lib/$OLD#/var/lib/svm-helper#g" -e "s#/etc/$OLD#/etc/svm-helper#g" -e "s#/opt/$OLD#/opt/svm-helper#g"; } >>"$LOG" 2>&1 || true
+  ok "Its answers, secrets, certificates and state are copied"
+  if [[ -n "$was_active" ]]; then
+    systemctl enable --now svm-helper >>"$LOG" 2>&1 || { undo "The new service didn't start."; return 1; }
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+      sleep 1
+      systemctl is-active --quiet svm-helper || break
+    done
+    restarts=$(systemctl show -p NRestarts --value svm-helper 2>/dev/null || echo 0)
+    if ! systemctl is-active --quiet svm-helper || [[ "${restarts:-0}" != 0 ]]; then
+      journalctl -u svm-helper -n 15 --no-pager >>"$LOG" 2>&1 || true
+      undo "The new service doesn't stay up."; return 1
+    fi
+    ok "svm-helper runs"
+  elif [[ -n "$was_enabled" ]]; then
+    systemctl enable svm-helper >>"$LOG" 2>&1 || true
   fi
-done
-for u in svm-vmhelper.service svm-vmhelper-update.service svm-vmhelper-update.path; do
+  # now the old one goes: its units, command, user and folders (and the old name's update unit
+  # may be what is running this: it is only taken out of the way, not stopped)
+  systemctl disable --now "$OLD-update.path" >>"$LOG" 2>&1 || true
+  systemctl disable "$OLD" >>"$LOG" 2>&1 || true
+  rm -f "/etc/systemd/system/$OLD.service" "/etc/systemd/system/$OLD-update.service" "/etc/systemd/system/$OLD-update.path"
+  systemctl daemon-reload
+  systemctl reset-failed "$OLD" "$OLD-update" >>"$LOG" 2>&1 || true
+  rm -f "/usr/local/bin/$OLD" "/usr/bin/$OLD" "/var/log/$OLD-setup.log"
+  rm -rf "/opt/${OLD:?}" "/etc/${OLD:?}" "/var/lib/${OLD:?}" "/var/lib/${OLD:?}-update"
+  userdel "$OLD" >>"$LOG" 2>&1 || true
+  getent group "$OLD" >/dev/null && groupdel "$OLD" >>"$LOG" 2>&1 || true
+  # the pool/CLAUDE.md that setup wrote for an administrator names the old command
+  for f in /root/pool/CLAUDE.md /home/*/pool/CLAUDE.md; do
+    [[ -f $f ]] && grep -q "$OLD" "$f" && sed -i "s/$OLD/svm-helper/g" "$f"
+  done
+  rm -f /var/lib/svm-helper/.moving
+  ok "$OLD is gone: svm-helper took its place"
+}
+
+# 0.2.0 had svm-helper as a link to its own command: writing through it would overwrite that
+[[ -L /usr/local/bin/svm-helper ]] && rm -f /usr/local/bin/svm-helper
+cat >/usr/local/bin/svm-helper <<EOF
+#!/bin/sh
+exec $APP/venv/bin/python $APP/svm-helper.py "\$@"
+EOF
+chmod 0755 /usr/local/bin/svm-helper
+# sudo on Rocky and Alma doesn't look in /usr/local/bin
+if [[ -e /usr/bin/svm-helper && ! -L /usr/bin/svm-helper ]]; then
+  warn "/usr/bin/svm-helper is another program: left as it is"
+else
+  ln -sfn /usr/local/bin/svm-helper /usr/bin/svm-helper
+fi
+for u in svm-helper.service svm-helper-update.service svm-helper-update.path; do
   install -m 0644 "$APP/$u" "/etc/systemd/system/$u"
 done
 systemctl daemon-reload
-systemctl enable --now svm-vmhelper-update.path >>"$LOG" 2>&1 || warn "Couldn't turn on its updates from the app"
-systemctl try-restart svm-vmhelper >>"$LOG" 2>&1 || true
-ok "Its command (svm-vmhelper), its service, and its updates from the app"
-version=$(/usr/local/bin/svm-vmhelper version 2>>"$LOG" || echo "?")
-ok "svm-vmhelper $version"
+systemctl enable --now svm-helper-update.path >>"$LOG" 2>&1 || warn "Couldn't turn on its updates from the app"
+if [[ -n "$OLD_HERE" ]]; then
+  move_from_old || { echo; exit 1; }
+else
+  systemctl try-restart svm-helper >>"$LOG" 2>&1 || true
+fi
+ok "Its command (svm-helper), its service, and its updates from the app"
+version=$(/usr/local/bin/svm-helper version 2>>"$LOG" || echo "?")
+ok "svm-helper $version"
 
 # ---------------------------------------------------------------- 3 to 7: the questions
-if [[ -n "${SVM_VMHELPER_NO_QUESTIONS:-}" ]]; then
-  echo; info "Questions skipped: run ${B}sudo svm-vmhelper setup${N} when you're ready."; echo
+if [[ -n "${SVM_HELPER_NO_QUESTIONS:-}" ]]; then
+  echo; info "Questions skipped: run ${B}sudo svm-helper setup${N} when you're ready."; echo
   exit 0
 fi
-exec /usr/local/bin/svm-vmhelper setup --from-installer </dev/tty
+exec /usr/local/bin/svm-helper setup --from-installer </dev/tty

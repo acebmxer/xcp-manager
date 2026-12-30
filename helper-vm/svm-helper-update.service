@@ -1,0 +1,10 @@
+# svm-helper: installs the newest signed release, as root, when the app asks.
+[Unit]
+Description=svm-helper: install the newest signed release
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/svm-helper/venv/bin/python /opt/svm-helper/svm-helper.py update --asked
+TimeoutStartSec=900

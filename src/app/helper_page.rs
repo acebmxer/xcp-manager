@@ -164,7 +164,7 @@ impl App {
             let outcome = if let Some(st) = st.filter(|st| !st.old()) {
                 Some((true, format!("Updated: the Helper VM is version {} now.", st.release)))
             } else if let Some((_, _, false, why)) = v.status().and_then(|st| st.update.clone()).filter(|u| u.1 >= t - 300) {
-                Some((false, format!("The update didn't work: {}.", if why.is_empty() { "see 'journalctl -u svm-vmhelper-update' on the Helper VM" } else { why.trim_end_matches('.') })))
+                Some((false, format!("The update didn't work: {}.", if why.is_empty() { "see 'journalctl -u svm-helper-update' on the Helper VM" } else { why.trim_end_matches('.') })))
             } else if now - t >= UPDATE_WITHIN {
                 Some((false, "The Helper VM didn't update in fifteen minutes: is it running, and does it reach GitHub?".to_string()))
             } else {

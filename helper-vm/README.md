@@ -1,4 +1,4 @@
-# svm-vmhelper
+# svm-helper
 
 A small Linux VM that looks after your XenServer or XCP-ng pool from outside it, through the
 pool's own API. Nothing is installed on the servers.
@@ -28,51 +28,56 @@ Quiet hours hold alerts that aren't critical and send them when quiet hours end.
    virtual TPM if your pool supports it.
 2. In the VM, download the newest release and its signature:
    ```sh
-   curl -fsSLO https://github.com/acebmxer/xcp-manager/releases/latest/download/svm-vmhelper.tar.gz
-   curl -fsSLO https://github.com/acebmxer/xcp-manager/releases/latest/download/svm-vmhelper.tar.gz.sig
+   curl -fsSLO https://github.com/acebmxer/xcp-manager/releases/latest/download/svm-helper.tar.gz
+   curl -fsSLO https://github.com/acebmxer/xcp-manager/releases/latest/download/svm-helper.tar.gz.sig
    ```
 3. Check the signature with the release key:
    ```sh
-   echo 'svm-vmhelper-release ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIR/n7Yh7sH02k20C5MD/Q2xTiVZH7P3xqfpQwfA6Edi' > signers
-   ssh-keygen -Y verify -f signers -I svm-vmhelper-release -n svm-vmhelper-release \
-     -s svm-vmhelper.tar.gz.sig < svm-vmhelper.tar.gz
+   echo 'svm-helper-release ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIR/n7Yh7sH02k20C5MD/Q2xTiVZH7P3xqfpQwfA6Edi' > signers
+   ssh-keygen -Y verify -f signers -I svm-helper-release -n svm-helper-release \
+     -s svm-helper.tar.gz.sig < svm-helper.tar.gz
    ```
-   Go on only if it says `Good "svm-vmhelper-release" signature`.
+   Go on only if it says `Good "svm-helper-release" signature`.
 4. Unpack and run setup:
    ```sh
-   tar -xzf svm-vmhelper.tar.gz
-   sudo bash svm-vmhelper/setup.sh
+   tar -xzf svm-helper.tar.gz
+   sudo bash svm-helper/setup.sh
    ```
 5. Answer its questions: your pool, where alerts go, and Claude.
 
 Use one helper per pool. A second one stands down, because two would overwrite each other's notes.
 
-If it was installed from the old `svm-vmhelper` repository, `sudo svm-vmhelper update` still
-looks there. Run steps 2 to 4 once to move it here; your answers stay.
+Up to version 0.2.0 this helper was called `svm-vmhelper`. Setup on a VM that has one moves it
+over to `svm-helper`: your answers, the pool's password, Claude's sign-in, the pinned
+certificates and its state come along, and the old service, user, folders and command are
+removed once the new service runs. If it can't, the old one keeps working and nothing is removed.
+The same happens when such a helper updates itself with **Update it**. The original Simple VM
+Manager's own helper uses these names too, so setup stops without changing anything when it
+finds that one.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `sudo svm-vmhelper status` | how it's doing, and what it did lately |
-| `sudo svm-vmhelper check` | one look now |
-| `sudo svm-vmhelper test` | a test alert to your channels |
-| `sudo svm-vmhelper review [--send]` | this week's review, now |
-| `sudo svm-vmhelper advise` | the Advisor's checklist, now |
-| `sudo svm-vmhelper xapi 'expr'` | one Python expression on the pool's API (`x` = `session.xenapi`) |
-| `sudo svm-vmhelper shell` | a Python shell on the pool's API |
-| `sudo svm-vmhelper trust` | pin the servers' certificates again, after you renew one |
-| `sudo svm-vmhelper approve vmware\|proxmox ADDRESS` | allow a conversion source (`approve list`, `approve remove ADDRESS`) |
-| `sudo svm-vmhelper setup` | the questions again |
-| `sudo svm-vmhelper update` | install the newest signed release |
-| `svm-vmhelper version` | its version |
+| `sudo svm-helper status` | how it's doing, and what it did lately |
+| `sudo svm-helper check` | one look now |
+| `sudo svm-helper test` | a test alert to your channels |
+| `sudo svm-helper review [--send]` | this week's review, now |
+| `sudo svm-helper advise` | the Advisor's checklist, now |
+| `sudo svm-helper xapi 'expr'` | one Python expression on the pool's API (`x` = `session.xenapi`) |
+| `sudo svm-helper shell` | a Python shell on the pool's API |
+| `sudo svm-helper trust` | pin the servers' certificates again, after you renew one |
+| `sudo svm-helper approve vmware\|proxmox ADDRESS` | allow a conversion source (`approve list`, `approve remove ADDRESS`) |
+| `sudo svm-helper setup` | the questions again |
+| `sudo svm-helper update` | install the newest signed release |
+| `svm-helper version` | its version |
 
 `svm-helper`, the name the app's hints use, works too.
 
 ## Converting from VMware or Proxmox
 
-Before the first conversion from a server, run `sudo svm-vmhelper approve vmware ADDRESS` or
-`sudo svm-vmhelper approve proxmox ADDRESS` on the helper VM. Compare the fingerprint it shows
+Before the first conversion from a server, run `sudo svm-helper approve vmware ADDRESS` or
+`sudo svm-helper approve proxmox ADDRESS` on the helper VM. Compare the fingerprint it shows
 with the one the server shows. Without this the helper does not send that server's password.
 
 ## Claude
@@ -90,7 +95,7 @@ what you wrote to the Advisor.
 ## Updating
 
 ```sh
-sudo svm-vmhelper update
+sudo svm-helper update
 ```
 
 Or press **Update it** on the app's Helper page, which does the same on the VM.
@@ -98,8 +103,8 @@ Or press **Update it** on the app's Helper page, which does the same on the VM.
 Nothing updates by itself. The release is refused if it is not signed with the release key or is
 older than the one installed. Your answers stay.
 
-On Rocky or Alma, 0.1.0 answers `command not found`. Update that version with
-`sudo /usr/local/bin/svm-vmhelper update`; later versions don't need the path.
+On Rocky or Alma, 0.1.0 (then called `svm-vmhelper`) answers `command not found`. Update that
+version with `sudo /usr/local/bin/svm-vmhelper update`; later versions don't need the path.
 
 ## How it's kept safe
 
@@ -116,7 +121,7 @@ why.
 
 ## Releasing
 
-Its files, `svm-vmhelper.tar.gz` and its signature, are attached to xcp-manager's releases by the
+Its files, `svm-helper.tar.gz` and its signature, are attached to xcp-manager's releases by the
 release workflow, signed with the repository secret `RELEASE_SIGNING_KEY`. Without the secret a
 release has no helper files. Its own version number is in [VERSION](VERSION).
 
