@@ -5,6 +5,11 @@ All notable changes to xcp-manager are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-31
+
+The first full release of xcp-manager: Simple VM Manager 1.33.0, made for XCP-ng and Xen Orchestra
+only and tested on XCP-ng 8.3. The Windows files are not signed yet.
+
 ### Added
 
 - Signed by GitHub too: GitHub signs every release file, so you can check with

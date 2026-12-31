@@ -1,6 +1,8 @@
 # Installing and updating
 
-Written for 0.1.0 beta 7. Only beta versions are out so far.
+Written for version 0.1.0. Which kind of install a copy is (AppImage, Fedora package,
+Debian package, Arch package or Windows) is shown after the version number in
+**Settings** and in **About this app**.
 
 ## Install
 
@@ -12,7 +14,8 @@ install commands and how to check a download are in
   Move it where you want it first, to a folder you can write to, so it can update
   itself. If you move it later, start it once from the new place.
 - **Windows:** unzip it into a folder you can write to and start
-  `xcp-manager.exe`. It isn't signed yet, so Windows shows a warning.
+  `xcp-manager.exe`. It isn't signed yet, so Windows may show "Windows protected your
+  PC": click **More info**, then **Run anyway**.
 - **From the source:** see [Build it](../README.md#build-it).
 
 Then [connect to your pool](connecting.md).
@@ -22,8 +25,8 @@ Then [connect to your pool](connecting.md).
 Looking for new versions is off until you turn it on.
 
 1. Click **Settings** (the gear).
-2. Under **Updates**, tick **Include beta versions**. Without it you aren't
-   offered a beta, and only betas are out so far.
+2. Under **Updates**, tick **Include beta versions** only if you want betas, which
+   are for testing. Without it you're offered full versions only.
 3. Click **Check now**, or tick **Look for a new version when the app starts**.
 4. When a new version is offered, click **Update**.
 
@@ -40,7 +43,7 @@ depends on how you installed:
 Your servers and settings stay.
 
 If **Include beta versions** is off and you run a beta, you're offered the last
-stable version instead, once there is one.
+stable version instead.
 
 ## Tried on a real system
 

@@ -8,7 +8,21 @@ It is a fork of
 jpaferreira-git (MIT), starting from its version 1.33.0. It is not affiliated
 with or endorsed by the makers of XCP-ng or XenServer.
 
-**In development: only beta versions are out.**
+**Tested on XCP-ng 8.3.** A pool on another version may work, but it hasn't been tried.
+
+Some features have not been tried on a real pool yet. Each page of the manual ends with
+what was and wasn't tried; the main ones are:
+
+- A scheduled update, an update of more than one server, moving VMs during an update, beta
+  updates and Rolling Pool Upgrade ([Updating servers and pools](docs/updating-servers.md)).
+- Adding a whole disk to a VM, and taking it off ([Give a VM a whole disk](docs/whole-disks.md)).
+- Making a template, and the Windows generalize script ([Make a template](docs/templates.md)).
+- Paste the clipboard on a Windows VM, and most VM actions other than those listed on
+  [VMs and their consoles](docs/vms.md).
+- Reverting snapshots ([Snapshots and schedules](docs/snapshots.md)).
+- The Helper VM's current Claude sign-in, its Helper and Advisor pages, and Update it
+  ([The Helper VM](docs/helper-vm.md)).
+- The app updating itself on Windows, Debian and Arch ([Installing and updating](docs/installing.md)).
 
 ## Manual
 
@@ -30,7 +44,8 @@ On the [releases page](https://github.com/acebmxer/xcp-manager/releases):
 - **Debian** 12 and 13, **Ubuntu** 24.04 and 26.04: the `.deb`,
   `sudo apt install ./xcp-manager_*.deb`
 - **Arch Linux:** the `.pkg.tar.zst`, `sudo pacman -U xcp-manager-*.pkg.tar.zst`
-- **Windows:** the `.zip`
+- **Windows:** the `.zip`. It is not signed yet, so Windows may stop it with "Windows protected
+  your PC": click **More info**, then **Run anyway**.
 - The [Helper VM](helper-vm/README.md): a small VM that watches your pool and
   sends alerts.
 

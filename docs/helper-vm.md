@@ -9,11 +9,7 @@ is kept safe, and what it sends to Anthropic when Claude is on are in its
 
 Make the VM and follow [Install](../helper-vm/README.md#install).
 
-**While only betas are out, the download commands there and in the app fail**
-(they look for a full release). Instead, open the
-[releases page](https://github.com/acebmxer/xcp-manager/releases), take
-`svm-helper.tar.gz` and `svm-helper.tar.gz.sig` from the newest beta, copy both
-into the VM, and carry on from the signature check.
+The download commands there and in the app fetch the newest full release.
 
 ## Use it from the app
 
@@ -34,7 +30,6 @@ asks for a fresh look, and **Dismiss** takes an item off the list.
 ## Update it
 
 When a newer helper comes with the app, the **Helper** tab offers **Update it**.
-While only betas are out, tick **Include beta versions** in **Settings** first.
 The helper must already be 0.3.1 or newer for that. See
 [Updating](../helper-vm/README.md#updating).
 
