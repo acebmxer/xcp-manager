@@ -3230,7 +3230,7 @@ impl Connection for RealConnection {
                 pd.schedules.sort_by_key(|x| x.name.to_lowercase());
             }
             Err(e) if e.code == "MESSAGE_METHOD_UNKNOWN" || e.code == "UNKNOWN_CLASS" || e.code == "MESSAGE_DEPRECATED" => {
-                pd.schedules_off = Some("This pool's version has no snapshot schedules (XenServer 7.2 and later have them).".into());
+                pd.schedules_off = Some("This pool's version has no snapshot schedules.".into());
             }
             Err(_) => {}
         }
@@ -3269,7 +3269,7 @@ impl Connection for RealConnection {
                 pd.usbs.sort_by(|a, b| (&a.host, &a.path).cmp(&(&b.host, &b.path)));
             }
             Err(e) if e.code == "MESSAGE_METHOD_UNKNOWN" || e.code == "UNKNOWN_CLASS" || e.code == "MESSAGE_DEPRECATED" => {
-                pd.usb_off = Some("This pool's version can't pass USB devices to VMs (XenServer 7.3 and later can).".into());
+                pd.usb_off = Some("This pool's version can't pass USB devices to VMs.".into());
             }
             Err(_) => {}
         }
