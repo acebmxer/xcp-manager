@@ -2136,6 +2136,10 @@ impl RealConnection {
             if blocked.as_object().map_or(false, |o| o.contains_key("pool_migrate") || o.contains_key("migrate_send")) {
                 out.retain(|o| o.0 != vm);
                 out.push((vm, "VM_MIGRATE_BLOCKED".into()));
+            } else if self.call("VM.get_affinity", vec![json!(vm)], t)?.as_str() == Some(host) {
+                // (tied to this server: only shut down, never moved, even when its disks are here too)
+                out.retain(|o| o.0 != vm);
+                out.push((vm, "VM_AFFINITY_HOST".into()));
             } else if out.iter().any(|o| o.0 == vm) {
                 continue;
             } else if self.call("VM.get_attached_PCIs", vec![json!(vm)], t)?.as_array().map_or(false, |a| !a.is_empty()) {
@@ -7881,7 +7885,8 @@ impl Connection for DemoConnection {
             .iter()
             .filter(|v| v.host.as_deref() == Some(host) && matches!(v.power, PowerState::Running | PowerState::Paused))
             .filter_map(|v| match (v.storage_host.as_deref() == Some(host), other) {
-                _ if extra.iter().any(|e| e.0 == v.rref && e.1 == "VM_MIGRATE_BLOCKED") => Some((v.rref.clone(), "VM_MIGRATE_BLOCKED".to_string())),
+                _ if extra.iter().any(|e| e.0 == v.rref && matches!(e.1.as_str(), "VM_MIGRATE_BLOCKED" | "VM_AFFINITY_HOST")) => extra.iter().find(|e| e.0 == v.rref).map(|e| (v.rref.clone(), e.1.clone())),
+                _ if v.affinity.as_deref() == Some(host) => Some((v.rref.clone(), "VM_AFFINITY_HOST".to_string())),
                 (true, _) => Some((v.rref.clone(), format!("VM_REQUIRES_SR {} {}", v.rref, v.disks.first().map_or("", |x| x.sr.as_str())))),
                 (false, false) => Some((v.rref.clone(), "NO_HOSTS_AVAILABLE".to_string())),
                 _ => extra.iter().find(|e| e.0 == v.rref).map(|e| (v.rref.clone(), e.1.clone())),

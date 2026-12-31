@@ -64,7 +64,8 @@ All notable changes to xcp-manager are listed here. The format follows
   so, and is turned off only because you chose it), or, when its disks are on the server's own
   storage, move it with its disks to another server's storage while its server updates (moved
   back with its disks after). A VM flagged not to migrate is only ever shut down, never moved,
-  even when its disks are on the server's own storage too. Cancelling changes nothing. For a pool it asks once, before any
+  even when its disks are on the server's own storage too; so is a VM tied to the server being
+  updated (its affinity), and it starts again on that server. Cancelling changes nothing. For a pool it asks once, before any
   server is touched; a VM that can't move only later in the run is asked about then.
 - View only: nothing that changes a server or a VM is sent, and consoles take no
   keys or clicks. It is on until turned off in Settings.

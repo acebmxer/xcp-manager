@@ -298,6 +298,7 @@ pub(crate) fn why_stuck(reason: &str) -> String {
         "VM_REQUIRES_NETWORK" => "its network isn't on the other servers".into(),
         "VM_LACKS_FEATURE" | "VM_LACKS_FEATURE_SUSPEND" | "VM_MISSING_PV_DRIVERS" | "VM_OLD_PV_DRIVERS" => "it hasn't the guest tools to move".into(),
         "VM_HAS_PCI_ATTACHED" | "VM_REQUIRES_GPU" | "VM_HAS_VGPU" | "VGPU_TYPE_NOT_SUPPORTED" | "VM_HAS_SRIOV_VIF" => "it uses a device of this server (PCI passthrough)".into(),
+        "VM_AFFINITY_HOST" => "it is tied to this server (its affinity)".into(),
         "VM_MIGRATE_BLOCKED" | "OPERATION_BLOCKED" => "it is set not to be migrated (the do-not-migrate flag)".into(),
         "" => "the server didn't say why".into(),
         "NO_ROOM" => "no other server has the memory, and storage that takes running VMs' disks, for it".into(),
@@ -2281,6 +2282,31 @@ mod tests {
         r.set_asker(ask);
         run_host(&conn, &asked_plan(&conn, "host-b"), &r, &|_, _| {}).unwrap();
         assert_eq!(vm_state(&conn, "vm-mail"), (PowerState::Running, Some("host-b".to_string())));
+    }
+
+    /// A VM tied to its server (affinity) is asked about and only offered the shut down, even with
+    /// its disks on that server's own storage; it starts again on its own server.
+    #[test]
+    fn a_vm_tied_to_its_server_is_only_shut_down() {
+        let conn = crate::conn::DemoConnection::new();
+        conn.stuck_extra.lock().unwrap().extend([("vm-mail".to_string(), "VM_AFFINITY_HOST".to_string()), ("vm-web".to_string(), "VM_AFFINITY_HOST".to_string())]);
+        let (ask, calls) = answering(Some(Choice::Carry));
+        let r = UpdateRun::new(Arc::new(Trace::default()));
+        r.set_asker(ask);
+        let why = run_host(&conn, &asked_plan(&conn, "host-b"), &r, &|_, _| panic!("it must not restart")).unwrap_err();
+        assert!(why.contains("can't be moved with its disks"), "{}", why);
+        {
+            let c = calls.lock().unwrap();
+            assert!(c[0][0].why.contains("tied to this server") && !c[0][0].carryable);
+        }
+        assert_eq!(vm_state(&conn, "vm-mail"), (PowerState::Running, Some("host-b".to_string())));
+        // (on its own server, with only the shut down answered: halted, then started on it again)
+        let (ask, calls) = answering(Some(Choice::ShutDown));
+        let r = UpdateRun::new(Arc::new(Trace::default()));
+        r.set_asker(ask);
+        run_host(&conn, &asked_plan(&conn, "host-a"), &r, &|_, _| {}).unwrap();
+        assert_eq!(calls.lock().unwrap()[0].iter().map(|v| v.vm.as_str()).collect::<Vec<_>>(), vec!["vm-web"]);
+        assert_eq!(vm_state(&conn, "vm-web"), (PowerState::Running, Some("host-a".to_string())));
     }
 
     /// For the whole pool, one question up front, before any server is touched; cancelled, none is.
