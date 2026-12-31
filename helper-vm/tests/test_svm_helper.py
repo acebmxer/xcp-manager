@@ -67,7 +67,7 @@ class FakePool:
         self.plugin_calls = []
         self.other_config = {}
         self.hosts = {
-            "H1": {"uuid": "u-h1", "name_label": "tico", "address": "127.0.0.1", "enabled": True, "metrics": "M1", "other_config": {"boot_time": str(now - 3600)}, "software_version": {"product_brand": "XenServer", "product_version": "8.4"}},
+            "H1": {"uuid": "u-h1", "name_label": "tico", "address": "127.0.0.1", "enabled": True, "metrics": "M1", "other_config": {"boot_time": str(now - 3600)}, "software_version": {"product_brand": "XCP-ng", "product_version": "8.4"}},
             "H2": {"uuid": "u-h2", "name_label": "godofredo", "address": "127.0.0.2", "enabled": True, "metrics": "M2", "other_config": {"boot_time": str(now - 600)}, "software_version": {}},
         }
         self.srs = {
@@ -771,7 +771,7 @@ class FakeXapi:
         if method == "pool.get_master":
             return ok("OpaqueRef:h1")
         if method == "host.get_all_records":
-            return ok({"OpaqueRef:h1": {"uuid": "u-h1", "name_label": "tico", "address": self.address, "software_version": {"product_brand": "XenServer", "product_version": "8.4.0"}}})
+            return ok({"OpaqueRef:h1": {"uuid": "u-h1", "name_label": "tico", "address": self.address, "software_version": {"product_brand": "XCP-ng", "product_version": "8.4.0"}}})
         if method == "VM.get_all_records":
             return ok({"OpaqueRef:v1": {"uuid": "u-v1", "name_label": "Home Assistant", "is_a_template": False, "is_a_snapshot": False, "is_control_domain": False, "resident_on": "OpaqueRef:h1", "other_config": {}}})
         if method == "pool.get_uuid":
@@ -888,7 +888,7 @@ class Connection(unittest.TestCase):
             builtins.input, gp.getpass = real_input, real_getpass
         text = out.getvalue()
         self.assertIn("is a member: its coordinator is " + self.caddr, text)
-        self.assertIn("Pool home: 1 server, 1 VMs, XenServer 8.4.0", text)
+        self.assertIn("Pool home: 1 server, 1 VMs, XCP-ng 8.4.0", text)
         self.assertEqual(conf["pool"], {"hosts": [self.caddr], "user": "root", "pins": [self.fp]})
         self.assertEqual(sec["pool_password"], "secret")
         self.assertEqual(name, "home")

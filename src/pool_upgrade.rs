@@ -1,5 +1,5 @@
 //! Rolling Pool Upgrade: a pool's servers moved to a new major version (XCP-ng 8.3 to 9.0,
-//! XenServer 8.4 to 9, and so on), one at a time, the coordinator first, as XenCenter's Rolling Pool Upgrade does. Each
+//! XCP-ng 8.3 to 8.4, and so on), one at a time, the coordinator first, as XenCenter's Rolling Pool Upgrade does. Each
 //! is emptied (its VMs moved live to the others; one that can't move stops it, unless chosen to
 //! be shut down), restarted into the new version's installer, which upgrades it, waited for, made
 //! to take VMs again, and its VMs brought back.
@@ -309,7 +309,7 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// The version it goes to, in words: "XenServer 9.0.0", or "the new version".
+    /// The version it goes to, in words: "XCP-ng 9.0.0", or "the new version".
     pub fn to(&self) -> String {
         self.target.as_ref().map_or_else(|| "the new version".to_string(), |t| format!("{} {}", self.brand, t))
     }
@@ -612,7 +612,7 @@ pub struct UpgradeView {
     /// The pools to choose from (when there's more than one), and the one shown.
     pub pools: Vec<(u32, String)>,
     pub name: String,
-    /// Its product's name ("XenServer").
+    /// Its product's name ("XCP-ng").
     pub brand: String,
     /// Its servers, the coordinator first.
     pub hosts: Vec<UpHost>,
@@ -962,17 +962,17 @@ mod tests {
 
     #[test]
     fn which_servers_and_in_what_order() {
-        let pool = vec![host("h2", "xenserver-teco", "8.4.0", false), host("h1", "tico", "8.4.0", true), host("h3", "godofredo", "8.4.0", false)];
+        let pool = vec![host("h2", "xcpng-teco", "8.4.0", false), host("h1", "tico", "8.4.0", true), host("h3", "godofredo", "8.4.0", false)];
         let names = |hs: Vec<UpHost>| hs.into_iter().map(|h| h.name).collect::<Vec<_>>();
         // the coordinator first, then by name
-        assert_eq!(names(to_upgrade(&pool, Some("9.0.0"))), ["tico", "godofredo", "xenserver-teco"]);
-        assert_eq!(names(to_upgrade(&pool, None)), ["tico", "godofredo", "xenserver-teco"]);
+        assert_eq!(names(to_upgrade(&pool, Some("9.0.0"))), ["tico", "godofredo", "xcpng-teco"]);
+        assert_eq!(names(to_upgrade(&pool, None)), ["tico", "godofredo", "xcpng-teco"]);
         // run again after the coordinator and one more were done: the rest
         let mut half = pool.clone();
         half[1].version = "9.0.0".into();
         half[2].version = "9.0.0".into();
-        assert_eq!(names(to_upgrade(&half, Some("9.0.0"))), ["xenserver-teco"]);
-        assert_eq!(names(to_upgrade(&half, None)), ["xenserver-teco"]);
+        assert_eq!(names(to_upgrade(&half, Some("9.0.0"))), ["xcpng-teco"]);
+        assert_eq!(names(to_upgrade(&half, None)), ["xcpng-teco"]);
         // all there already, or files for an older version
         assert!(to_upgrade(&half.iter().map(|h| UpHost { version: "9.0.0".into(), ..h.clone() }).collect::<Vec<_>>(), Some("9.0.0")).is_empty());
         assert!(to_upgrade(&pool, Some("8.2.1")).is_empty());
@@ -1012,7 +1012,7 @@ mod tests {
     fn checked_on_the_demo() {
         let conn = DemoConnection::new();
         // the demo's Mail Relay has its disks on demo-host-02's own storage
-        let c = check(&conn, &demo_ask(&conn, How::ByItself, "http://files.demo.lan/xs9/", Stuck::Keep), "XenServer");
+        let c = check(&conn, &demo_ask(&conn, How::ByItself, "http://files.demo.lan/xs9/", Stuck::Keep), "XCP-ng");
         assert_eq!(c.target.as_ref().map(|t| t.0.as_str()), Some("9.0.0"));
         assert!(c.eua.is_some());
         assert_eq!(c.hosts.len(), 2);
@@ -1020,10 +1020,10 @@ mod tests {
         assert_eq!(vms.standing, Standing::Bad, "{}", vms.text);
         assert!(!c.ok());
         // shut down for it: it can go
-        let c = check(&conn, &demo_ask(&conn, How::ByItself, "http://files.demo.lan/xs9/", Stuck::ShutDown), "XenServer");
+        let c = check(&conn, &demo_ask(&conn, How::ByItself, "http://files.demo.lan/xs9/", Stuck::ShutDown), "XCP-ng");
         assert!(c.ok(), "{:?}", c.rows.iter().map(|r| (&r.title, &r.text)).collect::<Vec<_>>());
         // files it can't reach
-        let c = check(&conn, &demo_ask(&conn, How::ByItself, "http://files.demo.lan/wrong/", Stuck::ShutDown), "XenServer");
+        let c = check(&conn, &demo_ask(&conn, How::ByItself, "http://files.demo.lan/wrong/", Stuck::ShutDown), "XCP-ng");
         assert!(!c.ok());
         assert!(c.rows.iter().any(|r| r.title == "Installation files" && r.text.contains("404")));
     }
@@ -1032,16 +1032,16 @@ mod tests {
     fn upgraded_one_at_a_time_and_vms_back() {
         let conn = DemoConnection::new();
         let ask = demo_ask(&conn, How::ByItself, "http://files.demo.lan/xs9/", Stuck::ShutDown);
-        let c = check(&conn, &ask, "XenServer");
+        let c = check(&conn, &ask, "XCP-ng");
         let d = conn.fetch(0).unwrap();
         let on = |d: &PoolData, h: &str| d.vms.iter().filter(|v| v.host.as_deref() == Some(h) && v.power == PowerState::Running).map(|v| v.rref.clone()).collect::<Vec<_>>();
         let (on_a, on_b) = (on(&d, "host-a"), on(&d, "host-b"));
         assert!(!on_a.is_empty() && !on_b.is_empty());
-        let plan = Plan { how: How::ByItself, url: ask.url.clone(), target: Some("9.0.0".into()), brand: "XenServer".into(), stuck: Stuck::ShutDown, hosts: c.hosts.clone(), vm_names: ask.vm_names.clone() };
+        let plan = Plan { how: How::ByItself, url: ask.url.clone(), target: Some("9.0.0".into()), brand: "XCP-ng".into(), stuck: Stuck::ShutDown, hosts: c.hosts.clone(), vm_names: ask.vm_names.clone() };
         let up = UpgradeRun::new(UpdateRun::new(Arc::new(Trace::default())));
         let order = Mutex::new(vec![]);
         let said = run(&conn, &plan, &up, &|h, back| order.lock().unwrap().push((h.to_string(), back))).unwrap();
-        assert!(said.starts_with("every server is on XenServer 9.0.0 now. Next"), "{}", said);
+        assert!(said.starts_with("every server is on XCP-ng 9.0.0 now. Next"), "{}", said);
         assert!(up.steps.left().is_empty(), "{:?}", up.steps.left());
         // the coordinator first, each back before the next
         assert_eq!(*order.lock().unwrap(), vec![("host-a".to_string(), false), ("host-a".to_string(), true), ("host-b".to_string(), false), ("host-b".to_string(), true)]);
@@ -1055,8 +1055,8 @@ mod tests {
     fn stopped_after_a_server_and_carried_on_after() {
         let conn = DemoConnection::new();
         let ask = demo_ask(&conn, How::ByItself, "http://files.demo.lan/xs9/", Stuck::ShutDown);
-        let c = check(&conn, &ask, "XenServer");
-        let plan = Plan { how: How::ByItself, url: ask.url.clone(), target: Some("9.0.0".into()), brand: "XenServer".into(), stuck: Stuck::ShutDown, hosts: c.hosts.clone(), vm_names: ask.vm_names.clone() };
+        let c = check(&conn, &ask, "XCP-ng");
+        let plan = Plan { how: How::ByItself, url: ask.url.clone(), target: Some("9.0.0".into()), brand: "XCP-ng".into(), stuck: Stuck::ShutDown, hosts: c.hosts.clone(), vm_names: ask.vm_names.clone() };
         let up = UpgradeRun::new(UpdateRun::new(Arc::new(Trace::default())));
         // Stop After This Server, pressed while the coordinator upgrades
         let said = run(&conn, &plan, &up, &|h, back| {
@@ -1065,18 +1065,18 @@ mod tests {
             }
         })
         .unwrap();
-        assert_eq!(said, "demo-host-01 on XenServer 9.0.0; stopped there, as asked");
-        assert!(up.steps.left().iter().any(|l| l.starts_with("demo-host-02 is still on 8.4.0")), "{:?}", up.steps.left());
+        assert_eq!(said, "demo-host-01 on XCP-ng 9.0.0; stopped there, as asked");
+        assert!(up.steps.left().iter().any(|l| l.starts_with("demo-host-02 is still on 8.3.0")), "{:?}", up.steps.left());
         let d = conn.fetch(0).unwrap();
         let version = |h: &str| d.hosts.iter().find(|x| x.rref == h).map(|x| (x.version.clone(), x.enabled)).unwrap();
-        assert_eq!((version("host-a"), version("host-b")), (("9.0.0".to_string(), true), ("8.4.0".to_string(), true)));
+        assert_eq!((version("host-a"), version("host-b")), (("9.0.0".to_string(), true), ("8.3.0".to_string(), true)));
         // run again: only the one left
         let again = demo_ask(&conn, How::ByItself, "http://files.demo.lan/xs9/", Stuck::ShutDown);
-        let c = check(&conn, &again, "XenServer");
+        let c = check(&conn, &again, "XCP-ng");
         assert_eq!(c.hosts.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), vec!["demo-host-02"]);
         let plan = Plan { hosts: c.hosts.clone(), ..plan };
         let up = UpgradeRun::new(UpdateRun::new(Arc::new(Trace::default())));
-        assert_eq!(run(&conn, &plan, &up, &|_, _| {}).unwrap(), "demo-host-02 is on XenServer 9.0.0 now. Next, the new version's updates: Updates, on the toolbar");
+        assert_eq!(run(&conn, &plan, &up, &|_, _| {}).unwrap(), "demo-host-02 is on XCP-ng 9.0.0 now. Next, the new version's updates: Updates, on the toolbar");
         assert!(conn.fetch(0).unwrap().hosts.iter().all(|h| h.version == "9.0.0"));
     }
 
@@ -1084,7 +1084,7 @@ mod tests {
     fn by_hand_waits_and_a_skipped_coordinator_stops_it() {
         let conn = DemoConnection::new();
         let ask = demo_ask(&conn, How::ByHand, "", Stuck::ShutDown);
-        let plan = Plan { how: How::ByHand, url: String::new(), target: None, brand: "XenServer".into(), stuck: Stuck::ShutDown, hosts: to_upgrade(&ask.hosts, None), vm_names: ask.vm_names.clone() };
+        let plan = Plan { how: How::ByHand, url: String::new(), target: None, brand: "XCP-ng".into(), stuck: Stuck::ShutDown, hosts: to_upgrade(&ask.hosts, None), vm_names: ask.vm_names.clone() };
         let up = Arc::new(UpgradeRun::new(UpdateRun::new(Arc::new(Trace::default()))));
         let answering = up.clone();
         let t = std::thread::spawn(move || {
@@ -1100,6 +1100,6 @@ mod tests {
         assert!(out.unwrap_err().contains("the coordinator is upgraded before the others"));
         // put back as it was: taking VMs, nothing upgraded
         let d = conn.fetch(0).unwrap();
-        assert!(d.hosts.iter().all(|h| h.version == "8.4.0" && h.enabled));
+        assert!(d.hosts.iter().all(|h| h.version == "8.3.0" && h.enabled));
     }
 }

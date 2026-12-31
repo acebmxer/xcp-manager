@@ -1,6 +1,6 @@
 //! A server's tools, from the "…" menu on its page (and a pool's): Back Up and Restore From
 //! Backup (its own system, in a .xbk file), the Server Status Report (its logs and settings, as
-//! XenServer's support asks for them) and Change Root Password (the pool's).
+//! XCP-ng's support asks for them) and Change Root Password (the pool's).
 
 use crate::app::{dialog_button, dialog_buttons, dialog_window, field_label, text_field, Look};
 use crate::model::*;

@@ -1,7 +1,7 @@
 //! What's run in a VM before it leaves its old hypervisor, so it starts on XCP-ng.
 //!
 //! - **Windows** starts from a disk that XCP-ng shows it as an IDE (or NVMe) drive until its
-//!   XenServer VM Tools are in. A Windows installed on VMware's SCSI or Proxmox's VirtIO has
+//!   guest tools are in. A Windows installed on VMware's SCSI or Proxmox's VirtIO has
 //!   those drivers set to load only when asked, and stops at a blue screen
 //!   (INACCESSIBLE_BOOT_DEVICE, 0x7B). The command sets them to load at boot. Nothing else
 //!   changes.

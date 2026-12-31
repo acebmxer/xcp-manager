@@ -1291,7 +1291,7 @@ def pool_offset(look):
 
 def last_expected(frequency, schedule, now, offset=0):
     """When a snapshot schedule should last have run, on the pool's clock (`offset` seconds from
-    UTC), as XenServer's vmss plugin works it out; seconds since 1970, None when unreadable."""
+    UTC), as XCP-ng's vmss plugin works it out; seconds since 1970, None when unreadable."""
     try:
         minute = int(schedule.get("min", "0"))
         t = datetime.datetime.fromtimestamp(now + offset, datetime.timezone.utc).replace(tzinfo=None)
@@ -1427,7 +1427,7 @@ def schedules(look):
             continue
         last_run = xen_epoch(v.get("last_run_time"))
         if last_run <= 0:
-            continue  # never run: XenServer's plugin runs it at its first look
+            continue  # never run: XCP-ng's plugin runs it at its first look
         expected = last_expected(v.get("frequency", ""), v.get("schedule") or {}, now, offset)
         if expected is None or last_run >= expected - 60:
             continue
@@ -1458,7 +1458,7 @@ def facts_for_claude(look):
     for h in look.hosts.values():
         m = hm.get(h.get("metrics"), {})
         hosts.append({"name": h.get("name_label"), "on": bool(m.get("live")), "coordinator": h.get("uuid") == (look.hosts.get(look.master) or {}).get("uuid")})
-    return {"pool": look.pool_name, "servers": hosts, "product": (look.hosts.get(look.master) or {}).get("software_version", {}).get("product_brand", "XenServer")}
+    return {"pool": look.pool_name, "servers": hosts, "product": (look.hosts.get(look.master) or {}).get("software_version", {}).get("product_brand", "XCP-ng")}
 
 
 def forward(look):
@@ -2173,7 +2173,7 @@ def advisor_checks(x, conf, state, now=None, load=None):
     def vm_care():
         none = [v.get("name_label") for v in running.values() if not gms.get(v.get("guest_metrics"), {}).get("PV_drivers_detected")]
         if none:
-            check("vm_tools", "vms", "warn", n_of(none, "%d running VM without VM Tools", "%d running VMs without VM Tools"), "Without them a VM's disks and network are slower, it can't be shut down cleanly from outside, and its memory and IP address don't show. Install the XenServer VM Tools in it.", none)
+            check("vm_tools", "vms", "warn", n_of(none, "%d running VM without VM Tools", "%d running VMs without VM Tools"), "Without them a VM's disks and network are slower, it can't be shut down cleanly from outside, and its memory and IP address don't show. Install the guest tools in it.", none)
         else:
             check("vm_tools", "vms", "ok", "Every running VM has its VM Tools")
         ordered = set(i.get("uuid") for i in ((settings.get("start_order") or {}).get("vms") or []) if (settings.get("start_order") or {}).get("on"))

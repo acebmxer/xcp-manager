@@ -110,7 +110,7 @@ pub struct VmInfo {
     pub ha: String,
     /// Its snapshots, the newest first.
     pub snapshots: Vec<SnapshotInfo>,
-    /// The snapshot schedule it's on (XenServer's VMSS), if any.
+    /// The snapshot schedule it's on (XCP-ng's VMSS), if any.
     pub schedule: Option<String>,
     /// The snapshot its current state comes from: the last one taken, or the one it was last
     /// put back to.
@@ -603,7 +603,7 @@ pub struct HostInfo {
     pub unreachable: bool,
     /// When it last started, in seconds since 1970 (its other_config's boot_time).
     pub boot_time: Option<i64>,
-    /// Its product's name, like "XenServer" or "XCP-ng".
+    /// Its product's name, like "XCP-ng".
     pub brand: String,
     /// The storage it saves suspended VMs' memory to, and crash dumps to (as set, even if that
     /// storage is gone).
@@ -720,7 +720,7 @@ impl HostInfo {
         Some(WakeTarget { mac: n.mac.clone(), broadcast: broadcast_of(&n.ip, &n.netmask).map(|b| b.to_string()).unwrap_or_default() })
     }
 
-    /// Its version with its product's name: "XenServer 8.4.0".
+    /// Its version with its product's name: "XCP-ng 8.3.0".
     pub fn version_text(&self) -> String {
         match (self.brand.is_empty(), self.version.is_empty()) {
             (_, true) => String::new(),
@@ -1058,7 +1058,7 @@ impl Every {
 /// The days of the week as a snapshot schedule names them, Monday first.
 pub const WEEK_DAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
 
-/// A pool's snapshot schedule (XenServer's VMSS): when it takes a snapshot of each of its VMs,
+/// A pool's snapshot schedule (XCP-ng's VMSS): when it takes a snapshot of each of its VMs,
 /// and how many of them it keeps (deleting the oldest it took).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScheduleInfo {
@@ -1766,7 +1766,7 @@ impl PoolData {
         })
     }
 
-    /// Its servers' versions ("XenServer 8.4.0"), the coordinator's first: more than one while
+    /// Its servers' versions ("XCP-ng 8.3.0"), the coordinator's first: more than one while
     /// it's being upgraded.
     pub fn versions(&self) -> Vec<String> {
         let mut hosts: Vec<&HostInfo> = self.hosts.iter().collect();
@@ -1781,7 +1781,7 @@ impl PoolData {
     }
 
     /// Settings that point to storage that's gone (deleted, forgotten): what each is, and the
-    /// reference. XenServer uses them when moving a VM's disks (its snapshots, its saved memory).
+    /// reference. XCP-ng uses them when moving a VM's disks (its snapshots, its saved memory).
     pub fn gone_storage(&self) -> Vec<(String, String)> {
         let gone = |r: &str| self.sr(r).is_none();
         let mut out = vec![];
@@ -2538,7 +2538,7 @@ mod iso_tests {
 
     #[test]
     fn nfs_probe_answer_read() {
-        // as XenServer's NFS driver puts it in SR_BACKEND_FAILURE_101's details
+        // as XCP-ng's NFS driver puts it in SR_BACKEND_FAILURE_101's details
         let answer = "<?xml version=\"1.0\" ?>\n<nfs-exports>\n\t<Export>\n\t\t<Target>192.168.1.50</Target>\n\t\t<Path>/srv/xen</Path>\n\t\t<Accesslist>192.168.1.0/24</Accesslist>\n\t</Export>\n\t<Export>\n\t\t<Target>192.168.1.50</Target>\n\t\t<Path>/mnt/isos</Path>\n\t\t<Accesslist>*</Accesslist>\n\t</Export>\n</nfs-exports>";
         assert_eq!(nfs_exports(answer), vec!["/mnt/isos".to_string(), "/srv/xen".to_string()]);
         assert!(nfs_exports("The request is missing the serverpath parameter").is_empty());
@@ -2705,7 +2705,7 @@ mod iso_tests {
         assert!(!p.mem_inside);
         assert_eq!(rrd_end(json), Some(110));
         assert_eq!(rrd_end("<xport><meta><start>1</start><end>1700000600</end></meta></xport>"), Some(1700000600));
-        // a XenServer's: its numbers in quotes, NaN bare
+        // an XCP-ng server's: its numbers in quotes, NaN bare
         let quoted = r#"{"meta":{"start":"100","step":"5","end":"110","rows":"2","columns":"3","legend":["AVERAGE:vm:u1:cpu0","AVERAGE:vm:u1:cpu1","AVERAGE:vm:u2:cpu0"]},
             "data":[{"t":"110","values":["0.5","0.3",NaN]},{"t":"105","values":[0.1,NaN,"0.9"]}]}"#;
         let p = parse_rrd_updates(quoted, "u1");

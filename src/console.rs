@@ -8,14 +8,14 @@
 //! keyboard; otherwise as X11 keysyms. The demo server's VMs show a pretend text console instead.
 //!
 //! The clipboard: text a console puts on its clipboard (RFB ServerCutText: a server's text console
-//! when text is selected with the mouse, a Windows VM with XenServer VM Tools when something is
+//! when text is selected with the mouse, a Windows VM with guest tools when something is
 //! copied there) comes onto this computer's, only within seconds of a key or a click on the
 //! console (a VM can't fill this computer's clipboard while you're elsewhere), without control
 //! characters, and up to 1 MB. This computer's never goes to the VM by a key: Ctrl+V
 //! and Ctrl+Shift+V reach the VM as keys (the first time, a note says where to paste ours). It goes
 //! only when asked, from the Actions menu: "Type the clipboard" types it, a key for each character;
-//! on a Windows VM with VM Tools, "Paste the clipboard" gives it to them (ClientCutText, which
-//! XenServer's QEMU hands its VM Tools) and presses Ctrl+V. Older VM Tools, and the login screen,
+//! on a Windows VM with guest tools, "Paste the clipboard" gives it to them (ClientCutText, which
+//! XCP-ng's QEMU hands its guest tools) and presses Ctrl+V. Older guest tools, and the login screen,
 //! don't take it, and nothing tells: a note says to type it then.
 
 use crate::app::{dialog_button, Look};
@@ -176,7 +176,7 @@ enum Input {
     StopTyping,
 }
 
-/// Keys waiting to be sent, one at a time, so the VM takes every one. XenServer's QEMU passes a key
+/// Keys waiting to be sent, one at a time, so the VM takes every one. XCP-ng's QEMU passes a key
 /// on to the VM every 10 ms and drops what comes once about 340 are waiting: a clipboard typed any
 /// faster loses keys part way, a Shift let go among them, and the rest comes out scrambled.
 #[derive(Default)]
@@ -1754,7 +1754,7 @@ pub struct ConsoleView {
     pub share_clipboard: bool,
     /// The mouse wheel's turn not sent yet (a part of a step).
     wheel: f32,
-    /// A Windows VM with XenServer VM Tools (the app's): they take this computer's clipboard,
+    /// A Windows VM with guest tools (the app's): they take this computer's clipboard,
     /// for Paste the clipboard.
     pub vm_tools: bool,
     /// The clipboard asked of the window (it comes as a Paste event a frame later), what for, and

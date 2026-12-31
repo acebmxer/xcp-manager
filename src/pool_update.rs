@@ -385,7 +385,7 @@ pub fn run(conn: &dyn Connection, plan: &Plan, r: &UpdateRun, restarting: &dyn F
         r.end(i, StepState::Done, "");
     }
     // each server taking VMs before or not: as it is after. (Installing stops a server taking VMs,
-    // as XenServer does it, and nothing starts it again; a restart may.)
+    // as XCP-ng does it, and nothing starts it again; a restart may.)
     let took: std::collections::HashMap<String, bool> = plan.hosts.iter().map(|h| (h.rref.clone(), conn.host_enabled(&h.rref).unwrap_or(true))).collect();
     let (mut updated, mut restarted, mut later): (usize, usize, Vec<String>) = (0, 0, vec![]);
     let todo: Vec<&PlanHost> = plan.hosts.iter().filter(|h| h.updates > 0 || (h.pending_restart && plan.restart)).collect();
@@ -2206,7 +2206,7 @@ mod tests {
 
     #[test]
     fn servers_take_vms_after_as_before() {
-        // (the demo stops a server taking VMs as it installs, as XenServer does)
+        // (the demo stops a server taking VMs as it installs, as XCP-ng does)
         let conn = crate::conn::DemoConnection::new();
         let found = conn.pool_updates().unwrap();
         let d = conn.fetch(0).unwrap();

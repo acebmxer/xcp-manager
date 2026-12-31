@@ -96,7 +96,7 @@ pub struct MoveDialog {
     /// What's chosen: the server, and each disk's storage.
     host: String,
     to: Vec<String>,
-    /// Settings of the pool's pointing to storage that's gone (XenServer uses them when moving a
+    /// Settings of the pool's pointing to storage that's gone (XCP-ng uses them when moving a
     /// running VM's disks).
     gone: Vec<String>,
     /// Its CPUs; how busy each server's CPUs are now, and its own (0 to 1: read while it's open).

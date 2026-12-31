@@ -2,7 +2,7 @@
 //! and writes the physical disk itself, as a NAS (TrueNAS, say) wants its disks. XenCenter has
 //! nothing for it: it's done by hand, in the server's shell.
 //!
-//! XenServer hands a disk over through storage of type udev: a folder on the server whose entries
+//! XCP-ng hands a disk over through storage of type udev: a folder on the server whose entries
 //! are links to disks, each a disc (VDI) of that storage. "Removable storage" is one, for USB
 //! drives. For the disks inside a server this app has another, "Whole disks", on FOLDER, whose
 //! links are named after each disk's maker, model and serial number: a disk keeps its link (and
@@ -48,7 +48,7 @@ pub const REPORT_KEY: &str = "svm-whole-disks";
 /// - `used`, unless it can be opened exclusively (the kernel refuses while it, or a part of it,
 ///   is mounted, or part of LVM, RAID, multipath or ZFS in use) and nothing on it says it's part
 ///   of LVM, RAID or multipath, in use or not (a storage unplugged for now). LVM's bare label,
-///   with no volume group, doesn't count: XenServer leaves one on the disk of a storage it
+///   with no volume group, doesn't count: XCP-ng leaves one on the disk of a storage it
 ///   destroyed. Anything that can't be told (no lasting name, no python) counts as used;
 /// - linked now, else.
 ///

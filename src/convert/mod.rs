@@ -298,7 +298,7 @@ pub fn base64_decode(text: &str) -> Vec<u8> {
     out
 }
 
-/// A MAC as XenServer writes it: lower case, colons.
+/// A MAC as XCP-ng writes it: lower case, colons.
 pub fn norm_mac(mac: &str) -> String {
     let hex: String = mac.chars().filter(|c| c.is_ascii_hexdigit()).collect::<String>().to_lowercase();
     if hex.len() != 12 {

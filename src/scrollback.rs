@@ -1,5 +1,5 @@
 //! A text console's history, kept by the app. Linux took the scrollback out of its text console
-//! (5.9), and XenServer shows a VM only as a picture, so the wheel had nothing to scroll there. The
+//! (5.9), and XCP-ng shows a VM only as a picture, so the wheel had nothing to scroll there. The
 //! app keeps one instead: it watches the screen, and when it goes up, the rows that leave it at the
 //! top are kept, for the wheel to scroll back through.
 //!

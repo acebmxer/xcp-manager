@@ -1,4 +1,4 @@
-//! Snapshot schedules (XenServer's VMSS): a pool's list of them (the Snapshots page's Schedules
+//! Snapshot schedules (XCP-ng's VMSS): a pool's list of them (the Snapshots page's Schedules
 //! tab), one schedule's settings and VMs (New Schedule, Edit), and choosing the schedule some
 //! VMs are on (Schedule…, on the page for the VMs ticked, or a VM's Snapshots tab).
 

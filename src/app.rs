@@ -1317,12 +1317,6 @@ impl App {
             match app.shot_show.as_str() {
                 "sr-unmounted" | "sr-auto-repair" => std::env::set_var("SVM_DEMO_UNMOUNTED", "sr-iso"),
                 "host-down" => std::env::set_var("SVM_DEMO_HOST_DOWN", "host-b"),
-                // an XCP-ng pool: its servers' updates listed (SVM_DEMO_XCP picks how the second stands)
-                "pool-updates-xcp" | "pool-updates-beta" => {
-                    if std::env::var_os("SVM_DEMO_XCP").is_none() {
-                        std::env::set_var("SVM_DEMO_XCP", "some");
-                    }
-                }
                 "sr-repair-failed" => {
                     std::env::set_var("SVM_DEMO_UNMOUNTED", "sr-iso");
                     std::env::set_var("SVM_DEMO_REPAIR_FAILS", "sr-iso");
@@ -4864,7 +4858,7 @@ impl App {
                     if shot && is_demo {
                         match self.shot_show.as_str() {
                             "home" | "iso-library" | "vm-storage" | "new-storage" | "new-storage-inside" | "new-storage-error" => self.select("root".into()),
-                            "storage" | "pool" | "pool-details" | "pool-updates" | "pool-updates-xcp" | "pool-updates-beta" | "pool-stuck-vms" | "pool-confirm" | "pool-confirm-schedule" | "pool-update-due" | "pool-updating" | "pool-update-stopped" | "pool-update-schedule" | "pool-update-scheduled" | "pool-update-missed" | "pool-upgrade" | "pool-upgrade-checked" | "pool-upgrade-blocked" | "pool-upgrading" | "pool-upgrade-by-hand" | "status-report" | "root-password" | "pool-actions" | "helper" => self.select(format!("srv:{}", id)),
+                            "storage" | "pool" | "pool-details" | "pool-updates" | "pool-updates-beta" | "pool-stuck-vms" | "pool-confirm" | "pool-confirm-schedule" | "pool-update-due" | "pool-updating" | "pool-update-stopped" | "pool-update-schedule" | "pool-update-scheduled" | "pool-update-missed" | "pool-upgrade" | "pool-upgrade-checked" | "pool-upgrade-blocked" | "pool-upgrading" | "pool-upgrade-by-hand" | "status-report" | "root-password" | "pool-actions" | "helper" => self.select(format!("srv:{}", id)),
                             "isos" | "iso-disconnect" | "iso-delete" | "iso-describe" | "iso-upload" | "iso-upload-choose" | "iso-upload-web" | "iso-upload-done" | "sr-unmounted" | "sr-detached" | "sr-auto-repair" | "sr-repair-failed" => self.select(format!("sr:{}:sr-iso", id)),
                             "search" | "logs" => self.select("root".into()),
                             "host-down" => self.select(format!("host:{}:host-b", id)),
@@ -7030,7 +7024,7 @@ impl App {
                         c.paste_clipboard(ui.ctx());
                     }
                     if on {
-                        r.response.on_hover_text("Gives the text on this computer's clipboard to the VM's XenServer VM Tools and presses Ctrl+V: at once, accents and all. Older VM Tools and the login screen don't take it: Type the clipboard does");
+                        r.response.on_hover_text("Gives the text on this computer's clipboard to the VM's guest tools and presses Ctrl+V: at once, accents and all. Older guest tools and the login screen don't take it: Type the clipboard does");
                     }
                 }
                 let (glyph, tip) = if c.vm_tools {
@@ -10771,7 +10765,7 @@ impl App {
                     heading(ui, "Console");
                     tick(ui, &pal, &mut clipboard_on, "Put what's copied in a console on this computer's clipboard");
                     ui.add_space(2.0);
-                    ui.add(egui::Label::new(egui::RichText::new("Text copied in a console (a Windows VM with XenServer VM Tools, or text selected on a server's) comes onto this computer's clipboard. No key pastes this computer's clipboard into a console: Type the clipboard, in Actions, types it there.").size(12.0).color(pal.ink_soft)).wrap());
+                    ui.add(egui::Label::new(egui::RichText::new("Text copied in a console (a Windows VM with guest tools, or text selected on a server's) comes onto this computer's clipboard. No key pastes this computer's clipboard into a console: Type the clipboard, in Actions, types it there.").size(12.0).color(pal.ink_soft)).wrap());
                     ui.add_space(18.0);
 
                     heading(ui, "Updates");
@@ -11736,7 +11730,7 @@ impl eframe::App for App {
                     out.push(Intent::Tab(Tab::Details));
                     self.details_search = "memory".into();
                 }
-                "pool-updates" | "pool-updating" | "pool-update-stopped" | "pool-updates-xcp" => out.push(Intent::PoolUpdates(sel.sid)),
+                "pool-updates" | "pool-updating" | "pool-update-stopped" => out.push(Intent::PoolUpdates(sel.sid)),
                 // the question about VMs that can't move
                 "pool-confirm" => {
                     if let Some(sid) = sel.sid {
@@ -11796,7 +11790,7 @@ impl eframe::App for App {
                     if let Some(sid) = sel.sid {
                         let how = if self.shot_show == "pool-upgrade-by-hand" { crate::pool_upgrade::How::ByHand } else { crate::pool_upgrade::How::ByItself };
                         let stuck = if self.shot_show == "pool-upgrade-blocked" { crate::pool_update::Stuck::Keep } else { crate::pool_update::Stuck::ShutDown };
-                        self.dialog = Dialog::PoolUpgrade(Box::new(UpgradeDialog::new(sid).shot(how, "http://files.demo.lan/xenserver9/", stuck)));
+                        self.dialog = Dialog::PoolUpgrade(Box::new(UpgradeDialog::new(sid).shot(how, "http://files.demo.lan/xcpng9/", stuck)));
                     }
                 }
                 "move-vm" => out.extend(sel.sid.map(|sid| Intent::MoveVm(sid, "vm-web".into(), Some("host-b".into())))),

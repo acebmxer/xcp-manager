@@ -1305,7 +1305,7 @@ impl RealConnection {
                 s(&p, "SR")
             }
             None => {
-                // (made as XenServer makes its own "Removable storage")
+                // (made as XCP-ng makes its own "Removable storage")
                 let args = vec![
                     json!(host), json!({ "location": FOLDER }), json!(0), json!(STORAGE), json!("The server's own disks that can be given to a VM whole"),
                     json!("udev"), json!("disk"), json!(false), json!({ "type": "block" }),
@@ -1316,7 +1316,7 @@ impl RealConnection {
         self.scan_sr(&sr)
     }
 
-    /// Notes that template `tpl` was made now, which XenServer doesn't keep (a clone has its
+    /// Notes that template `tpl` was made now, which XCP-ng doesn't keep (a clone has its
     /// source's install date).
     fn mark_made_now(&self, tpl: &str) -> Result<(), ApiError> {
         let t = 60_000;
@@ -2738,7 +2738,7 @@ fn list(o: &Value, k: &str) -> Vec<String> {
 }
 
 /// The General tab's details of a VM, from its record, its guest tools' report and its metrics.
-/// Where a template this app makes keeps when it was made (seconds since 1970): XenServer keeps no
+/// Where a template this app makes keeps when it was made (seconds since 1970): XCP-ng keeps no
 /// date of its own for that.
 const CREATED_KEY: &str = "simple_vm_manager_created";
 
@@ -3223,7 +3223,7 @@ impl Connection for RealConnection {
         if pd.name.is_empty() && pd.hosts.len() > 1 {
             pd.name = "Pool".into();
         }
-        // its snapshot schedules (XenServer 7.2 and later; a license may leave them out)
+        // its snapshot schedules (newer versions; a license may leave them out)
         match self.all("VMSS", t) {
             Ok(all) => {
                 pd.schedules = all.iter().map(|(k, r)| schedule_of(k, r)).collect();
@@ -3237,7 +3237,7 @@ impl Connection for RealConnection {
         if no_vmss {
             pd.schedules_off = Some("The pool's license doesn't include snapshot schedules.".into());
         }
-        // its servers' USB devices and the VMs they're passed to (XenServer 7.3 and later)
+        // its servers' USB devices and the VMs they're passed to (newer versions)
         match self.all("PUSB", t) {
             Ok(all) => {
                 let given: HashMap<String, (String, String, bool)> = self
@@ -4078,7 +4078,7 @@ impl Connection for RealConnection {
     fn sync_updates(&self) -> Result<String, ApiError> {
         let pool = self.pool_ref()?;
         let t = 3_600_000;
-        // (no client ID needed since XenServer 8.4; older servers take only the token's two)
+        // (no client ID needed on newer versions; older servers take only the token's two)
         let full = vec![pool.clone(), json!(false), json!(""), json!(""), json!(""), json!("")];
         let hash = match self.call("pool.sync_updates", full, t) {
             Err(e) if e.code == "MESSAGE_PARAMETER_COUNT_MISMATCH" => self.call("pool.sync_updates", vec![pool, json!(false), json!(""), json!("")], t)?,
@@ -4495,13 +4495,13 @@ impl Connection for RealConnection {
                 };
                 match send() {
                     // a setting pointing to storage that's gone: the VM's own (or a snapshot's)
-                    // storage for saved memory is cleared, as XenServer itself does after a move,
+                    // storage for saved memory is cleared, as XCP-ng itself does after a move,
                     // and it's tried again; another (the pool's, a server's) is said
                     Err(e) if e.code == "HANDLE_INVALID" && e.details.first().map(String::as_str) == Some("SR") => {
                         let gone = e.details.get(1).cloned().unwrap_or_default();
                         match self.whose_storage(&m.vm, &gone) {
                             Some((what, Some(holder))) => {
-                                note(format!("{} pointed to storage that no longer exists: cleared (as XenServer does after a move); trying again", what));
+                                note(format!("{} pointed to storage that no longer exists: cleared (as XCP-ng does after a move); trying again", what));
                                 self.call("VM.set_suspend_SR", vec![json!(holder), json!("OpaqueRef:NULL")], t)?;
                                 send()?;
                             }
@@ -4904,7 +4904,7 @@ impl Connection for RealConnection {
     }
 
     /// VDI.create in the library (sm_config "path" names the file on the share), then the bytes in
-    /// an HTTP PUT to /import_raw_vdi, then the task's verdict. XenServer answers the PUT before
+    /// an HTTP PUT to /import_raw_vdi, then the task's verdict. XCP-ng answers the PUT before
     /// reading it, so only the task says whether the file was written.
     fn upload_iso(&self, sr_ref: &str, address: Option<&str>, src: &Source, name: &str, t: &Arc<Transfer>) -> Result<(), ApiError> {
         let (size, reader): (u64, Box<dyn Read + Send>) = match src {
@@ -5177,7 +5177,7 @@ impl Connection for RealConnection {
                 call(format!("VIF.create  VM={}  network={}  device={}  MAC={}", me, named(&names, net), i, shown_mac), "VIF.create", vec![card], t)?;
             }
             if x.vtpm && x.uefi {
-                // (needs XenServer 8.3 or later; without it the VM still starts, BitLocker may ask for its key)
+                // (needs a newer version; without it the VM still starts, BitLocker may ask for its key)
                 may(format!("VTPM.create  vm={}  is_unique=false", me), "VTPM.create", vec![json!(vm), json!(false)]);
             }
             Ok(())
@@ -5632,7 +5632,7 @@ fn demo_advice(d: &PoolData, request: i64, notes: &str) -> String {
         ("vms", "warn", "Database used only 2 of its 8 vCPUs all week", "Its busiest hour reached 24%. Four vCPUs would do, and leave more for the other VMs on demo-host-01."),
         ("backups", "warn", "Backup Appliance has been off for 50 days", "If it's what keeps your backups, nothing has been backed up since. Start it, or delete it if another tool took over."),
         ("storage", "ok", "Most disks are on the shared NFS storage", ""),
-        ("security", "ok", "XenServer 8.4 is the current release, with support for years", ""),
+        ("security", "ok", "XCP-ng 8.3 is the current long-term release", ""),
     ]
     .into_iter()
     .enumerate()
@@ -5905,7 +5905,7 @@ impl DemoConnection {
             hostname: name.into(),
             description: if master { "Pool coordinator".into() } else { "Pool member".into() },
             address: addr.into(),
-            version: "8.4.0".into(),
+            version: "8.3.0".into(),
             cpu_model: "Example 16-core processor @ 2.9 GHz".into(),
             cpu_count: 16,
             mem_total: 128 * GB,
@@ -5916,7 +5916,7 @@ impl DemoConnection {
             live: true,
             unreachable: false,
             boot_time: Some(SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) - if master { 34 * 86400 + 7380 } else { 9 * 86400 + 600 }),
-            brand: if std::env::var_os("SVM_DEMO_XCP").is_some() { "XCP-ng" } else { "XenServer" }.into(),
+            brand: "XCP-ng".into(),
             suspend_sr: None,
             crash_dump_sr: None,
             updates_applied: String::new(),
@@ -6186,14 +6186,10 @@ impl DemoConnection {
             t.nics.push(VmNic { device: "0".into(), vif: format!("{}-vif-0", r), net: "net-0".into(), mac: format!("aa:16:3e:7e:00:{:02x}", disk), network: "Pool-wide network 0".into(), ip: String::new() });
             d.user_templates.push(t);
         }
-        // its update channel: fetched three days ago; two security updates among five, the second
-        // server lacking four (SVM_DEMO_UPDATES=none: every server has every one)
+        // XenServer's update channel, as the tests of its update steps need it (two security updates
+        // among five, the second server lacking four). The pool is XCP-ng, which has no channel, so
+        // no screen shows these: its updates are the packages of `host_packages`.
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|t| t.as_secs() as i64).unwrap_or(0);
-        (d.update_channel, d.last_update_sync) = (Some("Normal".into()), Some(now - 3 * 86_400 - 5000));
-        let none = std::env::var("SVM_DEMO_UPDATES").map_or(false, |v| v == "none");
-        for h in d.hosts.iter_mut() {
-            h.updates_applied = if none { "yes".into() } else { "no".into() };
-        }
         let update = |id: &str, summary: &str, kind: &str, severity: &str, days: i64, guidance: &[&str], description: &str| UpdateInfo {
             id: id.into(),
             summary: summary.into(),
@@ -6220,14 +6216,10 @@ impl DemoConnection {
             }
             HostUpdates { updates: ids.iter().map(|i| i.to_string()).collect(), guidance, packages: ids.len() * 3, ..Default::default() }
         };
-        let hosts = if none {
-            vec![HostUpdates { host: "host-a".into(), ..Default::default() }, HostUpdates { host: "host-b".into(), ..Default::default() }]
-        } else {
-            vec![
-                HostUpdates { host: "host-a".into(), ..lacking(&["XSU-2026-1104", "XSU-2026-1101", "XSU-2026-1029", "XSU-2026-1022", "XSU-2026-1015"]) },
-                HostUpdates { host: "host-b".into(), ..lacking(&["XSU-2026-1104", "XSU-2026-1101", "XSU-2026-1029", "XSU-2026-1015"]) },
-            ]
-        };
+        let hosts = vec![
+            HostUpdates { host: "host-a".into(), ..lacking(&["XSU-2026-1104", "XSU-2026-1101", "XSU-2026-1029", "XSU-2026-1022", "XSU-2026-1015"]) },
+            HostUpdates { host: "host-b".into(), ..lacking(&["XSU-2026-1104", "XSU-2026-1101", "XSU-2026-1029", "XSU-2026-1015"]) },
+        ];
         let found = PoolUpdates { hash: "6f1c0e9a".into(), updates, hosts };
         let alerts = demo_alerts(&d);
         // SVM_DEMO_HELPER (or the conversion's SVM_DEMO_HELPER_VM): the pool has a Helper VM
@@ -6308,7 +6300,7 @@ impl DemoConnection {
     }
 }
 
-/// Some of XenServer's built-in templates, with what they set up.
+/// Some of XCP-ng's built-in templates, with what they set up.
 fn demo_templates() -> Vec<TemplateInfo> {
     let t = |name: &str, uefi: bool, sb: &str, vtpm: bool, mem_gb: i64, vcpus: i64, disk_gb: i64| TemplateInfo {
         rref: format!("tpl-{}", name.to_lowercase().replace(|c: char| !c.is_ascii_alphanumeric(), "-")),
@@ -6683,7 +6675,7 @@ fn pick_host(d: &mut PoolData, need: i64) -> Option<String> {
     d.hosts.iter().filter(|h| h.mem_free >= need).max_by_key(|h| h.mem_free).map(|h| h.rref.clone())
 }
 
-/// A demo VM's, server's or pool's records as a server would send them: every field XenServer
+/// A demo VM's, server's or pool's records as a server would send them: every field XCP-ng
 /// 8.4 has, made from what the demo knows.
 fn demo_records(d: &PoolData, kind: &str, rref: &str) -> Option<Vec<(String, Value)>> {
     const NULL: &str = "OpaqueRef:NULL";
@@ -6780,7 +6772,7 @@ fn demo_records(d: &PoolData, kind: &str, rref: &str) -> Option<Vec<(String, Val
                 "uuid": h.uuid, "name_label": h.name, "name_description": h.description, "memory_overhead": "4362076160",
                 "allowed_operations": ["vm_migrate", "provision", "vm_resume", "evacuate", "vm_start"], "current_operations": {},
                 "API_version_major": "2", "API_version_minor": "21", "API_version_vendor": "XenSource", "API_version_vendor_implementation": {},
-                "enabled": h.enabled, "software_version": { "product_version": h.version, "product_brand": or(&h.brand, "XenServer"), "platform_name": "XCP", "platform_version": "3.4.0",
+                "enabled": h.enabled, "software_version": { "product_version": h.version, "product_brand": or(&h.brand, "XCP-ng"), "platform_name": "XCP", "platform_version": "3.4.0",
                     "build_number": "24.38.0", "hostname": h.name, "date": "2026-10-08", "xapi": "24.38", "xapi_build": "24.38.0", "xen": "4.17.5-6", "linux": "4.19.0+1", "xencenter_min": "2.21", "xencenter_max": "2.21", "network_backend": "openvswitch", "db_schema": "5.788" },
                 "other_config": { "iscsi_iqn": format!("iqn.2026-11.com.example:{}", &h.uuid[..8.min(h.uuid.len())]), "agent_start_time": format!("{}.", h.boot_time.unwrap_or(0) + 60), "boot_time": format!("{}.", h.boot_time.unwrap_or(0)), "MAINTENANCE_MODE": if h.maintenance { "true" } else { "false" } },
                 "capabilities": ["xen-3.0-x86_64", "hvm-3.0-x86_32", "hvm-3.0-x86_32p", "hvm-3.0-x86_64"], "cpu_configuration": {}, "sched_policy": "credit",
@@ -7820,9 +7812,8 @@ impl Connection for DemoConnection {
         std::thread::sleep(Duration::from_millis(300));
         Ok(self.updates.lock().unwrap().clone())
     }
-    /// Made-up packages. SVM_DEMO_XCP makes the demo pool XCP-ng, and picks how the second server
-    /// stands: "some" it has some too,
-    /// "mixed" it's up to date, "none" neither server has any, "missing" its server has no update
+    /// Made-up packages. SVM_DEMO_XCP picks how the second server stands: "some" (or unset) it has
+    /// some too, "mixed" it's up to date, "none" neither server has any, "missing" its server has no update
     /// plugin, "denied" the account may not run it, "unreachable" it isn't answering, "busy" the
     /// plugin is busy with an update.
     fn host_packages(&self, host: &str) -> Result<Vec<PackageUpdate>, ApiError> {
@@ -7964,7 +7955,7 @@ impl Connection for DemoConnection {
         *h = HostUpdates { host: host.into(), ..Default::default() };
         let mut d = self.data.lock().unwrap();
         if let Some(h) = d.hosts.iter_mut().find(|h| h.rref == host) {
-            // (as XenServer does: installing stops it taking VMs, and nothing starts it again)
+            // (as XCP-ng does: installing stops it taking VMs, and nothing starts it again)
             h.enabled = false;
             (h.pending_guidance, h.updates_applied) = (pending, "yes".into());
             h.last_update = Some(SystemTime::now().duration_since(UNIX_EPOCH).map(|t| t.as_secs() as i64).unwrap_or(0));

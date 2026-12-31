@@ -162,7 +162,7 @@ Spotted a mistake? [Open an issue](https://github.com/jpaferreira-git/simple-vm-
 | Alerts, and dismissing them | ✅ | ✅ |
 | Limits: CPU, network, disk, memory, storage | ✅ | ✅ |
 | The pool emails its alerts | ✅ | ✅ |
-| A storage-full alert on EXT, XFS, NFS or SMB storage (XenServer can't raise it there) | ✅³ | ❌ |
+| A storage-full alert on EXT, XFS, NFS or SMB storage (XCP-ng can't raise it there) | ✅³ | ❌ |
 | Alerts on your phone: Telegram, ntfy, Discord, Home Assistant, webhooks | ✅² | ❌ |
 | The pool checked every day against good practice, with why and what to do (the Advisor, in Claude's words) | ✅² | ❌ |
 | A log of what was done | ✅ | ✅ |
