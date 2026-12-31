@@ -7,9 +7,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 pins=()
-for name in xenapi anthropic segno cryptography; do
-  pin=$(grep -oiE "^$name==[^ ;]+" requirements.txt) || { echo "No version of $name in requirements.txt" >&2; exit 1; }
-  pins+=("$pin")
+for name in xenapi anthropic cryptography; do
+    pin=$(grep -oiE "^$name==[^ ;]+" requirements.txt) || {
+        echo "No version of $name in requirements.txt" >&2; exit 1
+    }
+    pins+=("$pin")
 done
 out=$("${DOCKER:-podman}" run --rm -i --user 1000 -e HOME=/tmp docker.io/library/python:3.11-slim bash -s -- "${pins[@]}" <<'IN'
 set -euo pipefail
@@ -24,11 +26,11 @@ echo ===R; cat r.txt; echo ===B; cat b.txt
 IN
 )
 {
-  echo "# Every package at its version and checksums, so setup.sh installs exactly these."
-  echo "# Written by scripts/lock.sh."
-  awk '/^===R/{f=1;next} /^===B/{f=0} f' <<<"$out"
+    echo "# Every package at its version and checksums, so setup.sh installs exactly these."
+    echo "# Written by scripts/lock.sh."
+    awk '/^===R/{f=1;next} /^===B/{f=0} f' <<<"$out"
 } >requirements.txt
 {
-  echo "# What builds a package from source, installed first (also by scripts/lock.sh)."
-  awk '/^===B/{f=1;next} f' <<<"$out"
+    echo "# What builds a package from source, installed first (also by scripts/lock.sh)."
+    awk '/^===B/{f=1;next} f' <<<"$out"
 } >requirements-build.txt

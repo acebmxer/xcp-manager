@@ -1,4 +1,4 @@
-//! .xva files, XenServer's own for a whole VM (a tar archive: its settings in ova.xml first, then
+//! .xva files, XCP-ng's own for a whole VM (a tar archive: its settings in ova.xml first, then
 //! its disks' blocks): what one holds, read from its ova.xml before it's imported; one written
 //! for the demo; and the Export dialog that saves one.
 
@@ -34,7 +34,7 @@ pub struct XvaInfo {
     pub size: u64,
 }
 
-const NOT_XVA: &str = "It isn't a VM exported from XenServer or XCP-ng (a .xva file).";
+const NOT_XVA: &str = "It isn't a VM exported from XCP-ng (a .xva file).";
 
 /// What the .xva at `path` holds (its ova.xml read, compressed or not), or why it can't be read.
 pub fn read_header(path: &Path) -> Result<XvaInfo, String> {
@@ -316,7 +316,7 @@ fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
-/// A value as XML-RPC, numbers as strings (as XenServer writes its records).
+/// A value as XML-RPC, numbers as strings (as XCP-ng writes its records).
 fn to_xml(v: &Value, out: &mut String) {
     match v {
         Value::Object(m) => {
@@ -837,8 +837,8 @@ mod tests {
     }
 
     #[test]
-    fn reads_xenserver_style_records() {
-        // as XenServer writes them: bare strings, typed booleans, empty values, a prolog
+    fn reads_xcpng_style_records() {
+        // as XCP-ng writes them: bare strings, typed booleans, empty values, a prolog
         let xml = r#"<?xml version="1.0"?><value><struct><member><name>objects</name><value><array><data>
             <value><struct><member><name>class</name><value>VM</value></member><member><name>id</name><value>Ref:0</value></member>
             <member><name>snapshot</name><value><struct>
@@ -888,7 +888,7 @@ mod tests {
 
     #[test]
     fn reads_zstd() {
-        // a .xva compressed as XenServer compresses an export (zstd), made with the zstd tool
+        // a .xva compressed as XCP-ng compresses an export (zstd), made with the zstd tool
         let p = std::env::temp_dir().join(format!("svm-xva-zstd-{}.xva", std::process::id()));
         std::fs::write(&p, include_bytes!("../testdata/zstd.xva")).unwrap();
         let info = read_header(&p).unwrap();

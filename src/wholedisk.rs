@@ -2,19 +2,22 @@
 //! and writes the physical disk itself, as a NAS (TrueNAS, say) wants its disks. XenCenter has
 //! nothing for it: it's done by hand, in the server's shell.
 //!
-//! XenServer hands a disk over through storage of type udev: a folder on the server whose entries
+//! XCP-ng hands a disk over through storage of type udev: a folder on the server whose entries
 //! are links to disks, each a disc (VDI) of that storage. "Removable storage" is one, for USB
 //! drives. For the disks inside a server this app has another, "Whole disks", on FOLDER, whose
 //! links are named after each disk's maker, model and serial number: a disk keeps its link (and
 //! the VM keeps its disk) when the server names it otherwise after a restart (sda, sdb…).
 //!
-//! The pool's API can't list a server's disks, nor make those links. So, once for each server
+//! The pool's API can't list a server's disks safely (XCP-ng's host plugins list them, but not
+//! what is on them: an unused RAID, ZFS or multipath member looks free), nor make those links. So, once for each server
 //! (and again when a disk is put in), a command does, on the server (see `look_command`): it
 //! looks at each disk, links the ones the server doesn't use itself, and leaves what it saw in the
 //! server's other_config (REPORT_KEY), where the app finds it. It writes nothing on any disk. The
-//! app runs it over SSH with the pool's own login (`Connection::look_at_disks`); where it can't
-//! (SSH turned off, a login that isn't root), the user logs in as root on the server's console,
-//! in this dialog, and a button types it there.
+//! app runs it over SSH with the pool's own login (`Connection::look_at_disks`). Where SSH is off,
+//! it's switched on through the pool's API for the look (once the user agreed) and off again
+//! (`sshswitch::with_ssh`). Where that can't be (a version without it, a login that isn't root,
+//! the user said no), the user logs in as root on the server's console, in this dialog, and a
+//! button types it there.
 
 use crate::app::{dialog_button, dialog_buttons, dialog_window, flat_button, Look};
 use crate::conn::Connection;
@@ -24,7 +27,7 @@ use crate::model::*;
 use crate::newvm::alert;
 use crate::reconnect::{soft, step};
 use crate::theme::Pal;
-use eframe::egui::{self, pos2, vec2, Align2, FontId, Key, Rect, Rounding, Sense, Stroke, Ui};
+use eframe::egui::{self, pos2, vec2, Align2, FontId, Key, Rect, CornerRadius, Sense, Stroke, Ui};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -48,7 +51,7 @@ pub const REPORT_KEY: &str = "svm-whole-disks";
 /// - `used`, unless it can be opened exclusively (the kernel refuses while it, or a part of it,
 ///   is mounted, or part of LVM, RAID, multipath or ZFS in use) and nothing on it says it's part
 ///   of LVM, RAID or multipath, in use or not (a storage unplugged for now). LVM's bare label,
-///   with no volume group, doesn't count: XenServer leaves one on the disk of a storage it
+///   with no volume group, doesn't count: XCP-ng leaves one on the disk of a storage it
 ///   destroyed. Anything that can't be told (no lasting name, no python) counts as used;
 /// - linked now, else.
 ///
@@ -279,6 +282,8 @@ pub struct WholeDialog {
     /// The command is for the user to run, on the server's console: why the app couldn't itself
     /// ("" when they asked for the console). None while it's looking.
     pub by_hand: Arc<Mutex<Option<String>>>,
+    /// SSH was switched on for the look and couldn't be switched off again: what to tell.
+    pub ssh_left: Arc<Mutex<Option<String>>>,
     stage: Stage,
     /// Why the look failed, when it did.
     failed: Option<String>,
@@ -323,7 +328,7 @@ impl Drop for WholeDialog {
 impl WholeDialog {
     /// Giving a disk of server `host` to `vm`: `picked` (its VDI).
     pub fn give(sid: u32, vm: String, host: String, picked: String) -> WholeDialog {
-        WholeDialog { sid, vm, host, token: new_token(), stop: Default::default(), by_hand: Default::default(), stage: Stage::Choose, failed: None, picked, console: None, typed: false }
+        WholeDialog { sid, vm, host, token: new_token(), stop: Default::default(), by_hand: Default::default(), ssh_left: Default::default(), stage: Stage::Choose, failed: None, picked, console: None, typed: false }
     }
 
     /// Finding the disks of server `host` first.
@@ -351,6 +356,9 @@ impl WholeDialog {
         dialog_window(ctx, "Give a Whole Disk").show(ctx, |ui| {
             ui.set_width(if by_hand.is_some() { 620.0 } else { 460.0 });
             ui.spacing_mut().item_spacing.y = 6.0;
+            if let Some(left) = self.ssh_left.lock().unwrap().clone() {
+                alert(ui, pal, true, "SSH wasn't switched off again", &left, None);
+            }
             match (self.stage, &by_hand) {
                 (Stage::Look, None) => self.looking_ui(ui, pal, v, &mut act),
                 (Stage::Look, Some(why)) => self.by_hand_ui(ui, pal, v, why, &mut act),
@@ -366,7 +374,7 @@ impl WholeDialog {
             ui.add(crate::shown::Spinner::new().size(15.0).color(pal.ink_soft));
             ui.label(egui::RichText::new(format!("Finding the disks in {}…", v.host_name)).size(15.0).strong());
         });
-        soft(ui, pal, "Over SSH, with this pool's login. Nothing on the disks changes.");
+        soft(ui, pal, "Over SSH, with this pool's login (switched on for the look if it's off, and off again). Nothing on the disks changes.");
         if ui.link(egui::RichText::new("Use its console instead  ›").size(12.5).color(pal.link)).clicked() {
             self.by_hand.lock().unwrap().get_or_insert_with(String::new);
         }
@@ -485,9 +493,9 @@ fn disk_row(ui: &mut Ui, pal: &Pal, name: &str, size: i64, sub: &str, on: bool, 
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), if enabled { Sense::click() } else { Sense::hover() });
     let p = ui.painter();
     if on {
-        p.rect(r, Rounding::same(6.0), pal.hover, Stroke::new(1.0_f32, pal.accent));
+        p.rect(r, CornerRadius::from(6.0), pal.hover, Stroke::new(1.0_f32, pal.accent), egui::StrokeKind::Middle);
     } else if enabled && resp.hovered() {
-        p.rect_filled(r, Rounding::same(6.0), pal.hover);
+        p.rect_filled(r, CornerRadius::from(6.0), pal.hover);
     }
     let at = pos2(r.min.x + 17.0, r.center().y);
     if on {

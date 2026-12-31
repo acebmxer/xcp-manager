@@ -17,9 +17,12 @@ updates:
     target-branch: "dev"
     schedule:
       interval: "monthly"
+    # Only patch updates go in one pull request; a new minor or major version of a crate gets its
+    # own, so one that needs code changes doesn't hold the others back.
     groups:
       crates:
         patterns: ["*"]
+        update-types: ["patch"]
     commit-message:
       prefix: "chore(deps)"
     labels:

@@ -8,7 +8,7 @@ use crate::app::{dialog_button, dialog_buttons, dialog_window, field_label, flat
 use crate::conn::ApiError;
 use crate::model::IsoLibrary;
 use crate::theme::Pal;
-use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Rect, Rounding, Sense, Stroke, Ui};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Rect, CornerRadius, Sense, Stroke, Ui};
 use std::time::{Duration, Instant};
 
 const SMB_VERSIONS: [&str; 2] = ["3.0", "1.0"];
@@ -265,7 +265,7 @@ pub(crate) fn advanced(ui: &mut Ui, pal: &Pal, open: &mut bool, summary: &str) {
     ui.add_space(2.0);
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
     if resp.hovered() {
-        ui.painter().rect_filled(r, Rounding::same(5.0), pal.hover);
+        ui.painter().rect_filled(r, CornerRadius::from(5.0), pal.hover);
     }
     let c = pos2(r.min.x + 10.0, r.center().y);
     let chev = if *open { vec![c + vec2(-3.5, -1.5), c + vec2(0.0, 2.0), c + vec2(3.5, -1.5)] } else { vec![c + vec2(-1.5, -3.5), c + vec2(2.0, 0.0), c + vec2(-1.5, 3.5)] };
@@ -288,7 +288,7 @@ pub(crate) fn note(ui: &mut Ui, pal: &Pal, text: &str) {
 /// A row of options, the chosen one raised; returns true when the choice changed.
 pub(crate) fn segmented(ui: &mut Ui, pal: &Pal, options: &[&str], chosen: &mut usize, width: f32) -> bool {
     let (r, _) = ui.allocate_exact_size(vec2(width, 26.0), Sense::hover());
-    ui.painter().rect_filled(r, Rounding::same(6.0), pal.rail);
+    ui.painter().rect_filled(r, CornerRadius::from(6.0), pal.rail);
     let part = r.width() / options.len() as f32;
     let mut changed = false;
     for (i, o) in options.iter().enumerate() {
@@ -296,7 +296,7 @@ pub(crate) fn segmented(ui: &mut Ui, pal: &Pal, options: &[&str], chosen: &mut u
         let resp = ui.interact(pr, ui.id().with(("seg", *o)), Sense::click());
         let on = *chosen == i;
         if on {
-            ui.painter().rect(pr, Rounding::same(4.5), pal.surface, Stroke::new(1.0_f32, pal.border));
+            ui.painter().rect(pr, CornerRadius::from(4.5), pal.surface, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
         }
         let col = if !ui.is_enabled() { pal.ink_faint } else if on || resp.hovered() { pal.ink } else { pal.ink_soft };
         ui.painter().text(pr.center(), Align2::CENTER_CENTER, *o, FontId::proportional(12.5), col);
@@ -327,7 +327,7 @@ pub(crate) fn failure_panel(ui: &mut Ui, pal: &Pal, f: &mut Failure) {
             }
         });
     });
-    egui::Frame::none().fill(Color32::from_rgb(13, 17, 23)).rounding(Rounding::same(6.0)).inner_margin(egui::Margin::same(10.0)).show(ui, |ui| {
+    egui::Frame::new().fill(Color32::from_rgb(13, 17, 23)).corner_radius(CornerRadius::from(6.0)).inner_margin(egui::Margin::from(10.0)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         egui::ScrollArea::vertical().max_height(150.0).auto_shrink([false, true]).show(ui, |ui| {
             for (i, line) in f.transcript.lines().enumerate() {
@@ -371,7 +371,7 @@ pub(crate) fn mount_trouble(e: &ApiError) -> Option<MountTrouble> {
 
 fn explain(e: &ApiError, lib: &IsoLibrary) -> (String, String) {
     if e.code == "CONNECTION" {
-        return ("Couldn't reach your XenServer".into(), e.message());
+        return ("Couldn't reach your XCP-ng server".into(), e.message());
     }
     if e.code == "RBAC_PERMISSION_DENIED" {
         return ("Your account isn't allowed to add storage".into(), "Sign in with an account that has the Pool Admin role.".into());
@@ -379,7 +379,7 @@ fn explain(e: &ApiError, lib: &IsoLibrary) -> (String, String) {
     let trouble = mount_trouble(e);
     if trouble == Some(MountTrouble::Refused) {
         let hint = if lib.nfs {
-            "The NFS server refused your XenServer hosts: check that the export allows their addresses."
+            "The NFS server refused your XCP-ng hosts: check that the export allows their addresses."
         } else if lib.username.is_empty() {
             "The share doesn't let guests in: type a user name and password."
         } else {
@@ -392,8 +392,8 @@ fn explain(e: &ApiError, lib: &IsoLibrary) -> (String, String) {
     }
     if trouble == Some(MountTrouble::Unreachable) {
         return (
-            "Your XenServer hosts couldn't reach that address".into(),
-            "Check the address, and that the share's server is on and reachable from the XenServer hosts themselves (not only from this computer).".into(),
+            "Your XCP-ng hosts couldn't reach that address".into(),
+            "Check the address, and that the share's server is on and reachable from the XCP-ng hosts themselves (not only from this computer).".into(),
         );
     }
     if trouble == Some(MountTrouble::Unsupported) {
@@ -403,7 +403,60 @@ fn explain(e: &ApiError, lib: &IsoLibrary) -> (String, String) {
             (format!("The share doesn't speak SMB {}", lib.smb_version), "Very old servers only do SMB 1.0: you can choose it under Advanced.".into())
         };
     }
-    ("Couldn't create the ISO library".into(), "Your XenServer couldn't use the share. Its answer is below.".into())
+    ("Couldn't create the ISO library".into(), "Your XCP-ng server couldn't use the share. Its answer is below.".into())
+}
+
+/// A VM with an ISO in a DVD drive: what the Mounted ISOs list and the rolling pool update's
+/// "eject first" tick both work from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MountedIso {
+    pub vm: String,
+    pub name: String,
+    /// The server it's running on; empty when it's off.
+    pub host: String,
+    pub on: bool,
+    /// The ISO (more than one when it has several drives with a disc).
+    pub iso: String,
+}
+
+/// The VMs of a pool that have an ISO mounted, by name (templates and snapshots aren't in
+/// `vms`). `running_only` leaves out the ones that are off.
+pub fn mounted_isos(d: &crate::model::PoolData, running_only: bool) -> Vec<MountedIso> {
+    use crate::model::PowerState;
+    let mut out: Vec<MountedIso> = d
+        .vms
+        .iter()
+        .filter(|v| !running_only || v.power == PowerState::Running)
+        .filter_map(|v| {
+            let isos: Vec<&str> = v.disks.iter().filter(|k| k.kind == "DVD drive" && !k.vdi.is_empty()).map(|k| k.name.as_str()).collect();
+            if isos.is_empty() {
+                return None;
+            }
+            let on = v.power == PowerState::Running;
+            let host = if on { v.host.as_deref().and_then(|h| d.host(h)).map(|h| h.name.clone()).unwrap_or_default() } else { String::new() };
+            Some(MountedIso { vm: v.rref.clone(), name: v.name.clone(), host, on, iso: isos.join(", ") })
+        })
+        .collect();
+    out.sort_by_key(|x| x.name.to_lowercase());
+    out
+}
+
+/// Ejects the ISOs of these VMs (rref, name). Stops at the first failure when `keep_going` is
+/// off; else tries them all. Returns how many VMs were done and the failures (name, why).
+pub fn eject_isos(conn: &dyn crate::conn::Connection, vms: &[(String, String)], keep_going: bool) -> (usize, Vec<(String, String)>) {
+    let (mut done, mut failed) = (0, vec![]);
+    for (vm, name) in vms {
+        match conn.eject_dvds(vm) {
+            Ok(_) => done += 1,
+            Err(e) => {
+                failed.push((name.clone(), e.message()));
+                if !keep_going {
+                    break;
+                }
+            }
+        }
+    }
+    (done, failed)
 }
 
 #[cfg(test)]
@@ -419,7 +472,7 @@ mod tests {
         let smb = IsoLibrary { username: "joao".into(), smb_version: "3.0".into(), ..Default::default() };
         assert_eq!(explain(&err("mount error(13): Permission denied"), &smb).0, "The share refused the connection");
         assert_eq!(explain(&err("mount error(2): No such file or directory"), &smb).0, "The share or folder wasn't found");
-        assert_eq!(explain(&err("mount error(113): No route to host"), &smb).0, "Your XenServer hosts couldn't reach that address");
+        assert_eq!(explain(&err("mount error(113): No route to host"), &smb).0, "Your XCP-ng hosts couldn't reach that address");
         assert_eq!(explain(&err("mount error(95): Operation not supported"), &smb).0, "The share doesn't speak SMB 3.0");
         assert_eq!(explain(&err("something else"), &smb).0, "Couldn't create the ISO library");
     }
@@ -433,5 +486,58 @@ mod tests {
         assert!(t.starts_with("$ xe sr-create type=iso"));
         assert!(t.contains("Error code: SR_BACKEND_FAILURE_222\nmount error(13): Permission denied"));
         assert!(!t.contains("cifspassword=x"));
+    }
+
+    fn demo_with_iso(vms: &[&str]) -> crate::conn::DemoConnection {
+        use crate::conn::Connection;
+        let conn = crate::conn::DemoConnection::new();
+        for vm in vms {
+            conn.edit_vm(vm, &crate::model::VmChange::Dvd { vbd: format!("{}-vbd-3", vm), iso: Some("sr-iso-vdi-2".into()) }).unwrap();
+        }
+        conn
+    }
+
+    #[test]
+    fn the_list_has_every_vm_with_an_iso_off_ones_too() {
+        use crate::conn::Connection;
+        let conn = demo_with_iso(&["vm-mail", "vm-desk"]);
+        let d = conn.fetch(0).unwrap();
+        let all = mounted_isos(&d, false);
+        assert_eq!(all.len(), 2);
+        let off = all.iter().find(|x| x.vm == "vm-desk").unwrap();
+        assert!(!off.on && off.host.is_empty());
+        let on = all.iter().find(|x| x.vm == "vm-mail").unwrap();
+        assert!(on.on && !on.host.is_empty() && !on.iso.is_empty());
+        // (the pool update's tick is for the running ones)
+        assert_eq!(mounted_isos(&d, true).iter().map(|x| x.vm.as_str()).collect::<Vec<_>>(), vec!["vm-mail"]);
+        assert!(mounted_isos(&crate::conn::DemoConnection::new().fetch(0).unwrap(), false).is_empty());
+    }
+
+    #[test]
+    fn ejecting_one_empties_only_its_drive() {
+        use crate::conn::Connection;
+        let conn = demo_with_iso(&["vm-mail", "vm-desk"]);
+        let (done, failed) = eject_isos(&conn, &[("vm-mail".into(), "Mail Relay".into())], true);
+        assert_eq!((done, failed.len()), (1, 0));
+        assert_eq!(mounted_isos(&conn.fetch(0).unwrap(), false).iter().map(|x| x.vm.as_str()).collect::<Vec<_>>(), vec!["vm-desk"]);
+    }
+
+    /// One that can't be ejected doesn't hold the others back, and is named with the reason; the
+    /// pool update (not keeping going) stops at it.
+    #[test]
+    fn ejecting_all_goes_on_past_one_that_fails() {
+        use crate::conn::Connection;
+        let conn = demo_with_iso(&["vm-mail", "vm-desk"]);
+        conn.fail_eject.lock().unwrap().push("vm-mail".into());
+        let vms = [("vm-mail".to_string(), "Mail Relay".to_string()), ("vm-desk".to_string(), "Test Desktop".to_string())];
+        let (done, failed) = eject_isos(&conn, &vms, true);
+        assert_eq!(done, 1);
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].0, "Mail Relay");
+        assert_eq!(mounted_isos(&conn.fetch(0).unwrap(), false).iter().map(|x| x.vm.as_str()).collect::<Vec<_>>(), vec!["vm-mail"]);
+        let conn = demo_with_iso(&["vm-mail", "vm-desk"]);
+        conn.fail_eject.lock().unwrap().push("vm-mail".into());
+        let (done, failed) = eject_isos(&conn, &vms, false);
+        assert_eq!((done, failed.len()), (0, 1));
     }
 }

@@ -1,4 +1,4 @@
-//! Disk files on this computer as a source: an .ova (an OVF package in one tar file, as VMware,
+//! Disk files on this computer: an .ova (an OVF package in one tar file, as VMware,
 //! VirtualBox and others export), an .ovf with its disks next to it, a VMware .vmx (Workstation,
 //! Fusion, an ESXi VM's folder copied off), or a lone disk image (.vmdk, .vhd, .vhdx, .qcow2,
 //! .vdi, .img).
@@ -6,49 +6,12 @@
 use super::disk::{self, FileAt, PartAt};
 use super::*;
 use std::path::Path;
-use std::sync::Mutex;
 
-/// The extensions this source opens.
+/// The extensions it opens.
 pub const EXTENSIONS: &[&str] = &["ova", "ovf", "vmx", "vmdk", "vhd", "vhdx", "qcow2", "qcow", "vdi", "img", "raw"];
 
 pub fn is_convertible(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).map_or(false, |e| EXTENSIONS.contains(&e.to_lowercase().as_str()))
-}
-
-/// The files added, as VMs.
-#[derive(Default)]
-pub struct Files {
-    pub vms: Mutex<Vec<SourceVm>>,
-}
-
-impl Files {
-    /// Reads a file and adds what it holds (a file added again replaces its VMs).
-    pub fn add(&self, path: &Path) -> Result<Vec<SourceVm>, String> {
-        let found = read_file(path)?;
-        let mut vms = self.vms.lock().unwrap();
-        let key = path.display().to_string();
-        vms.retain(|v| !v.id.starts_with(&key));
-        vms.extend(found.iter().cloned());
-        Ok(found)
-    }
-}
-
-impl Source for Files {
-    fn describe(&self) -> String {
-        "Disk files on this computer".into()
-    }
-    fn list(&self) -> Result<Vec<SourceVm>, String> {
-        Ok(self.vms.lock().unwrap().clone())
-    }
-    fn shutdown(&self, _vm: &SourceVm, _say: &dyn Fn(String)) -> Result<(), String> {
-        Ok(())
-    }
-    fn prepare(&self, _vm: &SourceVm, _login: Option<(&str, &str)>) -> Result<String, String> {
-        Err("A file can't be prepared: run the command in the VM on its old hypervisor, before exporting it.".into())
-    }
-    fn open_disk(&self, _vm: &SourceVm, d: &SourceDisk) -> Result<DiskData, String> {
-        open_at(&d.at).map(DiskData::Image)
-    }
 }
 
 /// Opens a disk that's in a file here.
@@ -59,7 +22,7 @@ pub fn open_at(at: &DiskAt) -> Result<Box<dyn disk::Disk>, String> {
             let f = FileAt::open(tar).map_err(|e| format!("{}: {}", tar.display(), e))?;
             disk::open(Box::new(PartAt { inner: Box::new(f), base: *offset, len: *len }), None).map_err(|e| format!("{}: {}", tar.display(), e))
         }
-        _ => Err("Not a disk on this computer.".into()),
+        DiskAt::Demo { size, used } => Ok(demo::disk(*size, *used)),
     }
 }
 
@@ -105,12 +68,9 @@ fn lone_disk(path: &Path) -> Result<SourceVm, String> {
         secure_boot: false,
         vtpm: false,
         disks: vec![SourceDisk { label: format!("{} ({})", path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), kind), size: d.size(), used: used.min(d.size()), at: DiskAt::File(path.to_path_buf()) }],
-        nics: vec![SourceNic { network: "Network".into(), vlan: None, mac: String::new() }],
-        power: Power::Off,
-        agent: false,
+        nics: vec![SourceNic { network: "Network".into(), mac: String::new() }],
         blocked: None,
         note: Some("A lone disk: its CPUs, memory and boot mode aren't in the file. Check them before converting.".into()),
-        node: String::new(),
     })
 }
 
@@ -293,7 +253,7 @@ pub fn parse_ovf(xml: &str, id_base: &str, fallback_name: &str, resolve: &mut dy
                             }
                         }
                         "4" => memory = qty * unit_bytes(&child_text(n, "AllocationUnits"), 1 << 20),
-                        "10" => nics.push(SourceNic { network: child_text(n, "Connection"), vlan: None, mac: norm_mac(&child_text(n, "Address")) }),
+                        "10" => nics.push(SourceNic { network: child_text(n, "Connection"), mac: norm_mac(&child_text(n, "Address")) }),
                         "17" => {
                             let host = child_text(n, "HostResource");
                             let id = host.rsplit('/').next().unwrap_or("").to_string();
@@ -334,11 +294,8 @@ pub fn parse_ovf(xml: &str, id_base: &str, fallback_name: &str, resolve: &mut dy
             vtpm: vtpm && uefi,
             disks: vm_disks,
             nics,
-            power: Power::Off,
-            agent: false,
             blocked,
             note: None,
-            node: String::new(),
         });
     }
     Ok(out)
@@ -426,7 +383,7 @@ pub fn vm_from_vmx(text: &str, id: &str, fallback: &str, disk: &mut dyn FnMut(&s
         }
         let network = get(&format!("{}.networkname", p)).or(get(&format!("{}.connectiontype", p))).unwrap_or("Network").to_string();
         let mac = get(&format!("{}.address", p)).or(get(&format!("{}.generatedaddress", p))).unwrap_or("");
-        nics.push(SourceNic { network, vlan: None, mac: norm_mac(mac) });
+        nics.push(SourceNic { network, mac: norm_mac(mac) });
     }
     Ok(SourceVm {
         id: id.to_string(),
@@ -441,11 +398,8 @@ pub fn vm_from_vmx(text: &str, id: &str, fallback: &str, disk: &mut dyn FnMut(&s
         vtpm: uefi && yes("vtpm.present"),
         disks,
         nics,
-        power: Power::Off,
-        agent: false,
         blocked,
         note: None,
-        node: String::new(),
     })
 }
 

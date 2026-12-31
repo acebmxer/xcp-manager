@@ -364,6 +364,64 @@ pub fn may_change() -> Result<(), ApiError> {
     Ok(())
 }
 
+/// The one plugin call that only looks, so View only lets it through: an XCP-ng server's updater
+/// plugin listing the packages it has updates for (`check_update`). The server reads its package
+/// lists and fetches the repositories' own list of packages into its cache; it installs nothing.
+fn lists_updates(method: &str, extra: &[Value]) -> bool {
+    method == "host.call_plugin" && extra.get(1).and_then(Value::as_str) == Some("updater.py") && extra.get(2).and_then(Value::as_str) == Some("check_update")
+}
+
+/// What the updater plugin printed last: its answer is JSON (a string, or an object with the
+/// output in it), maybe long; the last line of it that says something.
+fn last_line(answer: &str) -> String {
+    let text = match serde_json::from_str::<Value>(answer) {
+        Ok(Value::String(t)) => t,
+        Ok(v) => ["stdout", "output", "out"].iter().find_map(|k| v.get(*k).and_then(Value::as_str)).unwrap_or_default().to_string(),
+        Err(_) => answer.to_string(),
+    };
+    text.lines().map(str::trim).filter(|l| !l.is_empty()).last().unwrap_or_default().chars().take(200).collect()
+}
+
+/// Why a server's updates couldn't be installed, in words.
+/// The install ended without yum's exit code: the connection stopped.
+fn lost_install() -> ApiError {
+    ApiError { code: "SSH_LOST".into(), details: vec!["The SSH connection stopped before yum was done. It may still be installing on the server: look at it (yum, on the server) before anything else is done to it.".into()] }
+}
+
+pub fn install_error(e: &ApiError) -> String {
+    match e.code.as_str() {
+        "XENAPI_MISSING_PLUGIN" => "It has no update plugin, so its updates can't be installed from here.".into(),
+        "XENAPI_UNKNOWN_PLUGIN_FUNCTION" => "Its update plugin is too old to install updates.".into(),
+        "RBAC_PERMISSION_DENIED" => "This account isn't allowed to run the update plugin: installing a server's updates takes a pool administrator.".into(),
+        "XENAPI_PLUGIN_FAILURE" => {
+            let said: Vec<&str> = e.details.iter().map(|d| d.trim()).filter(|d| !d.is_empty()).collect();
+            let said: String = said.join(", ").chars().take(300).collect();
+            if said.is_empty() { "Its update plugin failed.".into() } else { format!("Its update plugin failed: {}", said) }
+        }
+        _ => e.message(),
+    }
+}
+
+/// Why a server's packages couldn't be listed, in words.
+pub fn packages_error(e: &ApiError) -> String {
+    match e.code.as_str() {
+        "XENAPI_MISSING_PLUGIN" => "It has no update plugin, so its updates can't be listed from here.".into(),
+        "XENAPI_UNKNOWN_PLUGIN_FUNCTION" => "Its update plugin is too old to list updates.".into(),
+        "RBAC_PERMISSION_DENIED" => "This account isn't allowed to run the update plugin: listing a server's updates takes a pool administrator.".into(),
+        "XENAPI_PLUGIN_FAILURE" => {
+            let said: Vec<&str> = e.details.iter().map(|d| d.trim()).filter(|d| !d.is_empty()).collect();
+            let said: String = said.join(", ").chars().take(240).collect();
+            if said.is_empty() {
+                "Its update plugin failed.".into()
+            } else {
+                format!("Its update plugin failed: {}", said)
+            }
+        }
+        "HOST_OFFLINE" | "HOST_STILL_BOOTING" | "HOST_HAS_NO_MANAGEMENT_IP" => "It isn't answering.".into(),
+        _ => e.message(),
+    }
+}
+
 /// Whether a server call only reads: the API's `get_…` calls, never a task (`Async.…`). Anything
 /// else is taken to change something.
 fn only_reads(method: &str) -> bool {
@@ -448,6 +506,24 @@ impl ApiError {
     }
 }
 
+/// How a pool's high availability is set up: the heartbeat storage (references), the number of
+/// server failures to tolerate, and its other settings (key, value).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HaSettings {
+    pub heartbeat_srs: Vec<String>,
+    pub failures: i64,
+    pub configuration: Vec<(String, String)>,
+}
+
+/// A server's standing for turning high availability off or on: it must be enabled and live.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostHealth {
+    pub rref: String,
+    pub name: String,
+    pub enabled: bool,
+    pub live: bool,
+}
+
 pub trait Connection: Send + Sync {
     fn hostname(&self) -> String;
     fn username(&self) -> String;
@@ -472,6 +548,15 @@ pub trait Connection: Send + Sync {
     fn delete_network(&self, net: &str) -> Result<(), ApiError>;
     /// Changes a network as Edit Network says (see model.rs's NetworkEdit).
     fn edit_network(&self, e: &NetworkEdit) -> Result<(), ApiError>;
+    /// Whether server `host`'s SSH is on (host.get_ssh_enabled). None when the app can't switch it
+    /// through the API: a version without that, or a login that isn't root.
+    fn ssh_enabled(&self, host: &str) -> Option<bool>;
+    /// Its SSH timeout, in seconds (0: none): the time after which the server switches SSH off
+    /// again by itself.
+    fn ssh_timeout(&self, host: &str) -> Result<i64, ApiError>;
+    /// Switches its SSH on (after setting the timeout to `timeout` seconds) or off (then puts the
+    /// timeout back to `timeout`). See sshswitch.rs.
+    fn ssh_set(&self, host: &str, on: bool, timeout: i64) -> Result<(), ApiError>;
     /// Runs the command that looks at the disks of server `host` (see wholedisk.rs) on it, over
     /// SSH, with the pool's own login; its report is marked with `token` (`find_disks` reads it).
     /// Or why it can't be done so: it's then for the user to run, on the server's console.
@@ -596,6 +681,28 @@ pub trait Connection: Send + Sync {
     /// The updates the pool's servers lack, as last fetched from its update channel (its
     /// /updates answer).
     fn pool_updates(&self) -> Result<PoolUpdates, ApiError>;
+    /// The packages an XCP-ng server has updates for, from its updater plugin (`check_update`).
+    /// Only looks: nothing is installed.
+    fn host_packages(&self, host_ref: &str) -> Result<Vec<PackageUpdate>, ApiError>;
+    /// Installs everything an XCP-ng server has waiting, through its updater plugin (`update`, which
+    /// is `yum update` there). It doesn't restart it. What it printed last, in a line (maybe none).
+    fn install_host_packages(&self, host_ref: &str) -> Result<String, ApiError>;
+    /// The beta (test) updates an XCP-ng server is offered, marked as beta (see beta.rs): read by
+    /// running `yum` on it over SSH as root.
+    fn beta_packages(&self, host_ref: &str) -> Result<Vec<PackageUpdate>, ApiError>;
+    /// Whether a server can be given beta updates: SSH answers, the password is right and it is
+    /// root that logs in. Why not, in words.
+    fn check_beta_access(&self, host_ref: &str) -> Result<(), String>;
+    /// Installs everything a server has waiting, the beta updates too, by running `yum` on it over
+    /// SSH as root, in place of its updater plugin. It doesn't restart it. An error with the code
+    /// `SSH_LOST` means the connection stopped before yum was known to be done: it may still be
+    /// running. What it printed last (maybe none).
+    fn install_host_beta(&self, host_ref: &str) -> Result<String, ApiError>;
+    /// Empties the DVD drives of a VM that have an ISO in them (nothing else is touched); how
+    /// many were emptied.
+    fn eject_dvds(&self, vm_ref: &str) -> Result<usize, ApiError>;
+    /// Whether a server is marked as in maintenance mode (see `enter_maintenance`).
+    fn host_in_maintenance(&self, host_ref: &str) -> Result<bool, ApiError>;
     /// Fetches the latest updates from the pool's update channel (pool.sync_updates): the hash to
     /// install them by.
     fn sync_updates(&self) -> Result<String, ApiError>;
@@ -631,6 +738,18 @@ pub trait Connection: Send + Sync {
     fn host_version(&self, host_ref: &str) -> Result<(String, String), ApiError>;
     /// Whether the pool's high availability is on.
     fn ha_enabled(&self) -> Result<bool, ApiError>;
+    /// How high availability is set up now, to set it up the same again after: its heartbeat
+    /// storage, how many server failures to tolerate, its other settings.
+    fn ha_settings(&self) -> Result<HaSettings, ApiError>;
+    /// Turns high availability off for the pool (pool.disable_ha).
+    fn disable_ha(&self) -> Result<(), ApiError>;
+    /// Turns it on with these settings (pool.enable_ha, then the failures to tolerate).
+    fn enable_ha(&self, settings: &HaSettings) -> Result<(), ApiError>;
+    /// Whether the heartbeat storage is attached on every server that should have it (it can
+    /// take a moment after a restart).
+    fn heartbeat_attached(&self, srs: &[String]) -> Result<bool, ApiError>;
+    /// Every server of the pool: whether it takes VMs (enabled) and is live.
+    fn hosts_health(&self) -> Result<Vec<HostHealth>, ApiError>;
     /// Rolling Pool Upgrade (pool_upgrade.rs), through the server's own upgrade plugin
     /// (prepare_host_upgrade.py, as XenCenter's does), `url` being a new version's installation
     /// files (http, ftp or nfs, a user and password in it if need be): whether the server reaches
@@ -654,23 +773,18 @@ pub trait Connection: Send + Sync {
     /// Wake-on-LAN signal), set to Wake-on-LAN first when it has no way set. Done once the pool
     /// has sent it; the server takes minutes to answer.
     fn power_on_host(&self, host_ref: &str) -> Result<(), ApiError>;
-    /// Has a server get its license from its license server again, now, for `edition` (its own:
-    /// host.apply_edition, as XenCenter's Assign License does). When it can't get one, nothing
-    /// changes and the error says why (LICENSE_CHECKOUT_ERROR with the license server's answer).
-    fn apply_edition(&self, host_ref: &str, edition: &str) -> Result<(), ApiError>;
-    /// Points a server at a license server: its address, and its port (empty: XenServer's
-    /// default). Anything else set there is kept.
-    fn set_license_server(&self, host_ref: &str, address: &str, port: &str) -> Result<(), ApiError>;
-    /// Whether this computer reaches a license server (see license.rs).
-    fn probe_license_server(&self, address: &str, port: &str) -> crate::license::Probe {
-        crate::license::probe(address, port)
-    }
     /// Puts a server in maintenance mode: no new VMs sent to it (even after a restart, where the
     /// server allows), its VMs moved to the pool's other servers and those that can't move shut
     /// down (with `stop`; without, it fails first when there are any), then marked as XenCenter
     /// marks it, with the VMs moved off and shut down, to bring back later. It takes VMs again if
     /// a step fails. The VMs it shut down, and how many it moved.
     fn enter_maintenance(&self, host_ref: &str, stop: bool) -> Result<(Vec<String>, usize), ApiError>;
+    /// Like `enter_maintenance`, shutting down only the VMs in `shut` (each with whether it may be
+    /// turned off when it can't be shut down cleanly): any other VM that can't move fails it
+    /// first (VMS_CANT_MOVE, naming them).
+    fn enter_maintenance_with(&self, host_ref: &str, shut: &[(String, bool)]) -> Result<(Vec<String>, usize), ApiError>;
+    /// Whether a running VM can be shut down cleanly (its guest tools answer).
+    fn can_shut_down_cleanly(&self, vm_ref: &str) -> bool;
     /// Takes a server out of maintenance mode: it takes VMs again, its mark gone; with `back`, the
     /// VMs maintenance moved off it come back (live) and those it shut down start on it again.
     /// Those that couldn't, each with why.
@@ -717,16 +831,8 @@ pub trait Connection: Send + Sync {
     /// its boot mode), not started. On a failure, what was made is taken away again.
     fn convert_make(&self, t: &crate::convert::Target, tr: &Trace) -> Result<crate::convert::Made, ApiError>;
     /// A converted disk's bytes written into its VDI: an HTTP PUT of /import_raw_vdi (at
-    /// `address`, the server whose own storage it's on), `len` bytes, as a VHD (`vhd`) or raw.
-    fn convert_write(&self, vdi: &str, address: Option<&str>, body: Box<dyn Read + Send>, len: u64, vhd: bool, t: &Arc<Transfer>) -> Result<(), ApiError>;
-    /// The pool's Helper VM heartbeat (its other_config "svm-helper-vm"), if it has one.
-    fn helper_vm(&self) -> Result<Option<String>, ApiError>;
-    /// Hands a disk copy to the pool's Helper VM: a task (named `label`) carrying the job in its
-    /// other_config, and a XenAPI secret holding the source's password. (task, secret).
-    fn helper_copy_start(&self, vdi: &str, address: Option<&str>, job: &Value, password: &str, label: &str) -> Result<(String, String), ApiError>;
-    fn helper_copy_poll(&self, task: &str) -> Result<crate::convert::HelperPoll, ApiError>;
-    /// Ends it: the task cancelled first when asked, then it and the secret destroyed.
-    fn helper_copy_end(&self, task: &str, secret: &str, cancel: bool);
+    /// `address`, the server whose own storage it's on), `len` bytes, as a VHD.
+    fn convert_write(&self, vdi: &str, address: Option<&str>, body: Box<dyn Read + Send>, len: u64, t: &Arc<Transfer>) -> Result<(), ApiError>;
     /// A server's own system (its control domain, with its settings; not its VMs' disks) saved in
     /// `to`, a .xbk: an HTTP GET of /host_backup on it (at `address`). The bytes saved.
     fn backup_host(&self, address: &str, to: &Path, t: &Arc<Transfer>) -> Result<u64, ApiError>;
@@ -753,7 +859,8 @@ pub trait Connection: Send + Sync {
     fn helper_note(&self, key: &str, title: &str, change: &crate::helper::NoteChange, now: i64) -> Result<String, ApiError>;
     /// Asks the Helper VM for `what` ("advice": the Advisor's check now; "test": a test alert),
     /// as asked at `now`: it answers within its next minute.
-    fn helper_ask(&self, what: &str, now: i64) -> Result<(), ApiError>;
+    /// An update also says whether it may take a beta release (`betas`).
+    fn helper_ask(&self, what: &str, now: i64, betas: bool) -> Result<(), ApiError>;
     /// One of the Advisor's fixes (see advisor_page.rs) on the objects with its uuids: "autostart"
     /// (VMs start with their server), "eject" (their DVD drive emptied), "delete_snapshots",
     /// "delete_disks" (disks no VM uses). Each object is checked again first, and left alone
@@ -958,6 +1065,8 @@ pub struct Transfer {
     pub total: AtomicU64,
     /// Every byte is sent; the server is finishing the file.
     pub finishing: AtomicBool,
+    /// An update's package is being installed by the system (its password prompt may be up).
+    pub installing: AtomicBool,
     /// Set by the window to stop it.
     pub cancel: AtomicBool,
     /// How far the server's own task is, per mille plus one (0 while it hasn't said): an export,
@@ -1129,6 +1238,38 @@ type FakeServer = dyn Fn(&str, &[Value]) -> Result<Value, ApiError> + Send + Syn
 const SILENT_LOOKS: u32 = 2;
 
 impl RealConnection {
+    /// Empties a server and marks it as in maintenance mode, as XenCenter does (see
+    /// `enter_maintenance_with` for `only`).
+    fn entered(&self, host: &str, stop: bool, only: Option<&[(String, bool)]>) -> Result<(Vec<String>, usize), ApiError> {
+        let t = 60_000;
+        let (stopped, moved) = self.emptied(host, stop, true, only)?;
+        // marked as XenCenter marks it, with the VMs to bring back (by uuid)
+        let uuids = |refs: &[String]| refs.iter().filter_map(|r| self.call("VM.get_uuid", vec![json!(r)], t).ok().map(|u| val_str(&u))).collect::<Vec<_>>().join(",");
+        let marks = [(MAINT, "true".to_string()), (MAINT_MOVED, uuids(&moved)), (MAINT_STOPPED, uuids(&stopped))];
+        for (k, v) in &marks {
+            let _ = self.call_raw("host.remove_from_other_config", vec![json!(host), json!(k)], t);
+            self.call("host.add_to_other_config", vec![json!(host), json!(k), json!(v)], t)?;
+        }
+        Ok((stopped, moved.len()))
+    }
+
+    /// Runs a command on a server over SSH as root, with the login's password (never in the
+    /// command or in what's logged). What it printed.
+    fn beta_ssh(&self, host: &str, what: &str, command: &str, limit: Duration) -> Result<String, ApiError> {
+        if self.user != "root" {
+            return Err(ApiError::other(format!("Beta updates go through SSH as root, and you're logged in as {}.", self.user)));
+        }
+        let address = val_str(&self.call("host.get_address", vec![json!(host)], 30_000)?);
+        let password = self.password.lock().unwrap().clone();
+        said("ssh", &[json!(format!("root@{}", address)), json!(what)]);
+        crate::ssh::run_for(&address, "root", &password, command, SSH_KNOWN, &|| false, limit).map_err(ApiError::other)
+    }
+
+    /// Whether the app uses SSH as this login: it does as root only.
+    fn ssh_switchable(&self) -> bool {
+        self.user == "root"
+    }
+
     /// Gives a VM a server's whole disk (its VDI): a drive on it, plugged in now if the VM runs.
     fn give_whole(&self, vm: &str, vdi: &str) -> Result<(), ApiError> {
         let t = 60_000;
@@ -1178,7 +1319,7 @@ impl RealConnection {
                 s(&p, "SR")
             }
             None => {
-                // (made as XenServer makes its own "Removable storage")
+                // (made as XCP-ng makes its own "Removable storage")
                 let args = vec![
                     json!(host), json!({ "location": FOLDER }), json!(0), json!(STORAGE), json!("The server's own disks that can be given to a VM whole"),
                     json!("udev"), json!("disk"), json!(false), json!({ "type": "block" }),
@@ -1189,7 +1330,7 @@ impl RealConnection {
         self.scan_sr(&sr)
     }
 
-    /// Notes that template `tpl` was made now, which XenServer doesn't keep (a clone has its
+    /// Notes that template `tpl` was made now, which XCP-ng doesn't keep (a clone has its
     /// source's install date).
     fn mark_made_now(&self, tpl: &str) -> Result<(), ApiError> {
         let t = 60_000;
@@ -2009,7 +2150,7 @@ impl RealConnection {
     fn host_off(&self, host: &str, reboot: bool) -> Result<(), ApiError> {
         let maintenance = self.call_raw("host.get_other_config", vec![json!(host)], 30_000).map_or(false, |o| s(&o, MAINT).eq_ignore_ascii_case("true"));
         let was_enabled = self.call_raw("host.get_enabled", vec![json!(host)], 30_000).ok().and_then(|v| v.as_bool()).unwrap_or(true);
-        self.emptied(host, true, maintenance)?;
+        self.emptied(host, true, maintenance, None)?;
         let done = self.call(if reboot { "host.reboot" } else { "host.shutdown" }, vec![json!(host)], ACTION_TIMEOUT_MS).map(|_| ());
         if done.is_err() && was_enabled {
             let _ = self.call("host.enable", vec![json!(host)], 60_000);
@@ -2026,6 +2167,28 @@ impl RealConnection {
             if matches!(self.call("VM.get_power_state", vec![json!(vm)], t)?.as_str(), Some("Running") | Some("Paused")) {
                 let why = why.as_array().map(|a| a.iter().map(val_str).collect::<Vec<_>>().join(" ")).unwrap_or_else(|| val_str(&why));
                 out.push((vm, why));
+            }
+        }
+        // the ones the server's own check may not name: set not to be migrated (blocked
+        // operations), or with a PCI device of this server passed through
+        for vm in self.call("host.get_resident_VMs", vec![json!(host)], t)?.as_array().cloned().unwrap_or_default().iter().map(val_str) {
+            if self.call("VM.get_is_control_domain", vec![json!(vm)], t)?.as_bool().unwrap_or(true) {
+                continue;
+            }
+            // (the flag is the reason that counts, even when its disks are also on local storage:
+            // such a VM is never moved, only shut down)
+            let blocked = self.call("VM.get_blocked_operations", vec![json!(vm)], t)?;
+            if blocked.as_object().map_or(false, |o| o.contains_key("pool_migrate") || o.contains_key("migrate_send")) {
+                out.retain(|o| o.0 != vm);
+                out.push((vm, "VM_MIGRATE_BLOCKED".into()));
+            } else if self.call("VM.get_affinity", vec![json!(vm)], t)?.as_str() == Some(host) {
+                // (tied to this server: only shut down, never moved, even when its disks are here too)
+                out.retain(|o| o.0 != vm);
+                out.push((vm, "VM_AFFINITY_HOST".into()));
+            } else if out.iter().any(|o| o.0 == vm) {
+                continue;
+            } else if self.call("VM.get_attached_PCIs", vec![json!(vm)], t)?.as_array().map_or(false, |a| !a.is_empty()) {
+                out.push((vm, "VM_HAS_PCI_ATTACHED".into()));
             }
         }
         Ok(out)
@@ -2048,7 +2211,7 @@ impl RealConnection {
     /// elsewhere stopped (with `stop`; without, it fails first when there are any), the rest
     /// moved: the VMs it stopped, and those it moved. Enabled again if a step fails (when it was
     /// taking VMs before).
-    fn emptied(&self, host: &str, stop: bool, keep: bool) -> Result<(Vec<String>, Vec<String>), ApiError> {
+    fn emptied(&self, host: &str, stop: bool, keep: bool, only: Option<&[(String, bool)]>) -> Result<(Vec<String>, Vec<String>), ApiError> {
         let t = 60_000;
         let was_enabled = self.call_raw("host.get_enabled", vec![json!(host)], 30_000).ok().and_then(|v| v.as_bool()).unwrap_or(true);
         if !stop {
@@ -2060,8 +2223,16 @@ impl RealConnection {
         self.disable(host, keep)?;
         let done = (|| -> Result<(Vec<String>, Vec<String>), ApiError> {
             let mut stopped = vec![];
-            let stuck = self.call("host.get_vms_which_prevent_evacuation", vec![json!(host)], t)?;
-            for vm in stuck.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()).unwrap_or_default() {
+            // (only those asked for are shut down: any other that can't move fails it, before any is)
+            let stuck: Vec<String> = self.blocking(host)?.into_iter().map(|x| x.0).collect();
+            if let Some(only) = only {
+                let others: Vec<String> = stuck.iter().filter(|v| !only.iter().any(|o| o.0 == **v)).cloned().collect();
+                if !others.is_empty() {
+                    return Err(ApiError { code: "VMS_CANT_MOVE".into(), details: others });
+                }
+            }
+            for vm in stuck {
+                let force = only.map_or(true, |o| o.iter().any(|x| x.0 == vm && x.1));
                 let power = self.call("VM.get_power_state", vec![json!(vm)], t)?;
                 let clean = match power.as_str() {
                     Some("Halted") | Some("Suspended") => continue,
@@ -2077,6 +2248,9 @@ impl RealConnection {
                     }
                     _ => Err(ApiError::other("not running")),
                 };
+                if clean.is_err() && !force {
+                    return Err(ApiError::other(format!("{} couldn't be shut down cleanly, and wasn't asked to be turned off", vm)));
+                }
                 if clean.is_err() {
                     self.call("VM.hard_shutdown", vec![json!(vm)], ACTION_TIMEOUT_MS)?;
                 }
@@ -2250,7 +2424,7 @@ impl RealConnection {
 
     /// A call straight away, not noted anywhere.
     fn call_raw(&self, method: &str, extra: Vec<Value>, timeout_ms: u64) -> Result<Value, ApiError> {
-        if !only_reads(method) {
+        if !only_reads(method) && !lists_updates(method, &extra) {
             may_change()?;
         }
         #[cfg(test)]
@@ -2578,7 +2752,7 @@ fn list(o: &Value, k: &str) -> Vec<String> {
 }
 
 /// The General tab's details of a VM, from its record, its guest tools' report and its metrics.
-/// Where a template this app makes keeps when it was made (seconds since 1970): XenServer keeps no
+/// Where a template this app makes keeps when it was made (seconds since 1970): XCP-ng keeps no
 /// date of its own for that.
 const CREATED_KEY: &str = "simple_vm_manager_created";
 
@@ -2684,6 +2858,7 @@ impl Connection for RealConnection {
             pd.suspend_sr = Some(s(&r, "suspend_image_SR")).filter(|x| !x.is_empty() && x != "OpaqueRef:NULL");
             pd.crash_dump_sr = Some(s(&r, "crash_dump_SR")).filter(|x| !x.is_empty() && x != "OpaqueRef:NULL");
             pd.last_update_sync = parse_xen_time(&s(&r, "last_update_sync"));
+            pd.ha = b(&r, "ha_enabled");
         }
         // its update channel: the enabled repository that has updates (not the base one)
         if !repos.is_empty() {
@@ -2726,19 +2901,13 @@ impl Connection for RealConnection {
                 unreachable: false, // see knock_hosts
                 boot_time: r.get("other_config").map(|o| s(o, "boot_time")).and_then(|t| t.trim().parse::<f64>().ok()).filter(|t| *t > 0.0).map(|t| t as i64),
                 brand: s(&sw, "product_brand"),
-                edition: s(&r, "edition"),
-                license_name: r.get("license_params").map(|l| s(l, "sku_marketing_name")).unwrap_or_default(),
-                license_expiry: r.get("license_params").and_then(|l| parse_xen_time(&s(l, "expiry"))),
-                license_server: r.get("license_server").map(|l| s(l, "address")).unwrap_or_default(),
-                license_port: r.get("license_server").map(|l| s(l, "port")).unwrap_or_default(),
-                license_grace: r.get("license_params").map(|l| s(l, "grace")).unwrap_or_default(),
-                license_css: r.get("license_params").and_then(|l| parse_css(&s(l, "css_expiry"))),
                 suspend_sr: Some(s(&r, "suspend_image_sr")).filter(|x| !x.is_empty() && x != "OpaqueRef:NULL"),
                 crash_dump_sr: Some(s(&r, "crash_dump_sr")).filter(|x| !x.is_empty() && x != "OpaqueRef:NULL"),
                 updates_applied: s(&r, "latest_synced_updates_applied"),
                 pending_guidance: list(&r, "pending_guidances").into_iter().chain(list(&r, "pending_guidances_recommended")).collect(),
                 last_update: parse_xen_time(&s(&r, "last_software_update")),
                 nics: vec![], // filled in from the PIFs below
+                ssh: self.ssh_switchable().then(|| r.get("ssh_enabled").and_then(Value::as_bool)).flatten(),
                 power_on_mode: s(&r, "power_on_mode"),
                 maintenance: s(&other, MAINT).eq_ignore_ascii_case("true"),
                 maint_moved: uuids(MAINT_MOVED),
@@ -3069,21 +3238,21 @@ impl Connection for RealConnection {
         if pd.name.is_empty() && pd.hosts.len() > 1 {
             pd.name = "Pool".into();
         }
-        // its snapshot schedules (XenServer 7.2 and later; a license may leave them out)
+        // its snapshot schedules (newer versions; a license may leave them out)
         match self.all("VMSS", t) {
             Ok(all) => {
                 pd.schedules = all.iter().map(|(k, r)| schedule_of(k, r)).collect();
                 pd.schedules.sort_by_key(|x| x.name.to_lowercase());
             }
             Err(e) if e.code == "MESSAGE_METHOD_UNKNOWN" || e.code == "UNKNOWN_CLASS" || e.code == "MESSAGE_DEPRECATED" => {
-                pd.schedules_off = Some("This pool's version has no snapshot schedules (XenServer 7.2 and later have them).".into());
+                pd.schedules_off = Some("This pool's version has no snapshot schedules.".into());
             }
             Err(_) => {}
         }
         if no_vmss {
             pd.schedules_off = Some("The pool's license doesn't include snapshot schedules.".into());
         }
-        // its servers' USB devices and the VMs they're passed to (XenServer 7.3 and later)
+        // its servers' USB devices and the VMs they're passed to (newer versions)
         match self.all("PUSB", t) {
             Ok(all) => {
                 let given: HashMap<String, (String, String, bool)> = self
@@ -3115,7 +3284,7 @@ impl Connection for RealConnection {
                 pd.usbs.sort_by(|a, b| (&a.host, &a.path).cmp(&(&b.host, &b.path)));
             }
             Err(e) if e.code == "MESSAGE_METHOD_UNKNOWN" || e.code == "UNKNOWN_CLASS" || e.code == "MESSAGE_DEPRECATED" => {
-                pd.usb_off = Some("This pool's version can't pass USB devices to VMs (XenServer 7.3 and later can).".into());
+                pd.usb_off = Some("This pool's version can't pass USB devices to VMs.".into());
             }
             Err(_) => {}
         }
@@ -3276,6 +3445,31 @@ impl Connection for RealConnection {
                 }
             }
         }
+    }
+
+    fn ssh_enabled(&self, host: &str) -> Option<bool> {
+        if !self.ssh_switchable() {
+            return None;
+        }
+        self.call("host.get_ssh_enabled", vec![json!(host)], 30_000).ok().and_then(|v| v.as_bool())
+    }
+
+    fn ssh_timeout(&self, host: &str) -> Result<i64, ApiError> {
+        let t = self.call("host.get_ssh_enabled_timeout", vec![json!(host)], 30_000)?;
+        // (a number, or text holding one)
+        t.as_i64().or_else(|| t.as_str().and_then(|x| x.trim().parse().ok())).ok_or_else(|| ApiError::other("Its SSH timeout isn't a number."))
+    }
+
+    fn ssh_set(&self, host: &str, on: bool, timeout: i64) -> Result<(), ApiError> {
+        let t = 60_000;
+        if on {
+            self.call("host.set_ssh_enabled_timeout", vec![json!(host), json!(timeout)], t)?;
+            self.call("host.enable_ssh", vec![json!(host)], t)?;
+        } else {
+            self.call("host.disable_ssh", vec![json!(host)], t)?;
+            self.call("host.set_ssh_enabled_timeout", vec![json!(host), json!(timeout)], t)?;
+        }
+        Ok(())
     }
 
     fn look_at_disks(&self, host: &str, token: &str, stop: &dyn Fn() -> bool) -> Result<(), String> {
@@ -3849,10 +4043,82 @@ impl Connection for RealConnection {
         r
     }
 
+    fn host_packages(&self, host: &str) -> Result<Vec<PackageUpdate>, ApiError> {
+        let args = vec![json!(host), json!("updater.py"), json!("check_update"), json!({})];
+        said("host.call_plugin", &args);
+        let began = Instant::now();
+        // (it asks the repositories what's new: minutes, on a slow link)
+        let r = self.call_raw("host.call_plugin", args, 300_000).and_then(|v| parse_package_updates(&val_str(&v)).map_err(ApiError::other));
+        answered(&r.as_ref().map(|p| json!(format!("{} packages", p.len()))).map_err(|e| e.clone()), began.elapsed());
+        r
+    }
+
+    fn install_host_packages(&self, host: &str) -> Result<String, ApiError> {
+        let args = vec![json!(host), json!("updater.py"), json!("update"), json!({})];
+        said("host.call_plugin", &args);
+        let began = Instant::now();
+        // (yum downloads and installs them: it can take many minutes)
+        let r = self.call_raw("host.call_plugin", args, 3_600_000).map(|v| last_line(&val_str(&v)));
+        answered(&r.as_ref().map(|t| json!(t)).map_err(|e| e.clone()), began.elapsed());
+        r
+    }
+
+    fn beta_packages(&self, host: &str) -> Result<Vec<PackageUpdate>, ApiError> {
+        let began = Instant::now();
+        let r = self.beta_ssh(host, "reading the beta updates", &crate::beta::check_command(), Duration::from_secs(900)).and_then(|out| match crate::beta::exit_code(&out) {
+            Some(0) | Some(100) => Ok(crate::beta::parse_check(&out)),
+            Some(n) => Err(ApiError::other(format!("yum couldn't read the beta updates (exit code {}): {}", n, crate::beta::last_line(&out)))),
+            None => Err(ApiError::other("SSH gave no answer for the beta updates.")),
+        });
+        answered(&r.as_ref().map(|p| json!(format!("{} beta packages", p.len()))).map_err(|e| e.clone()), began.elapsed());
+        r
+    }
+
+    fn check_beta_access(&self, host: &str) -> Result<(), String> {
+        let out = self.beta_ssh(host, "checking it can log in as root", &crate::beta::who_command(), Duration::from_secs(60)).map_err(|e| e.message())?;
+        match (crate::beta::exit_code(&out), crate::beta::output(&out).trim()) {
+            (Some(0), "0") => Ok(()),
+            (Some(0), _) => Err("SSH logged in, but not as root: beta updates are installed as root.".into()),
+            _ => Err("SSH answered, but not with what was asked for.".into()),
+        }
+    }
+
+    fn install_host_beta(&self, host: &str) -> Result<String, ApiError> {
+        let began = Instant::now();
+        // (yum downloads and installs them: it can take many minutes)
+        let r = match self.beta_ssh(host, "installing the updates, beta ones included", &crate::beta::install_command(), Duration::from_secs(7200)) {
+            Ok(out) => match crate::beta::exit_code(&out) {
+                Some(0) => Ok(crate::beta::last_line(&out)),
+                Some(n) => Err(ApiError::other(format!("yum failed (exit code {}): {}", n, crate::beta::last_line(&out)))),
+                None => Err(lost_install()),
+            },
+            Err(e) => Err(ApiError { code: "SSH_LOST".into(), details: vec![format!("The SSH connection ended before yum was done ({}). It may still be installing on the server: look at it (yum, on the server) before anything else is done to it.", e.message())] }),
+        };
+        answered(&r.as_ref().map(|t| json!(t)).map_err(|e| e.clone()), began.elapsed());
+        r
+    }
+
+    fn eject_dvds(&self, vm: &str) -> Result<usize, ApiError> {
+        let t = 60_000;
+        let mut n = 0;
+        for vbd in self.call("VM.get_VBDs", vec![json!(vm)], t)?.as_array().cloned().unwrap_or_default() {
+            if val_str(&self.call("VBD.get_type", vec![vbd.clone()], t)?) == "CD" && !self.call("VBD.get_empty", vec![vbd.clone()], t)?.as_bool().unwrap_or(true) {
+                self.call("VBD.eject", vec![vbd], 120_000)?;
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
+    fn host_in_maintenance(&self, host: &str) -> Result<bool, ApiError> {
+        let other = self.call("host.get_other_config", vec![json!(host)], 30_000)?;
+        Ok(s(&other, MAINT).eq_ignore_ascii_case("true"))
+    }
+
     fn sync_updates(&self) -> Result<String, ApiError> {
         let pool = self.pool_ref()?;
         let t = 3_600_000;
-        // (no client ID needed since XenServer 8.4; older servers take only the token's two)
+        // (no client ID needed on newer versions; older servers take only the token's two)
         let full = vec![pool.clone(), json!(false), json!(""), json!(""), json!(""), json!("")];
         let hash = match self.call("pool.sync_updates", full, t) {
             Err(e) if e.code == "MESSAGE_PARAMETER_COUNT_MISMATCH" => self.call("pool.sync_updates", vec![pool, json!(false), json!(""), json!("")], t)?,
@@ -3904,7 +4170,7 @@ impl Connection for RealConnection {
     }
 
     fn empty_host(&self, host: &str, stop: bool) -> Result<(Vec<String>, usize), ApiError> {
-        self.emptied(host, stop, false).map(|(stopped, moved)| (stopped, moved.len()))
+        self.emptied(host, stop, false, None).map(|(stopped, moved)| (stopped, moved.len()))
     }
 
     fn restart_host_and_wait(&self, host: &str, limit: Duration, late: &dyn Fn() -> bool) -> Result<(), ApiError> {
@@ -4012,7 +4278,7 @@ impl Connection for RealConnection {
     }
 
     fn evacuate_host(&self, host: &str, stop: bool) -> Result<(Vec<String>, Vec<String>), ApiError> {
-        self.emptied(host, stop, false)
+        self.emptied(host, stop, false, None)
     }
 
     fn host_version(&self, host: &str) -> Result<(String, String), ApiError> {
@@ -4024,6 +4290,69 @@ impl Connection for RealConnection {
     fn ha_enabled(&self) -> Result<bool, ApiError> {
         let pool = self.pool_ref()?;
         Ok(self.call("pool.get_ha_enabled", vec![pool], 30_000)?.as_bool().unwrap_or(false))
+    }
+
+    fn ha_settings(&self) -> Result<HaSettings, ApiError> {
+        let t = 30_000;
+        let pool = self.pool_ref()?;
+        let mut srs: Vec<String> = vec![];
+        for uuid in self.call("pool.get_ha_statefiles", vec![pool.clone()], t)?.as_array().cloned().unwrap_or_default() {
+            // (the statefile is a VDI, named by its uuid: its storage is the heartbeat storage)
+            let vdi = self.call("VDI.get_by_uuid", vec![json!(val_str(&uuid))], t)?;
+            let sr = val_str(&self.call("VDI.get_SR", vec![vdi], t)?);
+            if !sr.is_empty() && !srs.contains(&sr) {
+                srs.push(sr);
+            }
+        }
+        let failures = self.call("pool.get_ha_host_failures_to_tolerate", vec![pool.clone()], t)?;
+        let failures = failures.as_i64().or_else(|| failures.as_str().and_then(|x| x.parse().ok())).unwrap_or(0);
+        let configuration = self.call("pool.get_ha_configuration", vec![pool], t)?.as_object().map(|o| o.iter().map(|(k, v)| (k.clone(), val_str(v))).collect()).unwrap_or_default();
+        Ok(HaSettings { heartbeat_srs: srs, failures, configuration })
+    }
+
+    fn disable_ha(&self) -> Result<(), ApiError> {
+        let pool = self.pool_ref()?;
+        self.call("pool.disable_ha", vec![pool], ACTION_TIMEOUT_MS).map(|_| ())
+    }
+
+    fn enable_ha(&self, h: &HaSettings) -> Result<(), ApiError> {
+        let pool = self.pool_ref()?;
+        let config: serde_json::Map<String, Value> = h.configuration.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+        self.call("pool.enable_ha", vec![json!(h.heartbeat_srs), Value::Object(config)], ACTION_TIMEOUT_MS)?;
+        if h.failures > 0 {
+            self.call("pool.set_ha_host_failures_to_tolerate", vec![pool, json!(h.failures)], 60_000)?;
+        }
+        Ok(())
+    }
+
+    fn heartbeat_attached(&self, srs: &[String]) -> Result<bool, ApiError> {
+        let t = 30_000;
+        for sr in srs {
+            let pbds = self.call("SR.get_PBDs", vec![json!(sr)], t)?.as_array().cloned().unwrap_or_default();
+            if pbds.is_empty() {
+                return Ok(false);
+            }
+            for pbd in pbds {
+                if !self.call("PBD.get_currently_attached", vec![pbd], t)?.as_bool().unwrap_or(false) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn hosts_health(&self) -> Result<Vec<HostHealth>, ApiError> {
+        let t = 30_000;
+        let mut out = vec![];
+        for (rref, h) in self.all("host", t)? {
+            let live = match self.call_raw("host.get_metrics", vec![json!(rref)], t) {
+                Ok(m) => self.call_raw("host_metrics.get_live", vec![m], t).ok().and_then(|v| v.as_bool()).unwrap_or(false),
+                Err(_) => false,
+            };
+            out.push(HostHealth { name: s(&h, "name_label"), enabled: b(&h, "enabled"), live, rref });
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
     }
 
     fn upgrade_reach(&self, host: &str, url: &str) -> Result<(), ApiError> {
@@ -4066,34 +4395,16 @@ impl Connection for RealConnection {
         self.call("host.power_on", vec![json!(host)], 15 * 60_000).map(|_| ())
     }
 
-    fn apply_edition(&self, host: &str, edition: &str) -> Result<(), ApiError> {
-        // (force false: when no license comes, nothing changes)
-        self.call("host.apply_edition", vec![json!(host), json!(edition), json!(false)], 180_000).map(|_| ())
-    }
-
-    fn set_license_server(&self, host: &str, address: &str, port: &str) -> Result<(), ApiError> {
-        let t = 60_000;
-        let mut m = self.call("host.get_license_server", vec![json!(host)], t)?.as_object().cloned().unwrap_or_default();
-        m.insert("address".into(), json!(address));
-        if port.is_empty() {
-            m.remove("port");
-        } else {
-            m.insert("port".into(), json!(port));
-        }
-        self.call("host.set_license_server", vec![json!(host), Value::Object(m)], t).map(|_| ())
-    }
-
     fn enter_maintenance(&self, host: &str, stop: bool) -> Result<(Vec<String>, usize), ApiError> {
-        let t = 60_000;
-        let (stopped, moved) = self.emptied(host, stop, true)?;
-        // marked as XenCenter marks it, with the VMs to bring back (by uuid)
-        let uuids = |refs: &[String]| refs.iter().filter_map(|r| self.call("VM.get_uuid", vec![json!(r)], t).ok().map(|u| val_str(&u))).collect::<Vec<_>>().join(",");
-        let marks = [(MAINT, "true".to_string()), (MAINT_MOVED, uuids(&moved)), (MAINT_STOPPED, uuids(&stopped))];
-        for (k, v) in &marks {
-            let _ = self.call_raw("host.remove_from_other_config", vec![json!(host), json!(k)], t);
-            self.call("host.add_to_other_config", vec![json!(host), json!(k), json!(v)], t)?;
-        }
-        Ok((stopped, moved.len()))
+        self.entered(host, stop, None)
+    }
+
+    fn enter_maintenance_with(&self, host: &str, shut: &[(String, bool)]) -> Result<(Vec<String>, usize), ApiError> {
+        self.entered(host, true, Some(shut))
+    }
+
+    fn can_shut_down_cleanly(&self, vm: &str) -> bool {
+        self.call_raw("VM.get_allowed_operations", vec![json!(vm)], 60_000).ok().and_then(|v| v.as_array().map(|a| a.iter().any(|o| o.as_str() == Some("clean_shutdown")))).unwrap_or(false)
     }
 
     fn exit_maintenance(&self, host: &str, back: bool) -> Result<Vec<String>, ApiError> {
@@ -4224,13 +4535,13 @@ impl Connection for RealConnection {
                 };
                 match send() {
                     // a setting pointing to storage that's gone: the VM's own (or a snapshot's)
-                    // storage for saved memory is cleared, as XenServer itself does after a move,
+                    // storage for saved memory is cleared, as XCP-ng itself does after a move,
                     // and it's tried again; another (the pool's, a server's) is said
                     Err(e) if e.code == "HANDLE_INVALID" && e.details.first().map(String::as_str) == Some("SR") => {
                         let gone = e.details.get(1).cloned().unwrap_or_default();
                         match self.whose_storage(&m.vm, &gone) {
                             Some((what, Some(holder))) => {
-                                note(format!("{} pointed to storage that no longer exists: cleared (as XenServer does after a move); trying again", what));
+                                note(format!("{} pointed to storage that no longer exists: cleared (as XCP-ng does after a move); trying again", what));
                                 self.call("VM.set_suspend_SR", vec![json!(holder), json!("OpaqueRef:NULL")], t)?;
                                 send()?;
                             }
@@ -4633,7 +4944,7 @@ impl Connection for RealConnection {
     }
 
     /// VDI.create in the library (sm_config "path" names the file on the share), then the bytes in
-    /// an HTTP PUT to /import_raw_vdi, then the task's verdict. XenServer answers the PUT before
+    /// an HTTP PUT to /import_raw_vdi, then the task's verdict. XCP-ng answers the PUT before
     /// reading it, so only the task says whether the file was written.
     fn upload_iso(&self, sr_ref: &str, address: Option<&str>, src: &Source, name: &str, t: &Arc<Transfer>) -> Result<(), ApiError> {
         let (size, reader): (u64, Box<dyn Read + Send>) = match src {
@@ -4906,7 +5217,7 @@ impl Connection for RealConnection {
                 call(format!("VIF.create  VM={}  network={}  device={}  MAC={}", me, named(&names, net), i, shown_mac), "VIF.create", vec![card], t)?;
             }
             if x.vtpm && x.uefi {
-                // (needs XenServer 8.3 or later; without it the VM still starts, BitLocker may ask for its key)
+                // (needs a newer version; without it the VM still starts, BitLocker may ask for its key)
                 may(format!("VTPM.create  vm={}  is_unique=false", me), "VTPM.create", vec![json!(vm), json!(false)]);
             }
             Ok(())
@@ -4922,15 +5233,14 @@ impl Connection for RealConnection {
         Ok(crate::convert::Made { vm, vdis })
     }
 
-    fn convert_write(&self, vdi: &str, address: Option<&str>, body: Box<dyn Read + Send>, len: u64, vhd: bool, t: &Arc<Transfer>) -> Result<(), ApiError> {
+    fn convert_write(&self, vdi: &str, address: Option<&str>, body: Box<dyn Read + Send>, len: u64, t: &Arc<Transfer>) -> Result<(), ApiError> {
         t.total.store(len, Ordering::Relaxed);
         let label = self.call("VDI.get_name_label", vec![json!(vdi)], 30_000).map(|v| val_str(&v)).unwrap_or_default();
         let task = self.call("task.create", vec![json!("Write a converted disk"), json!(label)], 30_000)?.as_str().unwrap_or_default().to_string();
         let (base, session) = self.http_base(address);
-        let format = if vhd { "vhd" } else { "raw" };
-        let url = format!("{}/import_raw_vdi?session_id={}&vdi={}&task_id={}&format={}", base, session, vdi, task, format);
+        let url = format!("{}/import_raw_vdi?session_id={}&vdi={}&task_id={}&format=vhd", base, session, vdi, task);
         if let Some(w) = watched() {
-            w.trace.push(Said::Asked, format!("PUT /import_raw_vdi  vdi=\"{}\"  format={}  ({})", label, format, fmt_bytes(len as i64)));
+            w.trace.push(Said::Asked, format!("PUT /import_raw_vdi  vdi=\"{}\"  format=vhd  ({})", label, fmt_bytes(len as i64)));
         }
         let agent = ureq::AgentBuilder::new()
             .tls_connector(self.tls.clone())
@@ -4963,71 +5273,6 @@ impl Connection for RealConnection {
             Err(e) if e.code != CANCELLED => Err(e),
             _ => Err(put_error.unwrap_or_else(|| ApiError::other("The server didn't finish writing the disk in time."))),
         }
-    }
-
-    fn helper_vm(&self) -> Result<Option<String>, ApiError> {
-        let pool = self.all("pool", 30_000)?.keys().next().cloned().unwrap_or_default();
-        let oc = self.call("pool.get_other_config", vec![json!(pool)], 30_000)?;
-        Ok(Some(s(&oc, crate::convert::HELPER_VM_KEY)).filter(|v| !v.is_empty()))
-    }
-
-    fn helper_copy_start(&self, vdi: &str, address: Option<&str>, job: &Value, password: &str, label: &str) -> Result<(String, String), ApiError> {
-        let t = 30_000;
-        // (said without its value)
-        said("secret.create", &[json!({ "value": "…" })]);
-        let secret = self.call_raw("secret.create", vec![json!({ "value": password, "other_config": {} })], t)?.as_str().unwrap_or_default().to_string();
-        let ok = (|| -> Result<(String, String), ApiError> {
-            let secret_uuid = val_str(&self.call("secret.get_uuid", vec![json!(secret)], t)?);
-            let vdi_uuid = val_str(&self.call("VDI.get_uuid", vec![json!(vdi)], t)?);
-            let task = self.call("task.create", vec![json!(label), json!("A disk copy for the Helper VM (xcp-manager)")], t)?.as_str().unwrap_or_default().to_string();
-            let mut j = job.clone();
-            j["v"] = json!(2);
-            j["vdi"] = json!(vdi_uuid);
-            j["secret"] = json!(secret_uuid);
-            j["address"] = json!(address.unwrap_or(""));
-            j["format"] = json!("raw");
-            let text = j.to_string();
-            let handed = (|| -> Result<(), ApiError> {
-                // The proof that this app asked for the copy: anyone logged in to the pool may make a
-                // task and write in it, even with a read-only role, but only a pool operator (or
-                // above) may make or change a secret. So the copy's secret names its task and holds
-                // its job word for word, and the Helper VM takes no copy without that.
-                let task_uuid = val_str(&self.call("task.get_uuid", vec![json!(task)], t)?);
-                self.call("secret.add_to_other_config", vec![json!(secret), json!(crate::convert::COPY_FOR_TASK), json!(task_uuid)], t)?;
-                self.call("secret.add_to_other_config", vec![json!(secret), json!(crate::convert::COPY_JOB), json!(text)], t)?;
-                self.call("task.add_to_other_config", vec![json!(task), json!(crate::convert::COPY_JOB), json!(text)], t)?;
-                Ok(())
-            })();
-            if let Err(e) = handed {
-                let _ = self.call("task.destroy", vec![json!(task)], t);
-                return Err(e);
-            }
-            Ok((task, secret.clone()))
-        })();
-        if ok.is_err() {
-            let _ = self.call("secret.destroy", vec![json!(secret)], t);
-        }
-        ok
-    }
-
-    fn helper_copy_poll(&self, task: &str) -> Result<crate::convert::HelperPoll, ApiError> {
-        let r = self.call("task.get_record", vec![json!(task)], 30_000)?;
-        let oc = r.get("other_config").cloned().unwrap_or(Value::Null);
-        let info: Vec<String> = r.get("error_info").and_then(|v| v.as_array()).map(|a| a.iter().map(val_str).collect()).unwrap_or_default();
-        let mut error = s(&oc, crate::convert::COPY_ERROR);
-        if error.is_empty() && !info.is_empty() {
-            error = ApiError { code: info[0].clone(), details: info[1..].to_vec() }.message();
-        }
-        let progress = r.get("progress").and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|x| x.parse().ok()))).unwrap_or(0.0);
-        Ok(crate::convert::HelperPoll { status: s(&r, "status"), progress, claimed: s(&oc, crate::convert::COPY_CLAIMED), error })
-    }
-
-    fn helper_copy_end(&self, task: &str, secret: &str, cancel: bool) {
-        if cancel {
-            let _ = self.call("task.cancel", vec![json!(task)], 30_000);
-        }
-        let _ = self.call("task.destroy", vec![json!(task)], 30_000);
-        let _ = self.call("secret.destroy", vec![json!(secret)], 30_000);
     }
 
     fn backup_host(&self, address: &str, to: &Path, t: &Arc<Transfer>) -> Result<u64, ApiError> {
@@ -5203,11 +5448,11 @@ impl Connection for RealConnection {
         Ok(format!("{} of {}", done, pairs.len()))
     }
 
-    fn helper_ask(&self, what: &str, now: i64) -> Result<(), ApiError> {
+    fn helper_ask(&self, what: &str, now: i64, betas: bool) -> Result<(), ApiError> {
         let t = 30_000;
         let pool = self.all("pool", t)?.keys().next().cloned().unwrap_or_default();
         let oc = self.call("pool.get_other_config", vec![json!(pool)], t)?;
-        let text = crate::helper::request(&s(&oc, crate::helper::REQUEST_KEY), what, now);
+        let text = crate::helper::request(&s(&oc, crate::helper::REQUEST_KEY), what, now, betas);
         let _ = self.call_raw("pool.remove_from_other_config", vec![json!(pool), json!(crate::helper::REQUEST_KEY)], t);
         self.call("pool.add_to_other_config", vec![json!(pool), json!(crate::helper::REQUEST_KEY), json!(text)], t)?;
         Ok(())
@@ -5427,7 +5672,7 @@ fn demo_advice(d: &PoolData, request: i64, notes: &str) -> String {
         ("vms", "warn", "Database used only 2 of its 8 vCPUs all week", "Its busiest hour reached 24%. Four vCPUs would do, and leave more for the other VMs on demo-host-01."),
         ("backups", "warn", "Backup Appliance has been off for 50 days", "If it's what keeps your backups, nothing has been backed up since. Start it, or delete it if another tool took over."),
         ("storage", "ok", "Most disks are on the shared NFS storage", ""),
-        ("security", "ok", "XenServer 8.4 is the current release, with support for years", ""),
+        ("security", "ok", "XCP-ng 8.3 is the current long-term release", ""),
     ]
     .into_iter()
     .enumerate()
@@ -5448,12 +5693,34 @@ fn demo_advice(d: &PoolData, request: i64, notes: &str) -> String {
     json!({ "version": 1, "at": demo_now() - if request == 0 { 5 * 3600 } else { 0 }, "by": "claude", "language": "en", "request": request, "checks": checks }).to_string()
 }
 
-/// The demo pool's license server.
-const DEMO_LICENSE_SERVER: &str = "licenses.demo.lan";
 /// The version the demo's pretend installation files install (Rolling Pool Upgrade).
 const DEMO_NEW_VERSION: &str = "9.0.0";
 /// Their pretend license agreement.
 const DEMO_EUA: &str = "END USER LICENSE AGREEMENT (demo)\n\nThis is the demo server's stand-in for the license agreement that comes with a new version's installation files. A real pool shows the agreement from the files you point it to, and it must be accepted before the upgrade starts.\n\n1. Nothing here binds anyone: it only shows where the real text goes.\n\n2. The real agreement is usually several pages long, so it's shown in a box that scrolls.\n\n3. Accepting it here is what the installer's own question (Accept EULA) would otherwise ask on each server's console.";
+
+impl DemoConnection {
+    /// Whether SSH can't be used on a server now: made to fail (tests), off, or something the app
+    /// can't switch.
+    fn ssh_down(&self, host: &str) -> bool {
+        self.fail_ssh.lock().unwrap().iter().any(|h| h == host) || self.data.lock().unwrap().host(host).map_or(true, |h| h.ssh != Some(true))
+    }
+    /// How a server's SSH stands (tests): Some(on), or None when it can't be switched.
+    #[cfg(test)]
+    pub fn set_demo_ssh(&self, host: &str, ssh: Option<bool>) {
+        if let Some(h) = self.data.lock().unwrap().hosts.iter_mut().find(|h| h.rref == host) {
+            h.ssh = ssh;
+        }
+    }
+    #[cfg(test)]
+    pub fn ssh_log(&self) -> Vec<String> {
+        self.ssh_log.lock().unwrap().clone()
+    }
+    /// Makes a server refuse to have its SSH switched "on" or "off" (tests).
+    #[cfg(test)]
+    pub fn ssh_refuse(&self, host: &str, word: &str) {
+        self.ssh_refuse.lock().unwrap().push((host.into(), word.into()));
+    }
+}
 
 pub struct DemoConnection {
     data: Mutex<PoolData>,
@@ -5464,12 +5731,34 @@ pub struct DemoConnection {
     /// Its messages for people, the limits set on its VMs, servers and storage (by reference),
     /// and its email for alerts.
     alerts: Mutex<(Vec<XenMessage>, HashMap<String, String>, (String, String))>,
-    /// Disk copies handed to its pretend Helper VM, and when.
-    copies: Mutex<HashMap<String, Instant>>,
     /// The servers made ready to install its pretend new version (Rolling Pool Upgrade).
     upgrade_ready: Mutex<Vec<String>>,
     /// The servers that take longer than they may to restart (for the checks).
     pub late: Mutex<Vec<String>>,
+    /// The servers whose waiting packages were installed (they list none after).
+    installed: Mutex<Vec<String>>,
+    /// The servers whose package install fails (for the checks).
+    pub fail_install: Mutex<Vec<String>>,
+    /// The VMs whose DVD drive can't be emptied (for the checks).
+    pub fail_eject: Mutex<Vec<String>>,
+    /// Servers whose SSH doesn't work (demo and tests), and whose connection drops during an install.
+    pub fail_ssh: Mutex<Vec<String>>,
+    pub lose_ssh: Mutex<Vec<String>>,
+    /// High availability: on now, what was done to it ("off", "on <heartbeat> <failures>"), and
+    /// whether turning it on fails (demo and tests).
+    pub ha_on: Mutex<bool>,
+    pub ha_log: Mutex<Vec<String>>,
+    pub fail_ha_enable: Mutex<bool>,
+    /// Running VMs that can't move for another reason than their storage (VM, the server's error
+    /// code), and VMs that can't be shut down cleanly (demo and tests).
+    pub stuck_extra: Mutex<Vec<(String, String)>>,
+    pub no_clean: Mutex<Vec<String>>,
+    /// What was done to the servers' SSH, in order ("host-b on 360": switched on, with that timeout).
+    pub ssh_log: Mutex<Vec<String>>,
+    /// Servers whose SSH refuses to be switched, "on" or "off" (tests).
+    pub ssh_refuse: Mutex<Vec<(String, String)>>,
+    /// Servers that had their updates installed through SSH, beta ones included.
+    pub beta_installed: Mutex<Vec<String>>,
 }
 
 /// What was run on the demo's pretend server consoles: (the console's VM, the line), so a server
@@ -5508,6 +5797,62 @@ fn demo_look(d: &mut PoolData, host: &str, token: &str) {
 }
 
 impl DemoConnection {
+    /// `only`: the VMs that may be shut down (see `enter_maintenance_with`).
+    fn evacuate_some(&self, host: &str, stop: bool, only: Option<&[(String, bool)]>) -> Result<(Vec<String>, Vec<String>), ApiError> {
+        let stuck_now: Vec<String> = self.vms_blocking_evacuation(host)?.into_iter().map(|s| s.0).collect();
+        if let Some(only) = only {
+            let others: Vec<String> = stuck_now.iter().filter(|v| !only.iter().any(|o| o.0 == **v)).cloned().collect();
+            if !others.is_empty() {
+                return Err(ApiError { code: "VMS_CANT_MOVE".into(), details: others });
+            }
+            for (vm, force) in only {
+                if !force && stuck_now.contains(vm) && self.no_clean.lock().unwrap().contains(vm) {
+                    return Err(ApiError::other(format!("{} couldn't be shut down cleanly, and wasn't asked to be turned off", vm)));
+                }
+            }
+        }
+        if !stop {
+            let stuck = self.vms_blocking_evacuation(host)?;
+            if !stuck.is_empty() {
+                return Err(ApiError { code: "VMS_CANT_MOVE".into(), details: stuck.into_iter().map(|s| s.0).collect() });
+            }
+        }
+        said("host.evacuate", &[json!(host)]);
+        std::thread::sleep(Duration::from_millis(1800));
+        let mut d = self.data.lock().unwrap();
+        let other = d.hosts.iter().find(|h| h.rref != host && h.enabled && h.live).map(|h| h.rref.clone());
+        let (mut stopped, mut moved) = (vec![], vec![]);
+        for v in d.vms.iter_mut().filter(|v| v.host.as_deref() == Some(host) && matches!(v.power, PowerState::Running | PowerState::Paused)) {
+            if stuck_now.contains(&v.rref) || v.storage_host.as_deref() == Some(host) || other.is_none() {
+                (v.power, v.host) = (PowerState::Halted, None);
+                stopped.push(v.rref.clone());
+            } else {
+                v.host = other.clone();
+                moved.push(v.rref.clone());
+            }
+        }
+        if let Some(h) = d.hosts.iter_mut().find(|h| h.rref == host) {
+            h.enabled = false;
+        }
+        recompute(&mut d);
+        Ok((stopped, moved))
+    }
+    /// Empties a server and marks it as in maintenance mode (`only`: see `evacuate_some`).
+    fn entered(&self, host: &str, stop: bool, only: Option<&[(String, bool)]>) -> Result<(Vec<String>, usize), ApiError> {
+        let before: Vec<String> = self.data.lock().unwrap().vms.iter().filter(|v| v.host.as_deref() == Some(host) && matches!(v.power, PowerState::Running | PowerState::Paused)).map(|v| v.rref.clone()).collect();
+        let (stopped, moved) = self.evacuate_some(host, stop, only)?;
+        let moved = moved.len();
+        said("host.add_to_other_config", &[json!(host), json!(MAINT), json!("true")]);
+        let mut d = self.data.lock().unwrap();
+        let uuid = |d: &PoolData, r: &String| d.vm(r).map(|v| v.uuid.clone());
+        let moved_ids: Vec<String> = before.iter().filter(|r| !stopped.contains(r)).filter_map(|r| uuid(&d, r)).collect();
+        let stopped_ids: Vec<String> = stopped.iter().filter_map(|r| uuid(&d, r)).collect();
+        if let Some(h) = d.hosts.iter_mut().find(|h| h.rref == host) {
+            (h.maintenance, h.maint_moved, h.maint_stopped) = (true, moved_ids, stopped_ids);
+        }
+        Ok((stopped, moved))
+    }
+
     /// Reconnect, pretended (see `reconnect_sr`).
     fn demo_reconnect(&self, sr_ref: &str, address: Option<&str>, lv: &ReconnectLive) -> Result<Reconnected, ApiError> {
         said("SR.get_current_operations", &[json!(sr_ref)]);
@@ -5628,7 +5973,7 @@ impl DemoConnection {
             hostname: name.into(),
             description: if master { "Pool coordinator".into() } else { "Pool member".into() },
             address: addr.into(),
-            version: "8.4.0".into(),
+            version: "8.3.0".into(),
             cpu_model: "Example 16-core processor @ 2.9 GHz".into(),
             cpu_count: 16,
             mem_total: 128 * GB,
@@ -5639,20 +5984,18 @@ impl DemoConnection {
             live: true,
             unreachable: false,
             boot_time: Some(SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) - if master { 34 * 86400 + 7380 } else { 9 * 86400 + 600 }),
-            brand: "XenServer".into(),
-            edition: "xenserver-premium".into(),
-            license_name: String::new(),
-            license_server: DEMO_LICENSE_SERVER.into(),
-            license_port: String::new(),
-            license_grace: String::new(),
-            license_css: None,
+            brand: "XCP-ng".into(),
             suspend_sr: None,
             crash_dump_sr: None,
             updates_applied: String::new(),
+            // (SVM_DEMO_NO_SSH: SSH is off. "switch": the app can switch it; any other: it can't, as on a version without that)
+            ssh: match std::env::var("SVM_DEMO_NO_SSH").ok().as_deref() {
+                None => Some(true),
+                Some("switch") => Some(false),
+                Some(_) => None,
+            },
             pending_guidance: vec![],
             last_update: None,
-            // till 31 July next year
-            license_expiry: parse_xen_time(&format!("{}0731T00:00:00Z", 1971 + SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) / 31_556_952)),
             nics: vec![
                 HostNic {
                     device: "eth0".into(), network: "Pool-wide network 0".into(), ip: addr.into(), management: true, carrier: true, speed: 1000,
@@ -5705,30 +6048,6 @@ impl DemoConnection {
         (d.default_sr, d.suspend_sr, d.crash_dump_sr) = (Some("sr-nfs".into()), Some("sr-nfs".into()), Some("sr-nfs".into()));
         if std::env::var("SVM_DEMO_GONE_DEFAULT").is_ok() {
             (d.default_sr, d.suspend_sr, d.crash_dump_sr) = (Some("sr-deleted".into()), Some("sr-deleted".into()), Some("sr-deleted".into()));
-        }
-        // SVM_DEMO_LICENSE: the pool's license runs out soon, has run out, or is a trial
-        if let Ok(how) = std::env::var("SVM_DEMO_LICENSE") {
-            let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-            for h in d.hosts.iter_mut() {
-                match how.as_str() {
-                    "soon" => h.license_expiry = Some(now + 12 * 86_400 + 3600),
-                    "expired" => h.license_expiry = Some(now - 5 * 86_400),
-                    "trial" => (h.edition, h.license_expiry) = ("trial".into(), None),
-                    // as on XenServer 9 whose license server can't get a full license (30 days), or
-                    // that doesn't answer (15 days)
-                    "grace" => {
-                        (h.edition, h.license_name, h.license_grace) = ("cloud".into(), "XenServer Premium Edition (cloud-based)".into(), "upgrade grace".into());
-                        h.license_expiry = Some((now / 86_400 + 30) * 86_400);
-                        h.license_css = Some(now + 294 * 86_400);
-                        h.version = "9.0.0".into();
-                    }
-                    "unreachable" => {
-                        h.license_grace = "regular grace".into();
-                        h.license_expiry = Some((now / 86_400 + 11) * 86_400);
-                    }
-                    _ => {}
-                }
-            }
         }
         // the servers named in SVM_DEMO_DISABLED are on but don't take VMs (left so by a restart)
         if let Ok(off) = std::env::var("SVM_DEMO_DISABLED") {
@@ -5810,7 +6129,12 @@ impl DemoConnection {
                 disks: vec![
                     // on thin storage about a third of it written; on LVM not known
                     VmDisk { name: format!("{} disk 0", name), device: "0".into(), vbd: format!("{}-vbd-0", r), vdi: format!("{}-vdi-0", r), sr: srr.to_string(), sr_name, kind: "Disk".into(), size: disk * GB, used: if thin { disk * GB * 7 / 20 } else { 0 }, ..Default::default() },
-                    VmDisk { name: "(empty)".into(), device: "3".into(), vbd: format!("{}-vbd-3", r), kind: "DVD drive".into(), ..Default::default() },
+                    // the VMs named in SVM_DEMO_MOUNTED have an ISO in their drive
+                    if listed("SVM_DEMO_MOUNTED", r) {
+                        VmDisk { name: "debian-12.5-netinst.iso".into(), device: "3".into(), vbd: format!("{}-vbd-3", r), vdi: "sr-iso-vdi-2".into(), kind: "DVD drive".into(), ..Default::default() }
+                    } else {
+                        VmDisk { name: "(empty)".into(), device: "3".into(), vbd: format!("{}-vbd-3", r), kind: "DVD drive".into(), ..Default::default() }
+                    },
                 ],
                 nics: vec![VmNic { device: "0".into(), vif: format!("{}-vif-0", r), net: "net-0".into(), mac: format!("aa:16:3e:{:02x}:10:{:02x}", i + 1, 0x20 + i), network: "Pool-wide network 0".into(), ip: ip.to_string() }],
                 ..Default::default()
@@ -5936,14 +6260,10 @@ impl DemoConnection {
             t.nics.push(VmNic { device: "0".into(), vif: format!("{}-vif-0", r), net: "net-0".into(), mac: format!("aa:16:3e:7e:00:{:02x}", disk), network: "Pool-wide network 0".into(), ip: String::new() });
             d.user_templates.push(t);
         }
-        // its update channel: fetched three days ago; two security updates among five, the second
-        // server lacking four (SVM_DEMO_UPDATES=none: every server has every one)
+        // XenServer's update channel, as the tests of its update steps need it (two security updates
+        // among five, the second server lacking four). The pool is XCP-ng, which has no channel, so
+        // no screen shows these: its updates are the packages of `host_packages`.
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|t| t.as_secs() as i64).unwrap_or(0);
-        (d.update_channel, d.last_update_sync) = (Some("Normal".into()), Some(now - 3 * 86_400 - 5000));
-        let none = std::env::var("SVM_DEMO_UPDATES").map_or(false, |v| v == "none");
-        for h in d.hosts.iter_mut() {
-            h.updates_applied = if none { "yes".into() } else { "no".into() };
-        }
         let update = |id: &str, summary: &str, kind: &str, severity: &str, days: i64, guidance: &[&str], description: &str| UpdateInfo {
             id: id.into(),
             summary: summary.into(),
@@ -5970,14 +6290,10 @@ impl DemoConnection {
             }
             HostUpdates { updates: ids.iter().map(|i| i.to_string()).collect(), guidance, packages: ids.len() * 3, ..Default::default() }
         };
-        let hosts = if none {
-            vec![HostUpdates { host: "host-a".into(), ..Default::default() }, HostUpdates { host: "host-b".into(), ..Default::default() }]
-        } else {
-            vec![
-                HostUpdates { host: "host-a".into(), ..lacking(&["XSU-2026-1104", "XSU-2026-1101", "XSU-2026-1029", "XSU-2026-1022", "XSU-2026-1015"]) },
-                HostUpdates { host: "host-b".into(), ..lacking(&["XSU-2026-1104", "XSU-2026-1101", "XSU-2026-1029", "XSU-2026-1015"]) },
-            ]
-        };
+        let hosts = vec![
+            HostUpdates { host: "host-a".into(), ..lacking(&["XSU-2026-1104", "XSU-2026-1101", "XSU-2026-1029", "XSU-2026-1022", "XSU-2026-1015"]) },
+            HostUpdates { host: "host-b".into(), ..lacking(&["XSU-2026-1104", "XSU-2026-1101", "XSU-2026-1029", "XSU-2026-1015"]) },
+        ];
         let found = PoolUpdates { hash: "6f1c0e9a".into(), updates, hosts };
         let alerts = demo_alerts(&d);
         // SVM_DEMO_HELPER (or the conversion's SVM_DEMO_HELPER_VM): the pool has a Helper VM
@@ -5997,7 +6313,7 @@ impl DemoConnection {
         let advice = if helped { demo_advice(&d, 0, "") } else { String::new() };
         let version = if std::env::var("SVM_DEMO_HELPER_OLD").is_ok() { "2.2.0".to_string() } else { crate::helper::LATEST.to_string() };
         let helper = DemoHelper { vm: helped, version, settings: helper_settings, advice, test: None, notes: String::new(), checking: None };
-        DemoConnection { data: Mutex::new(d), helper: Mutex::new(helper), updates: Mutex::new(found), alerts: Mutex::new(alerts), copies: Mutex::new(HashMap::new()), upgrade_ready: Mutex::new(vec![]), late: Mutex::new(vec![]) }
+        DemoConnection { data: Mutex::new(d), helper: Mutex::new(helper), updates: Mutex::new(found), alerts: Mutex::new(alerts), upgrade_ready: Mutex::new(vec![]), late: Mutex::new(vec![]), installed: Mutex::new(vec![]), fail_install: Mutex::new(vec![]), fail_eject: Mutex::new(vec![]), fail_ssh: Mutex::new(vec![]), lose_ssh: Mutex::new(vec![]), ha_on: Mutex::new(std::env::var("SVM_DEMO_HA").is_ok()), ha_log: Mutex::new(vec![]), fail_ha_enable: Mutex::new(false), stuck_extra: Mutex::new(vec![]), no_clean: Mutex::new(vec![]), beta_installed: Mutex::new(vec![]), ssh_log: Mutex::new(vec![]), ssh_refuse: Mutex::new(vec![]) }
     }
 
     /// New VM from one of the user's templates: the calls a real server gets, with made-up answers.
@@ -6058,7 +6374,7 @@ impl DemoConnection {
     }
 }
 
-/// Some of XenServer's built-in templates, with what they set up.
+/// Some of XCP-ng's built-in templates, with what they set up.
 fn demo_templates() -> Vec<TemplateInfo> {
     let t = |name: &str, uefi: bool, sb: &str, vtpm: bool, mem_gb: i64, vcpus: i64, disk_gb: i64| TemplateInfo {
         rref: format!("tpl-{}", name.to_lowercase().replace(|c: char| !c.is_ascii_alphanumeric(), "-")),
@@ -6148,12 +6464,6 @@ fn demo_alerts(d: &PoolData) -> (Vec<XenMessage>, HashMap<String, String>, (Stri
     // (with SVM_DEMO_NO_SR_STATS the pool can't watch how full its storage is: no such alert)
     if std::env::var("SVM_DEMO_NO_SR_STATS").is_ok() {
         list.retain(|m| !(m.name == "ALARM" && m.cls == "SR"));
-    }
-    // SVM_DEMO_LICENSE=grace: each server says, this morning, that its license runs out soon
-    if std::env::var("SVM_DEMO_LICENSE").map_or(false, |v| v == "grace") {
-        for (i, h) in ["host-a", "host-b"].iter().enumerate() {
-            list.push(msg(30 + i, "LICENSE_EXPIRES_SOON", 2, "Host", h, 3 * 3600 + i as i64 * 60, "The license on this host expires soon".into()));
-        }
     }
     // SVM_DEMO_MANY_ALERTS: demo-host-02 couldn't mount a storage at each of its last six starts
     if std::env::var("SVM_DEMO_MANY_ALERTS").is_ok() {
@@ -6439,7 +6749,7 @@ fn pick_host(d: &mut PoolData, need: i64) -> Option<String> {
     d.hosts.iter().filter(|h| h.mem_free >= need).max_by_key(|h| h.mem_free).map(|h| h.rref.clone())
 }
 
-/// A demo VM's, server's or pool's records as a server would send them: every field XenServer
+/// A demo VM's, server's or pool's records as a server would send them: every field XCP-ng
 /// 8.4 has, made from what the demo knows.
 fn demo_records(d: &PoolData, kind: &str, rref: &str) -> Option<Vec<(String, Value)>> {
     const NULL: &str = "OpaqueRef:NULL";
@@ -6536,7 +6846,7 @@ fn demo_records(d: &PoolData, kind: &str, rref: &str) -> Option<Vec<(String, Val
                 "uuid": h.uuid, "name_label": h.name, "name_description": h.description, "memory_overhead": "4362076160",
                 "allowed_operations": ["vm_migrate", "provision", "vm_resume", "evacuate", "vm_start"], "current_operations": {},
                 "API_version_major": "2", "API_version_minor": "21", "API_version_vendor": "XenSource", "API_version_vendor_implementation": {},
-                "enabled": h.enabled, "software_version": { "product_version": h.version, "product_brand": or(&h.brand, "XenServer"), "platform_name": "XCP", "platform_version": "3.4.0",
+                "enabled": h.enabled, "software_version": { "product_version": h.version, "product_brand": or(&h.brand, "XCP-ng"), "platform_name": "XCP", "platform_version": "3.4.0",
                     "build_number": "24.38.0", "hostname": h.name, "date": "2026-10-08", "xapi": "24.38", "xapi_build": "24.38.0", "xen": "4.17.5-6", "linux": "4.19.0+1", "xencenter_min": "2.21", "xencenter_max": "2.21", "network_backend": "openvswitch", "db_schema": "5.788" },
                 "other_config": { "iscsi_iqn": format!("iqn.2026-11.com.example:{}", &h.uuid[..8.min(h.uuid.len())]), "agent_start_time": format!("{}.", h.boot_time.unwrap_or(0) + 60), "boot_time": format!("{}.", h.boot_time.unwrap_or(0)), "MAINTENANCE_MODE": if h.maintenance { "true" } else { "false" } },
                 "capabilities": ["xen-3.0-x86_64", "hvm-3.0-x86_32", "hvm-3.0-x86_32p", "hvm-3.0-x86_64"], "cpu_configuration": {}, "sched_policy": "credit",
@@ -6544,14 +6854,14 @@ fn demo_records(d: &PoolData, kind: &str, rref: &str) -> Option<Vec<(String, Val
                 "suspend_image_sr": opt(&h.suspend_sr), "crash_dump_sr": opt(&h.crash_dump_sr), "crashdumps": [], "patches": [], "updates": [], "PBDs": [], "host_CPUs": [],
                 "cpu_info": { "cpu_count": h.cpu_count.to_string(), "socket_count": "1", "threads_per_core": "2", "vendor": "GenuineIntel", "speed": "3600.000", "modelname": h.cpu_model, "family": "6", "model": "158", "stepping": "13",
                               "flags": "fpu de tsc msr pae mce cx8 apic sep mca cmov pat clflush acpi mmx fxsr sse sse2 ht syscall nx rdtscp lm constant_tsc rep_good nopl nonstop_tsc cpuid pni pclmulqdq monitor est ssse3 fma cx16 sse4_1 sse4_2 movbe popcnt aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch fsgsbase bmi1 avx2 bmi2 erms" },
-                "hostname": h.name, "address": h.address, "metrics": format!("{}-metrics", h.rref), "license_params": { "restrict_vmss": "false", "restrict_pool_size": "false", "sku_type": "free", "expiry": h.license_expiry.map(|t| xt(Some(t))).unwrap_or_default(), "grace": or(&h.license_grace, "no") },
+                "hostname": h.name, "address": h.address, "metrics": format!("{}-metrics", h.rref), "license_params": { "restrict_vmss": "false", "restrict_pool_size": "false", "sku_type": "free", "expiry": "", "grace": "no" },
                 "ha_statefiles": [], "ha_network_peers": [], "blobs": {}, "tags": [], "external_auth_type": "", "external_auth_service_name": "", "external_auth_configuration": {},
-                "edition": or(&h.edition, "free"), "license_server": if h.license_port.is_empty() { json!({ "address": h.license_server }) } else { json!({ "address": h.license_server, "port": h.license_port }) }, "bios_strings": { "bios-vendor": "American Megatrends Inc.", "system-manufacturer": "Demo Computers", "system-product-name": "Demo Server 1U" },
+                "edition": "xcp-ng", "license_server": {}, "bios_strings": { "bios-vendor": "American Megatrends Inc.", "system-manufacturer": "Demo Computers", "system-product-name": "Demo Server 1U" },
                 "power_on_mode": h.power_on_mode, "power_on_config": {}, "local_cache_sr": NULL, "chipset_info": { "iommu": "true" }, "PCIs": [], "PGPUs": [], "PUSBs": [],
                 "ssl_legacy": false, "guest_VCPUs_params": {}, "display": "enabled", "virtual_hardware_platform_versions": ["0", "1", "2"], "control_domain": h.control_domain,
                 "updates_requiring_reboot": [], "features": [], "iscsi_iqn": format!("iqn.2026-11.com.example:{}", &h.uuid[..8.min(h.uuid.len())]), "multipathing": false, "uefi_certificates": "",
-                "certificates": [], "editions": [or(&h.edition, "free")], "pending_guidances": h.pending_guidance, "tls_verification_enabled": true, "last_software_update": xt(h.last_update),
-                "https_only": false, "latest_synced_updates_applied": or(&h.updates_applied, "unknown"), "numa_affinity_policy": "default_policy", "ssh_enabled": true, "ssh_enabled_timeout": "0", "console_idle_timeout": "0",
+                "certificates": [], "editions": ["xcp-ng"], "pending_guidances": h.pending_guidance, "tls_verification_enabled": true, "last_software_update": xt(h.last_update),
+                "https_only": false, "latest_synced_updates_applied": or(&h.updates_applied, "unknown"), "numa_affinity_policy": "default_policy", "ssh_enabled": h.ssh.unwrap_or(true), "ssh_enabled_timeout": "0", "console_idle_timeout": "0",
             });
             let metrics = json!({ "uuid": format!("{}-metrics", h.uuid), "memory_total": h.mem_total.to_string(), "memory_free": h.mem_free.to_string(), "live": h.live, "last_updated": xt(Some(now - 5)), "other_config": {} });
             Some(vec![("Server".into(), host), ("Server metrics".into(), metrics)])
@@ -6589,6 +6899,7 @@ impl Connection for DemoConnection {
     fn fetch(&self, _t: u64) -> Result<PoolData, ApiError> {
         std::thread::sleep(Duration::from_millis(150));
         let mut d = self.data.lock().unwrap().clone();
+        d.ha = *self.ha_on.lock().unwrap();
         // its storage's "fuller than" limits, as set; and whether the pool watches them itself
         // (SVM_DEMO_NO_SR_STATS: it can't, as for most kinds of storage)
         let limits = self.alerts.lock().unwrap().1.clone();
@@ -6831,7 +7142,25 @@ impl Connection for DemoConnection {
         }
         Ok(())
     }
-    /// (SVM_DEMO_NO_SSH: as with a server that has SSH turned off)
+    fn ssh_enabled(&self, host: &str) -> Option<bool> {
+        self.data.lock().unwrap().host(host).and_then(|h| h.ssh)
+    }
+    fn ssh_timeout(&self, _host: &str) -> Result<i64, ApiError> {
+        Ok(0)
+    }
+    fn ssh_set(&self, host: &str, on: bool, timeout: i64) -> Result<(), ApiError> {
+        let word = if on { "on" } else { "off" };
+        if self.ssh_refuse.lock().unwrap().iter().any(|(h, w)| h == host && w == word) {
+            return Err(ApiError { code: "RBAC_PERMISSION_DENIED".into(), details: vec![format!("host.{}_ssh", if on { "enable" } else { "disable" })] });
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        if let Some(h) = self.data.lock().unwrap().hosts.iter_mut().find(|h| h.rref == host) {
+            h.ssh = Some(on);
+        }
+        self.ssh_log.lock().unwrap().push(format!("{} {} {}", host, word, timeout));
+        Ok(())
+    }
+    /// (SVM_DEMO_NO_SSH: as with a server that has SSH turned off, "switch" or not)
     fn look_at_disks(&self, host: &str, token: &str, stop: &dyn Fn() -> bool) -> Result<(), String> {
         for _ in 0..10 {
             if stop() {
@@ -6839,7 +7168,7 @@ impl Connection for DemoConnection {
             }
             std::thread::sleep(Duration::from_millis(150));
         }
-        if std::env::var_os("SVM_DEMO_NO_SSH").is_some() {
+        if self.ssh_down(host) {
             return Err("SSH is turned off on it.".into());
         }
         let dom0 = self.data.lock().unwrap().host(host).map(|h| h.control_domain.clone()).unwrap_or_default();
@@ -7081,9 +7410,9 @@ impl Connection for DemoConnection {
         recompute(&mut d);
         Ok(crate::convert::Made { vm: rref, vdis })
     }
-    /// Reads what it's sent, as fast as it comes (a pretend source's bytes are made on the spot).
-    fn convert_write(&self, _vdi: &str, _address: Option<&str>, mut body: Box<dyn Read + Send>, len: u64, vhd: bool, t: &Arc<Transfer>) -> Result<(), ApiError> {
-        said("PUT /import_raw_vdi", &[json!(if vhd { "vhd" } else { "raw" }), json!(len)]);
+    /// Reads what it's sent, as fast as it comes (a pretend disk's bytes are made on the spot).
+    fn convert_write(&self, _vdi: &str, _address: Option<&str>, mut body: Box<dyn Read + Send>, len: u64, t: &Arc<Transfer>) -> Result<(), ApiError> {
+        said("PUT /import_raw_vdi", &[json!("vhd"), json!(len)]);
         t.total.store(len, Ordering::Relaxed);
         let mut buf = vec![0u8; 1 << 20];
         let mut got = 0u64;
@@ -7103,25 +7432,6 @@ impl Connection for DemoConnection {
             return Err(ApiError::other(format!("The upload stopped at {} of {} bytes.", got, len)));
         }
         Ok(())
-    }
-    fn helper_vm(&self) -> Result<Option<String>, ApiError> {
-        let h = self.helper.lock().unwrap();
-        Ok(h.vm.then(|| demo_heartbeat(&h)))
-    }
-    fn helper_copy_start(&self, _vdi: &str, _address: Option<&str>, _job: &Value, _password: &str, label: &str) -> Result<(String, String), ApiError> {
-        said("task.create", &[json!(label)]);
-        let mut copies = self.copies.lock().unwrap();
-        let id = format!("demo-copy-{}", copies.len());
-        copies.insert(id.clone(), Instant::now());
-        Ok((id, "demo-secret".into()))
-    }
-    fn helper_copy_poll(&self, task: &str) -> Result<crate::convert::HelperPoll, ApiError> {
-        let started = self.copies.lock().unwrap().get(task).copied().unwrap_or_else(Instant::now);
-        let p = (started.elapsed().as_secs_f64() / 8.0).min(1.0);
-        Ok(crate::convert::HelperPoll { status: if p >= 1.0 { "success".into() } else { "pending".into() }, progress: p, claimed: "svm-helper".into(), error: String::new() })
-    }
-    fn helper_copy_end(&self, task: &str, _secret: &str, _cancel: bool) {
-        self.copies.lock().unwrap().remove(task);
     }
     /// Adds the VM to the demo pool, started on the server with the most memory free if asked.
     fn create_vm(&self, v: &NewVm, tr: &Trace) -> Result<String, ApiError> {
@@ -7594,7 +7904,120 @@ impl Connection for DemoConnection {
         std::thread::sleep(Duration::from_millis(300));
         Ok(self.updates.lock().unwrap().clone())
     }
+    /// Made-up packages. SVM_DEMO_XCP picks how the second server stands: "some" (or unset) it has
+    /// some too, "mixed" it's up to date, "none" neither server has any, "missing" its server has no update
+    /// plugin, "denied" the account may not run it, "unreachable" it isn't answering, "busy" the
+    /// plugin is busy with an update.
+    fn host_packages(&self, host: &str) -> Result<Vec<PackageUpdate>, ApiError> {
+        said("host.call_plugin", &[json!(host), json!("updater.py"), json!("check_update"), json!({})]);
+        let second = host == "host-b";
+        std::thread::sleep(Duration::from_millis(if second { 900 } else { 500 }));
+        let how = std::env::var("SVM_DEMO_XCP").unwrap_or_default();
+        let fail = |code: &str, details: &[&str]| Err(ApiError { code: code.into(), details: details.iter().map(|d| d.to_string()).collect() });
+        if self.installed.lock().unwrap().iter().any(|h| h == host) {
+            return Ok(vec![]);
+        }
+        match (how.as_str(), second) {
+            ("none", _) | ("mixed", true) => Ok(vec![]),
+            ("missing", true) => fail("XENAPI_MISSING_PLUGIN", &["updater.py"]),
+            ("denied", true) => fail("RBAC_PERMISSION_DENIED", &["host.call_plugin", "pool-operator"]),
+            ("unreachable", true) => fail("HOST_OFFLINE", &["OpaqueRef:host-b"]),
+            ("busy", true) => fail("XENAPI_PLUGIN_FAILURE", &["check_update", "-1", "The updater plugin is busy (current operation: update)"]),
+            (_, second) => {
+                let pk = |name: &str, version: &str, release: &str, summary: &str, mb: f64, day: i64, what: &str| PackageUpdate {
+                    name: name.into(),
+                    version: version.into(),
+                    release: release.into(),
+                    summary: summary.into(),
+                    size: (mb * 1_048_576.0) as i64,
+                    url: String::new(),
+                    license: "GPLv2".into(),
+                    changed: Some(1_767_000_000 + day * 86_400),
+                    changed_by: "XCP-ng maintainers".into(),
+                    changed_what: what.into(),
+                    beta: false,
+                };
+                let all = vec![
+                    pk("kernel", "4.19.19", "8.0.46.1.xcpng8.3", "The Linux kernel", 38.4, 2, "- Security fix for a network driver"),
+                    pk("xen-hypervisor", "4.17.5", "14.xcpng8.3", "Xen hypervisor", 1.9, 3, "- Fix a crash when a VM is migrated"),
+                    pk("xen-dom0-libs", "4.17.5", "14.xcpng8.3", "Xen libraries for dom0", 0.6, 3, "- Rebuilt for the new hypervisor"),
+                    pk("xapi-core", "24.19.2", "2.2.xcpng8.3", "The toolstack", 12.7, 5, "- Add a check before a pool join"),
+                    pk("microcode_ctl", "2.1", "47.14.xcpng8.3", "CPU microcode updates", 6.1, 6, "- Update Intel microcode"),
+                ];
+                Ok(if second { all.into_iter().skip(1).take(3).collect() } else { all })
+            }
+        }
+    }
     /// A few seconds, as if fetching from the channel.
+    /// A few seconds, then its packages are installed (with SVM_DEMO_XCP=installfail, host-b's
+    /// plugin fails instead).
+    fn install_host_packages(&self, host: &str) -> Result<String, ApiError> {
+        said("host.call_plugin", &[json!(host), json!("updater.py"), json!("update"), json!({})]);
+        std::thread::sleep(Duration::from_millis(1500));
+        if self.fail_install.lock().unwrap().iter().any(|h| h == host) || (host == "host-b" && std::env::var("SVM_DEMO_XCP").as_deref() == Ok("installfail")) {
+            return Err(ApiError { code: "XENAPI_PLUGIN_FAILURE".into(), details: vec!["update".into(), "1".into(), "Error: Transaction check error: file /boot/vmlinuz conflicts".into()] });
+        }
+        self.installed.lock().unwrap().push(host.to_string());
+        Ok("Complete!".into())
+    }
+
+    fn beta_packages(&self, host: &str) -> Result<Vec<PackageUpdate>, ApiError> {
+        said("ssh", &[json!(format!("root@{}", host)), json!("reading the beta updates")]);
+        std::thread::sleep(Duration::from_millis(500));
+        if self.ssh_down(host) {
+            return Err(ApiError::other("SSH is turned off on it."));
+        }
+        if self.installed.lock().unwrap().iter().any(|h| h == host) {
+            return Ok(vec![]);
+        }
+        let b = |name: &str, version: &str, release: &str, repo: &str| PackageUpdate { name: name.into(), version: version.into(), release: release.into(), summary: format!("From the {} repository", repo), beta: true, ..Default::default() };
+        Ok(vec![b("xapi-core", "24.19.2", "2.3.xcpng8.3", "testing"), b("xen-hypervisor", "4.17.5", "15.xcpng8.3", "candidates")])
+    }
+
+    fn check_beta_access(&self, host: &str) -> Result<(), String> {
+        said("ssh", &[json!(format!("root@{}", host)), json!("checking it can log in as root")]);
+        if self.ssh_down(host) {
+            return Err("SSH is turned off on it.".into());
+        }
+        Ok(())
+    }
+
+    fn install_host_beta(&self, host: &str) -> Result<String, ApiError> {
+        said("ssh", &[json!(format!("root@{}", host)), json!("installing the updates, beta ones included")]);
+        std::thread::sleep(Duration::from_millis(1500));
+        if self.ssh_down(host) {
+            return Err(ApiError::other("SSH is turned off on it."));
+        }
+        if self.lose_ssh.lock().unwrap().iter().any(|h| h == host) {
+            return Err(lost_install());
+        }
+        if self.fail_install.lock().unwrap().iter().any(|h| h == host) {
+            return Err(ApiError::other("yum failed (exit code 1): Error: Transaction check error"));
+        }
+        self.installed.lock().unwrap().push(host.to_string());
+        self.beta_installed.lock().unwrap().push(host.to_string());
+        Ok("Complete!".into())
+    }
+
+    fn eject_dvds(&self, vm: &str) -> Result<usize, ApiError> {
+        if self.fail_eject.lock().unwrap().iter().any(|v| v == vm) {
+            return Err(ApiError { code: "VBD_NOT_REMOVABLE_MEDIA".into(), details: vec![vm.into()] });
+        }
+        let drives: Vec<String> = {
+            let d = self.data.lock().unwrap();
+            let v = d.vm(vm).ok_or_else(|| ApiError { code: "HANDLE_INVALID".into(), details: vec!["VM".into(), vm.into()] })?;
+            v.disks.iter().filter(|k| k.kind == "DVD drive" && !k.vdi.is_empty()).map(|k| k.vbd.clone()).collect()
+        };
+        for vbd in &drives {
+            self.edit_vm(vm, &VmChange::Dvd { vbd: vbd.clone(), iso: None })?;
+        }
+        Ok(drives.len())
+    }
+
+    fn host_in_maintenance(&self, host: &str) -> Result<bool, ApiError> {
+        Ok(self.data.lock().unwrap().hosts.iter().find(|h| h.rref == host).map_or(false, |h| h.maintenance))
+    }
+
     fn sync_updates(&self) -> Result<String, ApiError> {
         said("pool.sync_updates", &[json!("OpaqueRef:demo-pool"), json!(false)]);
         demo_work(3000);
@@ -7627,7 +8050,7 @@ impl Connection for DemoConnection {
         *h = HostUpdates { host: host.into(), ..Default::default() };
         let mut d = self.data.lock().unwrap();
         if let Some(h) = d.hosts.iter_mut().find(|h| h.rref == host) {
-            // (as XenServer does: installing stops it taking VMs, and nothing starts it again)
+            // (as XCP-ng does: installing stops it taking VMs, and nothing starts it again)
             h.enabled = false;
             (h.pending_guidance, h.updates_applied) = (pending, "yes".into());
             h.last_update = Some(SystemTime::now().duration_since(UNIX_EPOCH).map(|t| t.as_secs() as i64).unwrap_or(0));
@@ -7644,13 +8067,16 @@ impl Connection for DemoConnection {
         std::thread::sleep(Duration::from_millis(300));
         let d = self.data.lock().unwrap();
         let other = d.hosts.iter().any(|h| h.rref != host && h.enabled && h.live);
+        let extra = self.stuck_extra.lock().unwrap().clone();
         Ok(d.vms
             .iter()
             .filter(|v| v.host.as_deref() == Some(host) && matches!(v.power, PowerState::Running | PowerState::Paused))
             .filter_map(|v| match (v.storage_host.as_deref() == Some(host), other) {
+                _ if extra.iter().any(|e| e.0 == v.rref && matches!(e.1.as_str(), "VM_MIGRATE_BLOCKED" | "VM_AFFINITY_HOST")) => extra.iter().find(|e| e.0 == v.rref).map(|e| (v.rref.clone(), e.1.clone())),
+                _ if v.affinity.as_deref() == Some(host) => Some((v.rref.clone(), "VM_AFFINITY_HOST".to_string())),
                 (true, _) => Some((v.rref.clone(), format!("VM_REQUIRES_SR {} {}", v.rref, v.disks.first().map_or("", |x| x.sr.as_str())))),
                 (false, false) => Some((v.rref.clone(), "NO_HOSTS_AVAILABLE".to_string())),
-                _ => None,
+                _ => extra.iter().find(|e| e.0 == v.rref).map(|e| (v.rref.clone(), e.1.clone())),
             })
             .collect())
     }
@@ -7658,40 +8084,44 @@ impl Connection for DemoConnection {
         self.evacuate_host(host, stop).map(|(stopped, moved)| (stopped, moved.len()))
     }
     fn evacuate_host(&self, host: &str, stop: bool) -> Result<(Vec<String>, Vec<String>), ApiError> {
-        if !stop {
-            let stuck = self.vms_blocking_evacuation(host)?;
-            if !stuck.is_empty() {
-                return Err(ApiError { code: "VMS_CANT_MOVE".into(), details: stuck.into_iter().map(|s| s.0).collect() });
-            }
-        }
-        said("host.evacuate", &[json!(host)]);
-        std::thread::sleep(Duration::from_millis(1800));
-        let mut d = self.data.lock().unwrap();
-        let other = d.hosts.iter().find(|h| h.rref != host && h.enabled && h.live).map(|h| h.rref.clone());
-        let (mut stopped, mut moved) = (vec![], vec![]);
-        for v in d.vms.iter_mut().filter(|v| v.host.as_deref() == Some(host) && matches!(v.power, PowerState::Running | PowerState::Paused)) {
-            if v.storage_host.as_deref() == Some(host) || other.is_none() {
-                (v.power, v.host) = (PowerState::Halted, None);
-                stopped.push(v.rref.clone());
-            } else {
-                v.host = other.clone();
-                moved.push(v.rref.clone());
-            }
-        }
-        if let Some(h) = d.hosts.iter_mut().find(|h| h.rref == host) {
-            h.enabled = false;
-        }
-        recompute(&mut d);
-        Ok((stopped, moved))
+        self.evacuate_some(host, stop, None)
     }
     fn host_version(&self, host: &str) -> Result<(String, String), ApiError> {
         said("host.get_software_version", &[json!(host)]);
         self.data.lock().unwrap().host(host).map(|h| (h.version.clone(), String::new())).ok_or_else(|| ApiError { code: "HANDLE_INVALID".into(), details: vec!["host".into(), host.into()] })
     }
-    /// Off, unless SVM_DEMO_HA is set.
+    /// Off, unless SVM_DEMO_HA is set (then on until turned off).
     fn ha_enabled(&self) -> Result<bool, ApiError> {
         said("pool.get_ha_enabled", &[json!("OpaqueRef:demo-pool")]);
-        Ok(std::env::var("SVM_DEMO_HA").is_ok())
+        Ok(*self.ha_on.lock().unwrap())
+    }
+    fn ha_settings(&self) -> Result<HaSettings, ApiError> {
+        said("pool.get_ha_statefiles", &[json!("OpaqueRef:demo-pool")]);
+        Ok(HaSettings { heartbeat_srs: vec!["sr-nfs".into()], failures: 1, configuration: vec![] })
+    }
+    fn disable_ha(&self) -> Result<(), ApiError> {
+        said("pool.disable_ha", &[json!("OpaqueRef:demo-pool")]);
+        std::thread::sleep(Duration::from_millis(400));
+        *self.ha_on.lock().unwrap() = false;
+        self.ha_log.lock().unwrap().push("off".into());
+        Ok(())
+    }
+    fn enable_ha(&self, h: &HaSettings) -> Result<(), ApiError> {
+        said("pool.enable_ha", &[json!(h.heartbeat_srs)]);
+        std::thread::sleep(Duration::from_millis(400));
+        if *self.fail_ha_enable.lock().unwrap() {
+            return Err(ApiError { code: "SR_HAS_NO_PBDS".into(), details: vec!["sr-nfs".into()] });
+        }
+        *self.ha_on.lock().unwrap() = true;
+        self.ha_log.lock().unwrap().push(format!("on {} {}", h.heartbeat_srs.join(","), h.failures));
+        Ok(())
+    }
+    fn heartbeat_attached(&self, _srs: &[String]) -> Result<bool, ApiError> {
+        Ok(true)
+    }
+    fn hosts_health(&self) -> Result<Vec<HostHealth>, ApiError> {
+        let d = self.data.lock().unwrap();
+        Ok(d.hosts.iter().map(|h| HostHealth { rref: h.rref.clone(), name: h.name.clone(), enabled: h.enabled, live: h.live }).collect())
     }
     /// Any address but one with "wrong" or "404" in it.
     fn upgrade_reach(&self, host: &str, url: &str) -> Result<(), ApiError> {
@@ -7810,58 +8240,14 @@ impl Connection for DemoConnection {
         recompute(&mut d);
         Ok(())
     }
-    /// SVM_DEMO_LICENSE=unreachable: the license server doesn't answer, so none comes; =grace: it
-    /// answers but has no full license to give (the servers stay on grace). Pointed at another
-    /// (one whose name has "bad" in it doesn't answer), they get a full one.
-    fn apply_edition(&self, host: &str, edition: &str) -> Result<(), ApiError> {
-        said("host.apply_edition", &[json!(host), json!(edition), json!(false)]);
-        std::thread::sleep(Duration::from_millis(1500));
-        let how = std::env::var("SVM_DEMO_LICENSE").unwrap_or_default();
-        let mut d = self.data.lock().unwrap();
-        let Some(h) = d.hosts.iter_mut().find(|h| h.rref == host) else { return Err(ApiError { code: "HANDLE_INVALID".into(), details: vec!["host".into(), host.into()] }) };
-        let moved = h.license_server != DEMO_LICENSE_SERVER;
-        if h.license_server.contains("bad") || (how == "unreachable" && !moved) {
-            return Err(ApiError { code: "LICENSE_CHECKOUT_ERROR".into(), details: vec![format!("Cannot connect to license server {}", h.license_server)] });
-        }
-        if moved || how != "grace" {
-            let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|t| t.as_secs() as i64).unwrap_or(0);
-            h.license_grace.clear();
-            h.license_expiry = Some(now + 300 * 86_400);
-        }
-        Ok(())
-    }
-    fn set_license_server(&self, host: &str, address: &str, port: &str) -> Result<(), ApiError> {
-        said("host.set_license_server", &[json!(host), json!({ "address": address, "port": port })]);
-        std::thread::sleep(Duration::from_millis(300));
-        if let Some(h) = self.data.lock().unwrap().hosts.iter_mut().find(|h| h.rref == host) {
-            (h.license_server, h.license_port) = (address.to_string(), port.to_string());
-        }
-        Ok(())
-    }
-    /// The demo's license server is 10.20.0.40; it doesn't answer with SVM_DEMO_LICENSE=unreachable,
-    /// nor does one whose name has "bad" in it, and "nowhere" isn't found at all.
-    fn probe_license_server(&self, address: &str, port: &str) -> crate::license::Probe {
-        use crate::license::{ports_for, Probe, Reach};
-        std::thread::sleep(Duration::from_millis(1200));
-        let silent = (address == DEMO_LICENSE_SERVER && std::env::var("SVM_DEMO_LICENSE").map_or(false, |v| v == "unreachable")) || address.contains("bad");
-        if address.contains("nowhere") {
-            return Probe { address: address.into(), found: Err("Name or service not known".into()), ports: vec![] };
-        }
-        let ip = if address == DEMO_LICENSE_SERVER { "10.20.0.40".to_string() } else { address.to_string() };
-        Probe { address: address.into(), found: Ok(vec![ip]), ports: ports_for(port).into_iter().map(|(p, w)| (p, w, if silent { Reach::Silent } else { Reach::Open })).collect() }
-    }
     fn enter_maintenance(&self, host: &str, stop: bool) -> Result<(Vec<String>, usize), ApiError> {
-        let before: Vec<String> = self.data.lock().unwrap().vms.iter().filter(|v| v.host.as_deref() == Some(host) && matches!(v.power, PowerState::Running | PowerState::Paused)).map(|v| v.rref.clone()).collect();
-        let (stopped, moved) = self.empty_host(host, stop)?;
-        said("host.add_to_other_config", &[json!(host), json!(MAINT), json!("true")]);
-        let mut d = self.data.lock().unwrap();
-        let uuid = |d: &PoolData, r: &String| d.vm(r).map(|v| v.uuid.clone());
-        let moved_ids: Vec<String> = before.iter().filter(|r| !stopped.contains(r)).filter_map(|r| uuid(&d, r)).collect();
-        let stopped_ids: Vec<String> = stopped.iter().filter_map(|r| uuid(&d, r)).collect();
-        if let Some(h) = d.hosts.iter_mut().find(|h| h.rref == host) {
-            (h.maintenance, h.maint_moved, h.maint_stopped) = (true, moved_ids, stopped_ids);
-        }
-        Ok((stopped, moved))
+        self.entered(host, stop, None)
+    }
+    fn enter_maintenance_with(&self, host: &str, shut: &[(String, bool)]) -> Result<(Vec<String>, usize), ApiError> {
+        self.entered(host, true, Some(shut))
+    }
+    fn can_shut_down_cleanly(&self, vm: &str) -> bool {
+        !self.no_clean.lock().unwrap().iter().any(|v| v == vm)
     }
     fn exit_maintenance(&self, host: &str, back: bool) -> Result<Vec<String>, ApiError> {
         said("host.enable", &[json!(host)]);
@@ -8151,8 +8537,8 @@ impl Connection for DemoConnection {
         h.notes = crate::helper::Notes::parse(&h.notes).with(key, title, change, now).to_json();
         Ok(h.notes.clone())
     }
-    fn helper_ask(&self, what: &str, now: i64) -> Result<(), ApiError> {
-        said("pool.add_to_other_config", &[json!(crate::helper::REQUEST_KEY), json!(crate::helper::request("", what, now))]);
+    fn helper_ask(&self, what: &str, now: i64, betas: bool) -> Result<(), ApiError> {
+        said("pool.add_to_other_config", &[json!(crate::helper::REQUEST_KEY), json!(crate::helper::request("", what, now, betas))]);
         demo_work(300);
         let mut h = self.helper.lock().unwrap();
         if !h.vm {
@@ -8423,6 +8809,74 @@ mod tests {
         assert!(p.fraction().unwrap_or(0.0) > 0.0);
     }
 
+    /// An XCP-ng server's updates are listed through its updater plugin: the call asked, what it
+    /// answers read, and what goes wrong said in words.
+    #[test]
+    fn a_servers_packages_are_listed_through_its_plugin() {
+        let c = RealConnection::new("127.0.0.1", "root", "x");
+        let asked: Arc<Mutex<Vec<(String, Vec<Value>)>>> = Default::default();
+        let a = asked.clone();
+        *c.fake.lock().unwrap() = Some(Arc::new(move |method: &str, args: &[Value]| -> Result<Value, ApiError> {
+            a.lock().unwrap().push((method.to_string(), args.to_vec()));
+            match val_str(&args[0]).as_str() {
+                "host-none" => Ok(json!("[]")),
+                "host-some" => Ok(json!(r#"[{"name": "kernel", "version": "4.19.19", "release": "8.xcpng8.3", "description": "The Linux kernel", "changelog": null, "url": "", "size": 40265318, "license": "GPLv2"}]"#)),
+                "host-garbage" => Ok(json!("<html>")),
+                "host-missing" => Err(ApiError { code: "XENAPI_MISSING_PLUGIN".into(), details: vec!["updater.py".into()] }),
+                "host-denied" => Err(ApiError { code: "RBAC_PERMISSION_DENIED".into(), details: vec!["host.call_plugin".into()] }),
+                "host-busy" => Err(ApiError { code: "XENAPI_PLUGIN_FAILURE".into(), details: vec!["check_update".into(), "-1".into(), "The updater plugin is busy (current operation: update)".into()] }),
+                _ => Err(ApiError::other("connection timed out")),
+            }
+        }));
+        assert!(c.host_packages("host-none").unwrap().is_empty());
+        let some = c.host_packages("host-some").unwrap();
+        assert_eq!((some.len(), some[0].name.as_str(), some[0].size), (1, "kernel", 40265318));
+        // (only ever the one plugin function that looks)
+        let calls = asked.lock().unwrap().clone();
+        assert!(calls.iter().all(|(m, a)| m == "host.call_plugin" && a[1] == json!("updater.py") && a[2] == json!("check_update") && lists_updates(m, a)));
+        assert!(c.host_packages("host-garbage").is_err());
+        assert_eq!(packages_error(&c.host_packages("host-missing").unwrap_err()), "It has no update plugin, so its updates can't be listed from here.");
+        assert!(packages_error(&c.host_packages("host-denied").unwrap_err()).contains("pool administrator"));
+        assert_eq!(packages_error(&c.host_packages("host-busy").unwrap_err()), "Its update plugin failed: check_update, -1, The updater plugin is busy (current operation: update)");
+        assert_eq!(packages_error(&c.host_packages("host-down").unwrap_err()), "connection timed out");
+        assert_eq!(packages_error(&ApiError { code: "HOST_OFFLINE".into(), details: vec![] }), "It isn't answering.");
+    }
+
+    /// Installing goes through the updater plugin's `update` only, with nothing else asked of it;
+    /// what it printed is cut to its last line; View only refuses it.
+    #[test]
+    fn a_servers_updates_are_installed_through_its_plugin() {
+        let c = RealConnection::new("127.0.0.1", "root", "x");
+        let asked: Arc<Mutex<Vec<(String, Vec<Value>)>>> = Default::default();
+        let a = asked.clone();
+        *c.fake.lock().unwrap() = Some(Arc::new(move |method: &str, args: &[Value]| -> Result<Value, ApiError> {
+            a.lock().unwrap().push((method.to_string(), args.to_vec()));
+            match (method, val_str(&args[0]).as_str()) {
+                ("host.call_plugin", "host-ok") => Ok(json!("\"Installed:\\n  kernel\\n\\nComplete!\\n\"")),
+                ("host.call_plugin", "host-busy") => Err(ApiError { code: "XENAPI_PLUGIN_FAILURE".into(), details: vec!["update".into(), "-1".into(), "The updater plugin is busy (current operation: update)".into()] }),
+                ("host.get_other_config", "host-in") => Ok(json!({ "MAINTENANCE_MODE": "true" })),
+                ("host.get_other_config", _) => Ok(json!({})),
+                _ => Err(ApiError::other("connection timed out")),
+            }
+        }));
+        assert_eq!(c.install_host_packages("host-ok").unwrap(), "Complete!");
+        let calls = asked.lock().unwrap().clone();
+        assert_eq!(calls[0].1, vec![json!("host-ok"), json!("updater.py"), json!("update"), json!({})]);
+        assert!(install_error(&c.install_host_packages("host-busy").unwrap_err()).starts_with("Its update plugin failed: update, -1, The updater plugin is busy"));
+        assert!(install_error(&ApiError { code: "RBAC_PERMISSION_DENIED".into(), details: vec![] }).contains("pool administrator"));
+        assert_eq!(install_error(&c.install_host_packages("host-down").unwrap_err()), "connection timed out");
+        assert_eq!((c.host_in_maintenance("host-in").unwrap(), c.host_in_maintenance("host-out").unwrap()), (true, false));
+        assert_eq!(last_line("not json\nlast one \n"), "last one");
+        assert_eq!(last_line(r#"{"stdout": "a\nb\n"}"#), "b");
+    }
+
+    #[test]
+    fn the_demo_lists_made_up_packages() {
+        let c = DemoConnection::new();
+        assert_eq!(c.host_packages("host-a").unwrap().len(), 5);
+        assert_eq!(c.host_packages("host-b").unwrap().len(), 3);
+    }
+
     #[test]
     fn servers_own_networks_hidden() {
         assert!(hidden_network(&json!({ "is_guest_installer_network": "true", "is_host_internal_management_network": "true" })));
@@ -8585,6 +9039,36 @@ mod tests {
             _ => Err(ApiError { code: "HANDLE_INVALID".into(), details: vec!["host".into(), "OpaqueRef:h".into()] }),
         }));
         assert!(c.restart_host_and_wait("OpaqueRef:h", Duration::ZERO, &|| true).unwrap_err().message().contains("isn't in the pool"));
+    }
+
+    #[test]
+    fn ssh_is_switched_through_the_api_in_the_order_that_ends_with_the_old_timeout() {
+        let c = RealConnection::new("127.0.0.1", "root", "x");
+        let calls: Arc<Mutex<Vec<String>>> = Default::default();
+        let k = calls.clone();
+        *c.fake.lock().unwrap() = Some(Arc::new(move |method: &str, args: &[Value]| -> Result<Value, ApiError> {
+            k.lock().unwrap().push(if args.len() > 1 { format!("{} {}", method, args[1]) } else { method.to_string() });
+            Ok(match method {
+                "host.get_ssh_enabled" => json!(false),
+                "host.get_ssh_enabled_timeout" => json!("600"),
+                _ => Value::Null,
+            })
+        }));
+        assert_eq!(c.ssh_enabled("OpaqueRef:h"), Some(false));
+        assert_eq!(c.ssh_timeout("OpaqueRef:h").unwrap(), 600);
+        c.ssh_set("OpaqueRef:h", true, 900).unwrap();
+        c.ssh_set("OpaqueRef:h", false, 600).unwrap();
+        assert_eq!(calls.lock().unwrap()[2..], ["host.set_ssh_enabled_timeout 900", "host.enable_ssh", "host.disable_ssh", "host.set_ssh_enabled_timeout 600"]);
+        // (SSH is used as root only: for another login nothing is switched)
+        let other = RealConnection::new("127.0.0.1", "operator", "x");
+        assert_eq!(other.ssh_enabled("OpaqueRef:h"), None);
+    }
+
+    #[test]
+    fn a_version_without_the_ssh_calls_says_so_by_having_no_answer() {
+        let c = RealConnection::new("127.0.0.1", "root", "x");
+        *c.fake.lock().unwrap() = Some(Arc::new(|_: &str, _: &[Value]| Err(ApiError { code: "MESSAGE_METHOD_UNKNOWN".into(), details: vec!["host.get_ssh_enabled".into()] })));
+        assert_eq!(c.ssh_enabled("OpaqueRef:h"), None);
     }
 
     #[test]
@@ -8815,39 +9299,6 @@ mod tests {
         assert_eq!(gone, vec!["OpaqueRef:d-1"]);
         let damaged = crate::helper::Fix { names: vec![], ..fix };
         assert!(c.advisor_fix(&damaged).is_err(), "uuids without the names shown for them");
-    }
-
-    #[test]
-    fn a_helper_copy_comes_with_its_proof() {
-        let c = RealConnection::new("127.0.0.1", "root", "x");
-        let log: Arc<Mutex<Vec<(String, Vec<Value>)>>> = Default::default();
-        let l = log.clone();
-        *c.fake.lock().unwrap() = Some(Arc::new(move |method: &str, args: &[Value]| -> Result<Value, ApiError> {
-            l.lock().unwrap().push((method.to_string(), args.to_vec()));
-            Ok(match method {
-                "secret.create" => json!("OpaqueRef:secret"),
-                "secret.get_uuid" => json!("s-1"),
-                "VDI.get_uuid" => json!("v-1"),
-                "task.create" => json!("OpaqueRef:task"),
-                "task.get_uuid" => json!("t-1"),
-                _ => Value::Null,
-            })
-        }));
-        let job = json!({ "kind": "ssh", "host": "pve.lan", "port": 22, "user": "root", "command": "cat /dev/x", "size": 5 });
-        let (task, secret) = c.helper_copy_start("OpaqueRef:vdi", None, &job, "s3cret", "dc01 disk 1").unwrap();
-        assert_eq!((task.as_str(), secret.as_str()), ("OpaqueRef:task", "OpaqueRef:secret"));
-        let log = log.lock().unwrap();
-        let writes: Vec<(String, String, String)> = log.iter().filter(|(m, _)| m.ends_with("add_to_other_config")).map(|(m, a)| (m.clone(), val_str(&a[1]), val_str(&a[2]))).collect();
-        // the secret names the task and holds the job word for word, before the task has the job
-        // (the Helper VM takes no copy without that: anyone logged in may write in a task)
-        assert_eq!(writes.len(), 3, "{:?}", writes);
-        assert_eq!((writes[0].0.as_str(), writes[0].1.as_str(), writes[0].2.as_str()), ("secret.add_to_other_config", "svm-copy-task", "t-1"));
-        assert_eq!((writes[1].0.as_str(), writes[1].1.as_str()), ("secret.add_to_other_config", "svm-copy"));
-        assert_eq!((writes[2].0.as_str(), writes[2].1.as_str()), ("task.add_to_other_config", "svm-copy"));
-        assert_eq!(writes[1].2, writes[2].2);
-        let j: Value = serde_json::from_str(&writes[2].2).unwrap();
-        assert_eq!((j["v"].as_i64(), s(&j, "secret").as_str(), s(&j, "vdi").as_str(), s(&j, "host").as_str()), (Some(2), "s-1", "v-1", "pve.lan"));
-        assert!(!writes[2].2.contains("s3cret"), "the password is only the secret's value");
     }
 
     #[test]
@@ -9756,13 +10207,21 @@ mod tests {
 
 #[cfg(test)]
 mod view_only_tests {
-    use super::only_reads;
+    use super::{lists_updates, only_reads};
+    use serde_json::json;
 
     #[test]
     fn only_looking_is_let_through() {
         for m in ["pool.get_all", "VM.get_all_records", "host.get_servertime", "task.get_record"] {
             assert!(only_reads(m), "{}", m);
         }
+        // (the one plugin call that only lists a server's updates is let through; no other)
+        let call = |plugin: &str, func: &str| vec![json!("OpaqueRef:host"), json!(plugin), json!(func), json!({})];
+        assert!(lists_updates("host.call_plugin", &call("updater.py", "check_update")));
+        for (plugin, func) in [("updater.py", "update"), ("updater.py", "install"), ("updater.py", "set_proxies"), ("other.py", "check_update")] {
+            assert!(!lists_updates("host.call_plugin", &call(plugin, func)), "{} {}", plugin, func);
+        }
+        assert!(!lists_updates("host.shutdown", &call("updater.py", "check_update")));
         for m in ["VM.start", "Async.VM.start", "Async.VM.get_record", "PBD.plug", "VM.add_to_platform", "host.call_plugin", "task.create", "session.change_password", "SR.probe", "message.destroy"] {
             assert!(!only_reads(m), "{}", m);
         }

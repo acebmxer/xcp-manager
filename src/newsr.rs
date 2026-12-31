@@ -4,13 +4,13 @@
 //! a failure is explained in plain words with the request (as the `xe` command) and the answer.
 //! It can be made the pool's default storage as it's made.
 
-use crate::app::{dialog_button, dialog_buttons, dialog_window, field_label, flat_button, text_field, Look, LABEL_WIDTH};
+use crate::app::{FrameLine, dialog_button, dialog_buttons, dialog_window, field_label, flat_button, text_field, Look, LABEL_WIDTH};
 use crate::conn::ApiError;
 use crate::isolib::{advanced, failure_panel, mount_trouble, note, segmented, Failure, MountTrouble, NFS_VERSIONS};
 use crate::model::NfsStorage;
 use crate::newvm::alert;
 use crate::theme::Pal;
-use eframe::egui::{self, pos2, vec2, Align2, FontId, Rect, Rounding, Sense};
+use eframe::egui::{self, pos2, vec2, Align2, FontId, Rect, CornerRadius, Sense};
 use std::time::Duration;
 
 pub enum StorageAction {
@@ -276,8 +276,8 @@ impl StorageDialog {
             Some(Ok(paths)) => {
                 let (server, paths) = (x.server.clone(), paths.clone());
                 let now = NfsStorage::parts(&self.location).1;
-                let outer = egui::Margin { left: indent, ..Default::default() };
-                egui::Frame::none().outer_margin(outer).stroke(egui::Stroke::new(1.0_f32, pal.border)).rounding(Rounding::same(6.0)).inner_margin(egui::Margin::same(3.0)).show(ui, |ui| {
+                let outer = egui::Margin { left: indent.round() as i8, ..Default::default() };
+                egui::Frame::new().outer_margin(outer).corner_radius(CornerRadius::from(6.0)).inner_margin(egui::Margin::from(3.0)).line(egui::Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         // about four rows, then it scrolls
                         egui::ScrollArea::vertical().max_height(108.0).auto_shrink([false, true]).show(ui, |ui| {
@@ -286,7 +286,7 @@ impl StorageDialog {
                                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
                                 let on = *p == now;
                                 if on || resp.hovered() {
-                                    ui.painter().rect_filled(r, Rounding::same(4.0), if on { pal.nav_on } else { pal.hover });
+                                    ui.painter().rect_filled(r, CornerRadius::from(4.0), if on { pal.nav_on } else { pal.hover });
                                 }
                                 crate::icons::paint_glyph(ui.painter(), Rect::from_center_size(pos2(r.min.x + 14.0, r.center().y), vec2(14.0, 14.0)), "folder", pal.ink_soft);
                                 ui.painter().text(pos2(r.min.x + 30.0, r.center().y), Align2::LEFT_CENTER, p, FontId::proportional(13.0), pal.ink);
@@ -305,9 +305,9 @@ impl StorageDialog {
 /// Why Browse found no folders, in a few words.
 fn why_no_folders(e: &ApiError) -> String {
     match mount_trouble(e) {
-        Some(MountTrouble::Unreachable) => "your XenServer hosts couldn't reach it.".into(),
-        Some(MountTrouble::Refused) => "it refused your XenServer hosts.".into(),
-        _ if e.code == "CONNECTION" => "your XenServer didn't answer.".into(),
+        Some(MountTrouble::Unreachable) => "your XCP-ng hosts couldn't reach it.".into(),
+        Some(MountTrouble::Refused) => "it refused your XCP-ng hosts.".into(),
+        _ if e.code == "CONNECTION" => "your XCP-ng server didn't answer.".into(),
         _ => e.message(),
     }
 }
@@ -315,23 +315,23 @@ fn why_no_folders(e: &ApiError) -> String {
 /// A plain-words title and advice for the server's error.
 fn explain(e: &ApiError, version: &str) -> (String, String) {
     if e.code == "CONNECTION" {
-        return ("Couldn't reach your XenServer".into(), e.message());
+        return ("Couldn't reach your XCP-ng server".into(), e.message());
     }
     if e.code == "RBAC_PERMISSION_DENIED" {
         return ("Your account isn't allowed to add storage".into(), "Sign in with an account that has the Pool Admin role.".into());
     }
     match mount_trouble(e) {
         Some(MountTrouble::Refused) => (
-            "The NFS server refused your XenServer hosts".into(),
+            "The NFS server refused your XCP-ng hosts".into(),
             "Check that the share lets their addresses in, with root access (no_root_squash; in TrueNAS, Maproot User root).".into(),
         ),
         Some(MountTrouble::NotFound) => ("The folder wasn't found".into(), "Check the folder after the colon: Browse lists the ones the server shares.".into()),
         Some(MountTrouble::Unreachable) => (
-            "Your XenServer hosts couldn't reach that address".into(),
-            "Check the address, and that the NFS server is on and reachable from the XenServer hosts themselves (not only from this computer).".into(),
+            "Your XCP-ng hosts couldn't reach that address".into(),
+            "Check the address, and that the NFS server is on and reachable from the XCP-ng hosts themselves (not only from this computer).".into(),
         ),
         Some(MountTrouble::Unsupported) => (format!("The share doesn't speak NFS version {}", version), "Try another NFS version under Advanced.".into()),
-        None => ("Couldn't create the storage".into(), "Your XenServer couldn't use the folder. Its answer is below.".into()),
+        None => ("Couldn't create the storage".into(), "Your XCP-ng server couldn't use the folder. Its answer is below.".into()),
     }
 }
 
@@ -345,8 +345,8 @@ mod tests {
 
     #[test]
     fn plain_words_for_nfs_errors() {
-        assert_eq!(explain(&err("SR_BACKEND_FAILURE_108", "Unable to detect an NFS service on this target."), "3").0, "Your XenServer hosts couldn't reach that address");
-        assert_eq!(explain(&err("SR_BACKEND_FAILURE_73", "NFS mount error [opterr=mount failed with return code 32] mount.nfs: access denied by server while mounting nas:/x"), "3").0, "The NFS server refused your XenServer hosts");
+        assert_eq!(explain(&err("SR_BACKEND_FAILURE_108", "Unable to detect an NFS service on this target."), "3").0, "Your XCP-ng hosts couldn't reach that address");
+        assert_eq!(explain(&err("SR_BACKEND_FAILURE_73", "NFS mount error [opterr=mount failed with return code 32] mount.nfs: access denied by server while mounting nas:/x"), "3").0, "The NFS server refused your XCP-ng hosts");
         assert_eq!(explain(&err("SR_BACKEND_FAILURE_73", "mount.nfs: mounting nas:/nope failed, reason given by server: No such file or directory"), "3").0, "The folder wasn't found");
         assert_eq!(explain(&err("SR_BACKEND_FAILURE_73", "mount.nfs: requested NFS version or transport protocol is not supported"), "4.1").0, "The share doesn't speak NFS version 4.1");
     }

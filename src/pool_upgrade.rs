@@ -1,5 +1,5 @@
-//! Rolling Pool Upgrade: a pool's servers moved to a new major version (XenServer 8.4 to 9, and
-//! so on), one at a time, the coordinator first, as XenCenter's Rolling Pool Upgrade does. Each
+//! Rolling Pool Upgrade: a pool's servers moved to a new major version (XCP-ng 8.3 to 9.0,
+//! XCP-ng 8.3 to 8.4, and so on), one at a time, the coordinator first, as XenCenter's Rolling Pool Upgrade does. Each
 //! is emptied (its VMs moved live to the others; one that can't move stops it, unless chosen to
 //! be shut down), restarted into the new version's installer, which upgrades it, waited for, made
 //! to take VMs again, and its VMs brought back.
@@ -11,9 +11,9 @@
 //! skipped, so an upgrade that stopped goes on from there when run again. (Updates within a
 //! version are pool_update.rs's.)
 
-use crate::app::{dialog_button, dialog_buttons, dialog_window, field_label, text_field, tick, Look};
+use crate::app::{FrameLine, dialog_button, dialog_buttons, dialog_window, field_label, text_field, tick, Look};
 use crate::conn::{ApiError, Connection, UPGRADE_FILES};
-use crate::license::{check_row, list_frame, titles_w, Check};
+use crate::checks::{check_row, list_frame, titles_w, Check};
 use crate::model::*;
 use crate::newvm::alert;
 use crate::pool_update::{head, steps, why_stuck, StepState, Stuck, UpdateRun};
@@ -125,10 +125,10 @@ pub fn files_problem(e: &ApiError) -> String {
     let said = |d: &[String]| d.iter().map(|x| x.trim()).filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" ");
     match e.code.as_str() {
         UPGRADE_FILES => match said(&e.details) {
-            s if s.is_empty() || s.eq_ignore_ascii_case("false") => "the server says they won't do (are they a XenServer installer's, as on its ISO?)".into(),
+            s if s.is_empty() || s.eq_ignore_ascii_case("false") => "the server says they won't do (are they the installer ISO's files, the hidden .treeinfo included?)".into(),
             s => s,
         },
-        "XENAPI_MISSING_PLUGIN" | "UNKNOWN_XENAPI_PLUGIN_FUNCTION" => "this server hasn't XenServer's upgrade plugin: choose to start each server from the installer by hand".into(),
+        "XENAPI_MISSING_PLUGIN" | "UNKNOWN_XENAPI_PLUGIN_FUNCTION" => "this server hasn't the upgrade plugin: choose to start each server from the installer by hand".into(),
         // [function, its exception's kind, its message, …]
         "XENAPI_PLUGIN_FAILURE" => match e.details.get(2).map(|m| m.trim()).filter(|m| !m.is_empty()) {
             Some(m) => m.to_string(),
@@ -204,7 +204,7 @@ pub fn check(conn: &dyn Connection, ask: &Ask, brand: &str) -> Checked {
     // high availability off
     rows.push(match conn.ha_enabled() {
         Ok(false) => row(Standing::Good, "High availability", "Off".into()),
-        Ok(true) => row(Standing::Bad, "High availability", "On: turn it off while the pool upgrades (in XenCenter, or xe pool-ha-disable), and on again after".into()),
+        Ok(true) => row(Standing::Bad, "High availability", "On: turn it off while the pool upgrades (Xen Orchestra, XenCenter or xe pool-ha-disable), and on again after".into()),
         Err(e) => row(Standing::Watch, "High availability", format!("Couldn't say: {}", e.message())),
     });
     let (mut target, mut eua) = (None, None);
@@ -221,7 +221,7 @@ pub fn check(conn: &dyn Connection, ask: &Ask, brand: &str) -> Checked {
                 vec![]
             }
             Ok((product, platform)) if product.is_empty() && platform.is_empty() => {
-                rows.push(row(Standing::Bad, "Installation files", "They don't say which version they install: are they a XenServer installer's, as on its ISO?".into()));
+                rows.push(row(Standing::Bad, "Installation files", "They don't say which version they install: are they the installer ISO's files, the hidden .treeinfo included?".into()));
                 vec![]
             }
             Ok((product, platform)) => {
@@ -309,7 +309,7 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// The version it goes to, in words: "XenServer 9.0.0", or "the new version".
+    /// The version it goes to, in words: "XCP-ng 9.0.0", or "the new version".
     pub fn to(&self) -> String {
         self.target.as_ref().map_or_else(|| "the new version".to_string(), |t| format!("{} {}", self.brand, t))
     }
@@ -612,7 +612,7 @@ pub struct UpgradeView {
     /// The pools to choose from (when there's more than one), and the one shown.
     pub pools: Vec<(u32, String)>,
     pub name: String,
-    /// Its product's name ("XenServer").
+    /// Its product's name ("XCP-ng").
     pub brand: String,
     /// Its servers, the coordinator first.
     pub hosts: Vec<UpHost>,
@@ -790,7 +790,7 @@ impl UpgradeDialog {
     /// Before it starts: what it does (and what to have ready, behind a link), the servers, how,
     /// what becomes of the VMs that can't move, and the checks.
     fn form(&mut self, ui: &mut Ui, pal: &Pal, v: &UpgradeView) {
-        ui.add(egui::Label::new(egui::RichText::new("Moves every server to a new version of XenServer (8.4 to 9, say), one at a time, the coordinator first. Each one's VMs move to the other servers while it's reinstalled, and come back after.").color(pal.ink_soft)).wrap());
+        ui.add(egui::Label::new(egui::RichText::new("Moves every server to a new major version (XCP-ng 8.3 to 9.0), one at a time, the coordinator first. Each one's VMs move to the other servers while it's reinstalled, and come back after.").color(pal.ink_soft)).wrap());
         let text = if self.before { "Hide what to have ready" } else { "Before you start  ›" };
         if ui.link(egui::RichText::new(text).size(12.5).color(pal.link)).clicked() {
             self.before = !self.before;
@@ -831,7 +831,7 @@ impl UpgradeDialog {
                     let w = ui.available_width();
                     let resp = text_field(ui, pal, &mut self.address, w, false);
                     if self.address.is_empty() {
-                        ui.painter().text(resp.rect.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, "http://192.168.1.10/xenserver9/", FontId::proportional(13.0), pal.ink_faint);
+                        ui.painter().text(resp.rect.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, "http://192.168.1.10/installer/", FontId::proportional(13.0), pal.ink_faint);
                     }
                 });
                 if !self.address.trim().to_lowercase().starts_with("nfs://") {
@@ -845,7 +845,7 @@ impl UpgradeDialog {
                         ui.label(egui::RichText::new("(if it asks)").size(12.0).color(pal.ink_faint));
                     });
                 }
-                ui.add(egui::Label::new(egui::RichText::new("The new version's ISO, its files copied out as they are on it, where every server reaches them. No one's needed at the servers.").size(12.0).color(pal.ink_faint)).wrap());
+                ui.add(egui::Label::new(egui::RichText::new("The new version's ISO, its files copied out as they are on it (the hidden .treeinfo too), where every server reaches them. No one's needed at the servers.").size(12.0).color(pal.ink_faint)).wrap());
             });
         }
         ui.radio_value(&mut self.how, How::ByHand, "By hand: you start each server from the installer when asked (USB stick, DVD, virtual media)");
@@ -878,7 +878,7 @@ impl UpgradeDialog {
                     }
                 });
                 if self.eua_open {
-                    egui::Frame::none().fill(pal.surface).stroke(egui::Stroke::new(1.0_f32, pal.border)).rounding(egui::Rounding::same(6.0)).inner_margin(egui::Margin::same(10.0)).show(ui, |ui| {
+                    egui::Frame::new().fill(pal.surface).corner_radius(egui::CornerRadius::from(6.0)).inner_margin(egui::Margin::from(10.0)).line(egui::Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
                         egui::ScrollArea::vertical().id_salt("eua").max_height(180.0).auto_shrink([false, true]).show(ui, |ui| {
                             ui.add(egui::Label::new(egui::RichText::new(eua).size(12.0).color(pal.ink_soft)).wrap());
                         });
@@ -898,11 +898,11 @@ fn before_you_start(ui: &mut Ui, pal: &Pal) {
         "Back up each server first (Back Up, in its Actions), so it can be put back as it was.",
         "Turn high availability off; give the VMs the latest VM Tools, and empty their DVD drives.",
         "While a server is reinstalled, its VMs run on the others: they need shared storage and room in memory there. A VM that can't move stops the upgrade, unless you choose to shut it down.",
-        "XenServer 9 installs only over 8.4, on servers that start in UEFI mode: see the new version's notes and hardware list.",
-        "By itself: copy the ISO's files out, as they are on it, to a web (HTTP), FTP or NFS server every server reaches. By hand: a USB stick, DVD or virtual media with the ISO, for each server in turn.",
+        "See the new version's upgrade notes and hardware list: they say which versions it installs over and what its servers need.",
+        "By itself: copy the ISO's files out, as they are on it (the hidden .treeinfo too), to a web (HTTP), FTP or NFS server every server reaches. By hand: a USB stick, DVD or virtual media with the ISO, for each server in turn.",
         "Each server takes 20 to 40 minutes. Until all are done, don't copy, export or change VMs' disks.",
     ];
-    egui::Frame::none().fill(pal.surface).stroke(egui::Stroke::new(1.0_f32, pal.border)).rounding(egui::Rounding::same(8.0)).inner_margin(egui::Margin::symmetric(14.0, 10.0)).show(ui, |ui| {
+    egui::Frame::new().fill(pal.surface).corner_radius(egui::CornerRadius::from(8.0)).inner_margin(egui::Margin::from(egui::vec2(14.0, 10.0))).line(egui::Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 5.0;
         for t in points {
@@ -962,17 +962,17 @@ mod tests {
 
     #[test]
     fn which_servers_and_in_what_order() {
-        let pool = vec![host("h2", "xenserver-teco", "8.4.0", false), host("h1", "tico", "8.4.0", true), host("h3", "godofredo", "8.4.0", false)];
+        let pool = vec![host("h2", "xcpng-teco", "8.4.0", false), host("h1", "tico", "8.4.0", true), host("h3", "godofredo", "8.4.0", false)];
         let names = |hs: Vec<UpHost>| hs.into_iter().map(|h| h.name).collect::<Vec<_>>();
         // the coordinator first, then by name
-        assert_eq!(names(to_upgrade(&pool, Some("9.0.0"))), ["tico", "godofredo", "xenserver-teco"]);
-        assert_eq!(names(to_upgrade(&pool, None)), ["tico", "godofredo", "xenserver-teco"]);
+        assert_eq!(names(to_upgrade(&pool, Some("9.0.0"))), ["tico", "godofredo", "xcpng-teco"]);
+        assert_eq!(names(to_upgrade(&pool, None)), ["tico", "godofredo", "xcpng-teco"]);
         // run again after the coordinator and one more were done: the rest
         let mut half = pool.clone();
         half[1].version = "9.0.0".into();
         half[2].version = "9.0.0".into();
-        assert_eq!(names(to_upgrade(&half, Some("9.0.0"))), ["xenserver-teco"]);
-        assert_eq!(names(to_upgrade(&half, None)), ["xenserver-teco"]);
+        assert_eq!(names(to_upgrade(&half, Some("9.0.0"))), ["xcpng-teco"]);
+        assert_eq!(names(to_upgrade(&half, None)), ["xcpng-teco"]);
         // all there already, or files for an older version
         assert!(to_upgrade(&half.iter().map(|h| UpHost { version: "9.0.0".into(), ..h.clone() }).collect::<Vec<_>>(), Some("9.0.0")).is_empty());
         assert!(to_upgrade(&pool, Some("8.2.1")).is_empty());
@@ -1012,7 +1012,7 @@ mod tests {
     fn checked_on_the_demo() {
         let conn = DemoConnection::new();
         // the demo's Mail Relay has its disks on demo-host-02's own storage
-        let c = check(&conn, &demo_ask(&conn, How::ByItself, "http://files.demo.lan/xs9/", Stuck::Keep), "XenServer");
+        let c = check(&conn, &demo_ask(&conn, How::ByItself, "http://files.demo.lan/xs9/", Stuck::Keep), "XCP-ng");
         assert_eq!(c.target.as_ref().map(|t| t.0.as_str()), Some("9.0.0"));
         assert!(c.eua.is_some());
         assert_eq!(c.hosts.len(), 2);
@@ -1020,10 +1020,10 @@ mod tests {
         assert_eq!(vms.standing, Standing::Bad, "{}", vms.text);
         assert!(!c.ok());
         // shut down for it: it can go
-        let c = check(&conn, &demo_ask(&conn, How::ByItself, "http://files.demo.lan/xs9/", Stuck::ShutDown), "XenServer");
+        let c = check(&conn, &demo_ask(&conn, How::ByItself, "http://files.demo.lan/xs9/", Stuck::ShutDown), "XCP-ng");
         assert!(c.ok(), "{:?}", c.rows.iter().map(|r| (&r.title, &r.text)).collect::<Vec<_>>());
         // files it can't reach
-        let c = check(&conn, &demo_ask(&conn, How::ByItself, "http://files.demo.lan/wrong/", Stuck::ShutDown), "XenServer");
+        let c = check(&conn, &demo_ask(&conn, How::ByItself, "http://files.demo.lan/wrong/", Stuck::ShutDown), "XCP-ng");
         assert!(!c.ok());
         assert!(c.rows.iter().any(|r| r.title == "Installation files" && r.text.contains("404")));
     }
@@ -1032,16 +1032,16 @@ mod tests {
     fn upgraded_one_at_a_time_and_vms_back() {
         let conn = DemoConnection::new();
         let ask = demo_ask(&conn, How::ByItself, "http://files.demo.lan/xs9/", Stuck::ShutDown);
-        let c = check(&conn, &ask, "XenServer");
+        let c = check(&conn, &ask, "XCP-ng");
         let d = conn.fetch(0).unwrap();
         let on = |d: &PoolData, h: &str| d.vms.iter().filter(|v| v.host.as_deref() == Some(h) && v.power == PowerState::Running).map(|v| v.rref.clone()).collect::<Vec<_>>();
         let (on_a, on_b) = (on(&d, "host-a"), on(&d, "host-b"));
         assert!(!on_a.is_empty() && !on_b.is_empty());
-        let plan = Plan { how: How::ByItself, url: ask.url.clone(), target: Some("9.0.0".into()), brand: "XenServer".into(), stuck: Stuck::ShutDown, hosts: c.hosts.clone(), vm_names: ask.vm_names.clone() };
+        let plan = Plan { how: How::ByItself, url: ask.url.clone(), target: Some("9.0.0".into()), brand: "XCP-ng".into(), stuck: Stuck::ShutDown, hosts: c.hosts.clone(), vm_names: ask.vm_names.clone() };
         let up = UpgradeRun::new(UpdateRun::new(Arc::new(Trace::default())));
         let order = Mutex::new(vec![]);
         let said = run(&conn, &plan, &up, &|h, back| order.lock().unwrap().push((h.to_string(), back))).unwrap();
-        assert!(said.starts_with("every server is on XenServer 9.0.0 now. Next"), "{}", said);
+        assert!(said.starts_with("every server is on XCP-ng 9.0.0 now. Next"), "{}", said);
         assert!(up.steps.left().is_empty(), "{:?}", up.steps.left());
         // the coordinator first, each back before the next
         assert_eq!(*order.lock().unwrap(), vec![("host-a".to_string(), false), ("host-a".to_string(), true), ("host-b".to_string(), false), ("host-b".to_string(), true)]);
@@ -1055,8 +1055,8 @@ mod tests {
     fn stopped_after_a_server_and_carried_on_after() {
         let conn = DemoConnection::new();
         let ask = demo_ask(&conn, How::ByItself, "http://files.demo.lan/xs9/", Stuck::ShutDown);
-        let c = check(&conn, &ask, "XenServer");
-        let plan = Plan { how: How::ByItself, url: ask.url.clone(), target: Some("9.0.0".into()), brand: "XenServer".into(), stuck: Stuck::ShutDown, hosts: c.hosts.clone(), vm_names: ask.vm_names.clone() };
+        let c = check(&conn, &ask, "XCP-ng");
+        let plan = Plan { how: How::ByItself, url: ask.url.clone(), target: Some("9.0.0".into()), brand: "XCP-ng".into(), stuck: Stuck::ShutDown, hosts: c.hosts.clone(), vm_names: ask.vm_names.clone() };
         let up = UpgradeRun::new(UpdateRun::new(Arc::new(Trace::default())));
         // Stop After This Server, pressed while the coordinator upgrades
         let said = run(&conn, &plan, &up, &|h, back| {
@@ -1065,18 +1065,18 @@ mod tests {
             }
         })
         .unwrap();
-        assert_eq!(said, "demo-host-01 on XenServer 9.0.0; stopped there, as asked");
-        assert!(up.steps.left().iter().any(|l| l.starts_with("demo-host-02 is still on 8.4.0")), "{:?}", up.steps.left());
+        assert_eq!(said, "demo-host-01 on XCP-ng 9.0.0; stopped there, as asked");
+        assert!(up.steps.left().iter().any(|l| l.starts_with("demo-host-02 is still on 8.3.0")), "{:?}", up.steps.left());
         let d = conn.fetch(0).unwrap();
         let version = |h: &str| d.hosts.iter().find(|x| x.rref == h).map(|x| (x.version.clone(), x.enabled)).unwrap();
-        assert_eq!((version("host-a"), version("host-b")), (("9.0.0".to_string(), true), ("8.4.0".to_string(), true)));
+        assert_eq!((version("host-a"), version("host-b")), (("9.0.0".to_string(), true), ("8.3.0".to_string(), true)));
         // run again: only the one left
         let again = demo_ask(&conn, How::ByItself, "http://files.demo.lan/xs9/", Stuck::ShutDown);
-        let c = check(&conn, &again, "XenServer");
+        let c = check(&conn, &again, "XCP-ng");
         assert_eq!(c.hosts.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), vec!["demo-host-02"]);
         let plan = Plan { hosts: c.hosts.clone(), ..plan };
         let up = UpgradeRun::new(UpdateRun::new(Arc::new(Trace::default())));
-        assert_eq!(run(&conn, &plan, &up, &|_, _| {}).unwrap(), "demo-host-02 is on XenServer 9.0.0 now. Next, the new version's updates: Updates, on the toolbar");
+        assert_eq!(run(&conn, &plan, &up, &|_, _| {}).unwrap(), "demo-host-02 is on XCP-ng 9.0.0 now. Next, the new version's updates: Updates, on the toolbar");
         assert!(conn.fetch(0).unwrap().hosts.iter().all(|h| h.version == "9.0.0"));
     }
 
@@ -1084,7 +1084,7 @@ mod tests {
     fn by_hand_waits_and_a_skipped_coordinator_stops_it() {
         let conn = DemoConnection::new();
         let ask = demo_ask(&conn, How::ByHand, "", Stuck::ShutDown);
-        let plan = Plan { how: How::ByHand, url: String::new(), target: None, brand: "XenServer".into(), stuck: Stuck::ShutDown, hosts: to_upgrade(&ask.hosts, None), vm_names: ask.vm_names.clone() };
+        let plan = Plan { how: How::ByHand, url: String::new(), target: None, brand: "XCP-ng".into(), stuck: Stuck::ShutDown, hosts: to_upgrade(&ask.hosts, None), vm_names: ask.vm_names.clone() };
         let up = Arc::new(UpgradeRun::new(UpdateRun::new(Arc::new(Trace::default()))));
         let answering = up.clone();
         let t = std::thread::spawn(move || {
@@ -1100,6 +1100,6 @@ mod tests {
         assert!(out.unwrap_err().contains("the coordinator is upgraded before the others"));
         // put back as it was: taking VMs, nothing upgraded
         let d = conn.fetch(0).unwrap();
-        assert!(d.hosts.iter().all(|h| h.version == "8.4.0" && h.enabled));
+        assert!(d.hosts.iter().all(|h| h.version == "8.3.0" && h.enabled));
     }
 }

@@ -110,7 +110,7 @@ pub struct VmInfo {
     pub ha: String,
     /// Its snapshots, the newest first.
     pub snapshots: Vec<SnapshotInfo>,
-    /// The snapshot schedule it's on (XenServer's VMSS), if any.
+    /// The snapshot schedule it's on (XCP-ng's VMSS), if any.
     pub schedule: Option<String>,
     /// The snapshot its current state comes from: the last one taken, or the one it was last
     /// put back to.
@@ -575,7 +575,7 @@ impl VmInfo {
 
 /// Why a VM with a server's whole disk can't be snapshotted, copied, exported or made a template
 /// (the tip on what's greyed out for it).
-pub const WHOLE_DISK_TIP: &str = "It has a server's whole disk, which XenServer can't snapshot or copy. Take that disk off it first (its data stays)";
+pub const WHOLE_DISK_TIP: &str = "It has a server's whole disk, which XCP-ng can't snapshot or copy. Take that disk off it first (its data stays)";
 
 #[derive(Clone, Debug, Default)]
 pub struct HostInfo {
@@ -603,22 +603,8 @@ pub struct HostInfo {
     pub unreachable: bool,
     /// When it last started, in seconds since 1970 (its other_config's boot_time).
     pub boot_time: Option<i64>,
-    /// Its product's name, like "XenServer" or "XCP-ng".
+    /// Its product's name, like "XCP-ng".
     pub brand: String,
-    /// Its license: its edition as the server names it ("xenserver-premium", "trial"…), its name
-    /// for people (sku_marketing_name, when it says), and when it runs out.
-    pub edition: String,
-    pub license_name: String,
-    pub license_expiry: Option<i64>,
-    /// The license server it gets its license from: its address, and its port (empty: XenServer's
-    /// default), as set on it (license_server).
-    pub license_server: String,
-    pub license_port: String,
-    /// The grace it's on while it has no full license (license_params' grace: "regular grace",
-    /// "upgrade grace"); empty when none.
-    pub license_grace: String,
-    /// When its subscription for updates and support ends (license_params' css_expiry), when it says.
-    pub license_css: Option<i64>,
     /// The storage it saves suspended VMs' memory to, and crash dumps to (as set, even if that
     /// storage is gone).
     pub suspend_sr: Option<String>,
@@ -633,6 +619,9 @@ pub struct HostInfo {
     pub last_update: Option<i64>,
     /// Its network cards: the physical ones and bonds (a bond's members and VLANs are in those).
     pub nics: Vec<HostNic>,
+    /// Whether its SSH is on (ssh_enabled). None when the app can't switch it through the API: a
+    /// version without that, or a login that isn't root (SSH is only used as root).
+    pub ssh: Option<bool>,
     /// How the pool turns it on when it's off (host.power_on_mode): "wake-on-lan", "iLO",
     /// "DRAC"…; empty when it can't.
     pub power_on_mode: String,
@@ -734,27 +723,7 @@ impl HostInfo {
         Some(WakeTarget { mac: n.mac.clone(), broadcast: broadcast_of(&n.ip, &n.netmask).map(|b| b.to_string()).unwrap_or_default() })
     }
 
-    /// Its license's name for people: the server's own, else its edition's words ("Premium
-    /// Edition"); empty when it has none to speak of (XCP-ng).
-    pub fn edition_name(&self) -> String {
-        if !self.license_name.is_empty() {
-            return self.license_name.clone();
-        }
-        let e = self.edition.trim().to_lowercase();
-        if e.is_empty() || e == "xcp-ng" {
-            return String::new();
-        }
-        let words: Vec<String> = e.trim_start_matches("xenserver-").split(['-', '_', ' ']).filter(|w| !w.is_empty()).map(|w| w[..1].to_uppercase() + &w[1..]).collect();
-        format!("{} Edition", words.join(" "))
-    }
-
-    /// The grace it's on while it has no full license ("regular grace", "upgrade grace"), if any.
-    pub fn grace(&self) -> Option<&str> {
-        let g = self.license_grace.trim();
-        (!g.is_empty() && !["no", "none", "false"].contains(&g.to_lowercase().as_str())).then_some(g)
-    }
-
-    /// Its version with its product's name: "XenServer 8.4.0".
+    /// Its version with its product's name: "XCP-ng 8.3.0".
     pub fn version_text(&self) -> String {
         match (self.brand.is_empty(), self.version.is_empty()) {
             (_, true) => String::new(),
@@ -772,12 +741,10 @@ pub enum Standing {
     Good,
     /// Something waiting, not urgent (yellow: the palette's orange).
     Pending,
+    /// Worth a look (yellow, like Pending).
     Watch,
     Bad,
 }
-
-/// A license running out sooner than this is worth a look.
-const LICENSE_SOON: i64 = 30 * 86_400;
 
 #[derive(Clone, Debug, Default)]
 pub struct SrInfo {
@@ -950,6 +917,8 @@ pub struct PoolData {
     /// bundle (uploaded, not fetched).
     pub update_channel: Option<String>,
     pub update_bundle: bool,
+    /// High availability is on for the pool.
+    pub ha: bool,
     /// When its updates were last fetched from the channel.
     pub last_update_sync: Option<i64>,
     /// Its storage for suspended VMs and for crash dumps, when set (even if that storage is gone).
@@ -1092,7 +1061,7 @@ impl Every {
 /// The days of the week as a snapshot schedule names them, Monday first.
 pub const WEEK_DAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
 
-/// A pool's snapshot schedule (XenServer's VMSS): when it takes a snapshot of each of its VMs,
+/// A pool's snapshot schedule (XCP-ng's VMSS): when it takes a snapshot of each of its VMs,
 /// and how many of them it keeps (deleting the oldest it took).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScheduleInfo {
@@ -1289,6 +1258,102 @@ impl PoolUpdates {
         out.sort_by_key(|u| (!u.is_security(), std::cmp::Reverse(u.issued.unwrap_or(0)), u.id.clone()));
         out
     }
+}
+
+/// A package an XCP-ng server has an update for (its updater plugin's `check_update`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PackageUpdate {
+    pub name: String,
+    pub version: String,
+    pub release: String,
+    /// The package's one-line description.
+    pub summary: String,
+    /// Its size in bytes (0 when the server didn't say).
+    pub size: i64,
+    pub url: String,
+    pub license: String,
+    /// The newest entry of its change log: when, who, what.
+    pub changed: Option<i64>,
+    pub changed_by: String,
+    pub changed_what: String,
+    /// It comes from a beta (test) source, which only an SSH read finds.
+    pub beta: bool,
+}
+
+impl PackageUpdate {
+    /// "4.17.5-3.xcpng8.3": the version it would be updated to.
+    pub fn new_version(&self) -> String {
+        if self.release.is_empty() {
+            self.version.clone()
+        } else {
+            format!("{}-{}", self.version, self.release)
+        }
+    }
+}
+
+/// What one server of an XCP-ng pool has waiting, or why that couldn't be read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostPackages {
+    pub host: String,
+    pub result: Result<Vec<PackageUpdate>, String>,
+    /// Said plainly when its SSH, switched on to read the beta updates, couldn't be switched off.
+    pub warn: Option<String>,
+}
+
+/// The updater plugin's `check_update` answer: a JSON list of {"name", "version", "release",
+/// "description", "changelog": {"date", "author", "description"} or null, "url", "size",
+/// "license"}; older versions of the plugin wrapped it as {"result": [..]}.
+pub fn parse_package_updates(text: &str) -> Result<Vec<PackageUpdate>, String> {
+    use serde_json::Value;
+    let v: Value = serde_json::from_str(text).map_err(|e| format!("its answer isn't JSON ({})", e))?;
+    let list = match &v {
+        Value::Array(a) => a,
+        Value::Object(o) => match o.get("result") {
+            Some(Value::Array(a)) => a,
+            _ => return Err("its answer isn't a list of packages".into()),
+        },
+        _ => return Err("its answer isn't a list of packages".into()),
+    };
+    let st = |o: &Value, k: &str| -> String {
+        match o.get(k) {
+            Some(Value::String(x)) => x.trim().to_string(),
+            Some(Value::Null) | None => String::new(),
+            Some(x) => x.to_string(),
+        }
+    };
+    let num = |o: Option<&Value>| -> Option<i64> {
+        match o {
+            Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
+            Some(Value::String(x)) => x.trim().parse::<i64>().ok(),
+            _ => None,
+        }
+    };
+    let mut out = vec![];
+    for p in list {
+        if !p.is_object() {
+            continue;
+        }
+        let name = st(p, "name");
+        if name.is_empty() {
+            continue;
+        }
+        let log = p.get("changelog").filter(|c| c.is_object());
+        out.push(PackageUpdate {
+            name,
+            version: st(p, "version"),
+            release: st(p, "release"),
+            summary: st(p, "description"),
+            size: num(p.get("size")).unwrap_or(0).max(0),
+            url: st(p, "url"),
+            license: st(p, "license"),
+            changed: log.and_then(|c| num(c.get("date"))).filter(|t| *t > 0),
+            changed_by: log.map(|c| st(c, "author")).unwrap_or_default(),
+            changed_what: log.map(|c| st(c, "description")).unwrap_or_default(),
+            beta: false,
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
 }
 
 /// A pool's /updates answer: {"hosts": [{"ref", "guidance": {"mandatory": [..], "recommended":
@@ -1567,6 +1632,18 @@ pub fn address_problem(typed: &str, was: &str) -> Option<&'static str> {
 }
 
 impl PoolData {
+    /// Its servers, the coordinator first, then by name.
+    pub fn hosts_master_first(&self) -> Vec<&HostInfo> {
+        let mut hosts: Vec<&HostInfo> = self.hosts.iter().collect();
+        hosts.sort_by_key(|h| (!h.is_master, h.name.to_lowercase()));
+        hosts
+    }
+
+    /// Their references, names and whether each is on, in that order.
+    pub fn hosts_on(&self) -> Vec<(String, String, bool)> {
+        self.hosts_master_first().iter().map(|h| (h.rref.clone(), h.name.clone(), h.is_up())).collect()
+    }
+
     /// How far this computer's clock is ahead of the pool's (seconds), when the pool's is known:
     /// what a snapshot schedule's times move by to show here.
     pub fn schedule_shift(&self) -> Option<i64> {
@@ -1658,41 +1735,6 @@ impl PoolData {
             None => x.stuck(now).map(|_| "Not answering"),
         }
     }
-    /// The pool's license in words (its edition, till when or how soon it runs out) and how it
-    /// stands: running out within 30 days, a trial, or not the same on every server is worth a
-    /// look; run out is wrong. None when its servers have no license to speak of (XCP-ng).
-    pub fn license(&self, now: i64) -> Option<(String, Standing)> {
-        let hosts: Vec<&HostInfo> = self.hosts.iter().filter(|h| !h.edition_name().is_empty()).collect();
-        let main = hosts.iter().find(|h| h.is_master).or(hosts.first())?;
-        // (its product's name is said by its version)
-        let name = main.edition_name().trim_start_matches("XenServer ").to_string();
-        let mixed = hosts.iter().any(|h| h.edition != main.edition);
-        let trial = ["trial", "free"].iter().any(|w| main.edition.to_lowercase().contains(w));
-        // (one that never runs out says so with a date far away)
-        let expiry = hosts.iter().filter_map(|h| h.license_expiry).filter(|t| *t < now + 10 * 365 * 86_400).min();
-        // a grace license (the license server didn't give a full one) is worth a look, however far
-        let grace = hosts.iter().find_map(|h| h.grace());
-        let fine = if trial || mixed || grace.is_some() { Standing::Watch } else { Standing::Good };
-        let name = if mixed { format!("{} (not on every server)", name) } else { name };
-        let name = match grace {
-            Some(g) => format!("{}, on {}", name, g),
-            None => name,
-        };
-        Some(match expiry {
-            Some(t) if t <= now => (format!("{}, ran out on {}", name, fmt_date(t)), Standing::Bad),
-            Some(t) if t - now <= LICENSE_SOON => {
-                let days = (t - now) / 86_400;
-                let when = match days {
-                    0 => "today".to_string(),
-                    1 => "tomorrow".to_string(),
-                    n => format!("in {} days", n),
-                };
-                (format!("{}, runs out {}", name, when), Standing::Watch)
-            }
-            Some(t) => (format!("{}, until {}", name, fmt_date(t)), fine),
-            None => (name, fine),
-        })
-    }
 
     /// Its updates in words and how they stand: security updates waiting is wrong (red); other
     /// updates waiting, or servers to restart for installed ones, are pending (yellow); only every
@@ -1729,7 +1771,7 @@ impl PoolData {
         })
     }
 
-    /// Its servers' versions ("XenServer 8.4.0"), the coordinator's first: more than one while
+    /// Its servers' versions ("XCP-ng 8.3.0"), the coordinator's first: more than one while
     /// it's being upgraded.
     pub fn versions(&self) -> Vec<String> {
         let mut hosts: Vec<&HostInfo> = self.hosts.iter().collect();
@@ -1744,7 +1786,7 @@ impl PoolData {
     }
 
     /// Settings that point to storage that's gone (deleted, forgotten): what each is, and the
-    /// reference. XenServer uses them when moving a VM's disks (its snapshots, its saved memory).
+    /// reference. XCP-ng uses them when moving a VM's disks (its snapshots, its saved memory).
     pub fn gone_storage(&self) -> Vec<(String, String)> {
         let gone = |r: &str| self.sr(r).is_none();
         let mut out = vec![];
@@ -2057,12 +2099,6 @@ pub fn xen_time_text(t: i64) -> String {
     let (y, m, d) = civil_from_days(t.div_euclid(86_400));
     let s = t.rem_euclid(86_400);
     format!("{:04}{:02}{:02}T{:02}:{:02}:{:02}Z", y, m, d, s / 3600, s / 60 % 60, s % 60)
-}
-
-/// A license's subscription date as license_params writes it ("2027.0924"), as a time.
-pub fn parse_css(t: &str) -> Option<i64> {
-    let digits: String = t.trim().chars().filter(|c| c.is_ascii_digit()).collect();
-    (digits.len() == 8).then(|| parse_xen_time(&format!("{}T00:00:00Z", digits))).flatten()
 }
 
 pub fn parse_xen_time(t: &str) -> Option<i64> {
@@ -2507,7 +2543,7 @@ mod iso_tests {
 
     #[test]
     fn nfs_probe_answer_read() {
-        // as XenServer's NFS driver puts it in SR_BACKEND_FAILURE_101's details
+        // as XCP-ng's NFS driver puts it in SR_BACKEND_FAILURE_101's details
         let answer = "<?xml version=\"1.0\" ?>\n<nfs-exports>\n\t<Export>\n\t\t<Target>192.168.1.50</Target>\n\t\t<Path>/srv/xen</Path>\n\t\t<Accesslist>192.168.1.0/24</Accesslist>\n\t</Export>\n\t<Export>\n\t\t<Target>192.168.1.50</Target>\n\t\t<Path>/mnt/isos</Path>\n\t\t<Accesslist>*</Accesslist>\n\t</Export>\n</nfs-exports>";
         assert_eq!(nfs_exports(answer), vec!["/mnt/isos".to_string(), "/srv/xen".to_string()]);
         assert!(nfs_exports("The request is missing the serverpath parameter").is_empty());
@@ -2674,13 +2710,32 @@ mod iso_tests {
         assert!(!p.mem_inside);
         assert_eq!(rrd_end(json), Some(110));
         assert_eq!(rrd_end("<xport><meta><start>1</start><end>1700000600</end></meta></xport>"), Some(1700000600));
-        // a XenServer's: its numbers in quotes, NaN bare
+        // an XCP-ng server's: its numbers in quotes, NaN bare
         let quoted = r#"{"meta":{"start":"100","step":"5","end":"110","rows":"2","columns":"3","legend":["AVERAGE:vm:u1:cpu0","AVERAGE:vm:u1:cpu1","AVERAGE:vm:u2:cpu0"]},
             "data":[{"t":"110","values":["0.5","0.3",NaN]},{"t":"105","values":[0.1,NaN,"0.9"]}]}"#;
         let p = parse_rrd_updates(quoted, "u1");
         assert_eq!(p.times, vec![105, 110]);
         assert!((p.cpu[0] - 0.05).abs() < 1e-9 && (p.cpu[1] - 0.4).abs() < 1e-9);
         assert_eq!(rrd_end(quoted), Some(110));
+    }
+
+    #[test]
+    fn package_updates_read() {
+        let json = r#"[{"name": "xen-hypervisor", "version": "4.17.5", "release": "3.xcpng8.3", "description": "Xen hypervisor", "changelog": {"date": 1767052800, "author": "A <a@b>", "description": "- Fix a thing"}, "url": "https://xen.org", "size": 1048576, "license": "GPLv2"},
+            {"name": "alpha", "version": "1", "release": "", "description": null, "changelog": null, "url": "", "size": "2048", "license": ""},
+            {"version": "no name"}]"#;
+        let p = parse_package_updates(json).unwrap();
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[0].name, "alpha"); // by name
+        assert_eq!((p[0].size, p[0].changed, p[0].new_version().as_str()), (2048, None, "1"));
+        assert_eq!(p[1].new_version(), "4.17.5-3.xcpng8.3");
+        assert_eq!((p[1].size, p[1].changed), (1048576, Some(1767052800)));
+        assert_eq!(p[1].changed_what, "- Fix a thing");
+        // (older plugins wrapped the list)
+        assert_eq!(parse_package_updates(r#"{"result": []}"#).unwrap(), vec![]);
+        assert!(parse_package_updates("[]").unwrap().is_empty());
+        assert!(parse_package_updates("<html>").is_err());
+        assert!(parse_package_updates(r#"{"x": 1}"#).is_err());
     }
 
     #[test]
@@ -2729,29 +2784,6 @@ mod iso_tests {
         assert_eq!(d.update_status(None, now).unwrap().1, Standing::Unknown);
         d.hosts[0].brand = "XCP-ng".into(); // updates otherwise
         assert_eq!(d.update_status(None, now), None);
-    }
-
-    #[test]
-    fn pool_license() {
-        let now = 1_800_000_000;
-        let host = |master: bool, edition: &str, name: &str, expiry: Option<i64>| HostInfo { is_master: master, edition: edition.into(), license_name: name.into(), license_expiry: expiry, ..Default::default() };
-        let pool = |hosts: Vec<HostInfo>| PoolData { hosts, ..Default::default() };
-        let far = now + 400 * 86_400;
-        assert_eq!(pool(vec![host(true, "xenserver-premium", "", Some(far))]).license(now), Some((format!("Premium Edition, until {}", fmt_date(far)), Standing::Good)));
-        assert_eq!(pool(vec![host(true, "xenserver-premium", "XenServer Premium Edition", Some(now + 3 * 86_400))]).license(now).unwrap(), ("Premium Edition, runs out in 3 days".to_string(), Standing::Watch));
-        assert_eq!(pool(vec![host(true, "xenserver-premium", "", Some(now - 10))]).license(now).unwrap().1, Standing::Bad);
-        // never runs out (a date far away); a trial; not the same everywhere
-        assert_eq!(pool(vec![host(true, "xenserver-standard", "", Some(now + 30 * 365 * 86_400))]).license(now), Some(("Standard Edition".to_string(), Standing::Good)));
-        assert_eq!(pool(vec![host(true, "trial", "", None)]).license(now).unwrap().1, Standing::Watch);
-        assert_eq!(pool(vec![host(false, "xenserver-standard", "", None), host(true, "xenserver-premium", "", None)]).license(now), Some(("Premium Edition (not on every server)".to_string(), Standing::Watch)));
-        // XCP-ng: none
-        assert_eq!(pool(vec![host(true, "xcp-ng", "", None)]).license(now), None);
-        // on grace (the license server gave no full license): said, and worth a look however far
-        let graced = |g: &str| HostInfo { license_grace: g.into(), ..host(true, "cloud", "XenServer Premium Edition (cloud-based)", Some(now + 29 * 86_400 + 600)) };
-        assert_eq!(pool(vec![graced("upgrade grace")]).license(now), Some(("Premium Edition (cloud-based), on upgrade grace, runs out in 29 days".to_string(), Standing::Watch)));
-        let far_grace = HostInfo { license_expiry: Some(far), ..graced("regular grace") };
-        assert_eq!(pool(vec![far_grace]).license(now).unwrap().1, Standing::Watch);
-        assert_eq!(pool(vec![graced("no")]).license(now).unwrap().0, "Premium Edition (cloud-based), runs out in 29 days");
     }
 
     #[test]

@@ -5,6 +5,8 @@
 mod alerts;
 mod app;
 mod awake;
+mod beta;
+mod checks;
 mod cloudinit;
 mod conn;
 mod convert;
@@ -16,9 +18,10 @@ mod history;
 mod hosttools;
 mod icons;
 mod ipconf;
-mod license;
 mod reconnect;
 mod isolib;
+#[cfg(target_os = "linux")]
+mod menu_entry;
 mod model;
 mod movevm;
 mod newnet;
@@ -32,8 +35,11 @@ mod secrets;
 mod shown;
 mod single;
 mod ssh;
+mod sshswitch;
 mod theme;
 mod update;
+mod update_pkg;
+mod update_zip;
 mod update_schedule;
 mod upload;
 mod vmss;
@@ -55,6 +61,17 @@ struct Args {
 }
 
 fn main() -> eframe::Result {
+    // started by an update as root (through the password prompt) to install a package: does that and ends
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(code) = update_pkg::root_entry(&args, update::signing_key()) {
+        std::process::exit(code);
+    }
+    // an update of the Windows program leaves its old .exe, which couldn't be deleted while it ran
+    if cfg!(windows) {
+        if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(std::path::Path::to_path_buf)) {
+            update_zip::clean_up(&dir);
+        }
+    }
     // asked by ssh for a password (see ssh.rs): say it, and end
     if std::env::var_os(ssh::ASKPASS).is_some() {
         if let Ok(p) = std::env::var(ssh::ASKPASS_SECRET) {
@@ -65,14 +82,14 @@ fn main() -> eframe::Result {
     // --screenshot <file.png>: start with the demo server, draw about 120 frames, save the window, exit.
     // --show home|welcome|objects|networks|storage|isos|search|logs|vm|console|add-server|confirm|about|iso|
     // iso-advanced|iso-error|iso-disconnect|iso-describe|iso-upload|
-    // iso-upload-choose|iso-upload-web|iso-upload-done|iso-delete|new-vm|new-vm-advanced|new-vm-custom|new-vm-no-start|new-vm-created|new-vm-offline|vm-delete|host-console|vm-busy|settings|update|update-progress|host-shutdown|host-restart|pool|pool-details|pool-updates|pool-updating|pool-update-stopped|pool-update-schedule|pool-update-scheduled|pool-update-missed|pool-upgrade|pool-upgrade-checked|pool-upgrade-blocked|pool-upgrading|pool-upgrade-by-hand|move-vm|move-vm-off|move-vm-local|migrate-vms|migrate-vms-ticked|migrate-vms-local|sr-shared|host-details|iso-library|vm-storage|activities-moving|close-asked|new-template|networks-sorted|delete-network|host-slow-restart|new-network|new-network-error|new-storage|new-storage-inside|new-storage-error|
+    // iso-upload-choose|iso-upload-web|iso-upload-done|iso-delete|new-vm|new-vm-advanced|new-vm-custom|new-vm-no-start|new-vm-created|new-vm-offline|vm-delete|host-console|vm-busy|settings|update|update-progress|update-installing|update-package|update-windows|update-source|update-unwritable|update-failed|host-shutdown|host-restart|pool|pool-details|pool-updates|pool-updating|pool-update-stopped|pool-update-schedule|pool-update-scheduled|pool-update-missed|pool-upgrade|pool-upgrade-checked|pool-upgrade-blocked|pool-upgrading|pool-upgrade-by-hand|move-vm|move-vm-off|move-vm-local|migrate-vms|migrate-vms-ticked|migrate-vms-local|sr-shared|host-details|iso-library|vm-storage|activities-moving|close-asked|new-template|networks-sorted|delete-network|host-slow-restart|new-network|new-network-error|new-storage|new-storage-inside|new-storage-error|
     // sr-unmounted|sr-detached|sr-auto-repair|sr-repair-failed|sr-stuck|sr-reconnect|sr-reconnect-address|sr-reconnect-steps|sr-reconnecting|sr-reconnected|sr-reconnect-held|host-down|snapshots|snapshots-picked|snapshots-failed|snapshots-unscheduled|snapshot-take|
     // snapshots-several|snapshots-delete-several|snapshots-export-several|snapshots-exporting|snapshots-deleted|
     // snapshot-revert|snapshot-delete|snapshot-taken|templates|template|new-vm-template|make-template|
     // make-template-snapshot|make-template-convert|template-converted|template-tip|copy-template|instant-vm|copy-vm|copy-vm-thin|template-made|vm-off|vm-edited|vm-bios|vm-rename|host|host-off|host-waking|
     // host-maintenance|host-in-maintenance|host-exit-maintenance|vm-performance|host-performance|host-performance-card|host-performance-cards|alerts|alerts-all|alerts-dismissed|alert-rules|
     // export|export-off|exporting|new-vm-import|importing|snapshots-page|snapshots-ticked|schedules|schedule-edit|schedule-new|
-    // schedule-pick|take-snapshots|details|details-search|change-ip|new-vm-snapshot|new-vm-copying|new-vm-cloud-init|new-vm-user-data|vm-usb|vm-usb-add|vm-whole-disk|whole-disk-add|whole-disk-look|whole-disk-give|whole-disk-delete|backup|restore|toolstack|renew-cert|status-report|root-password|pool-actions|vm-actions|host-actions|sr-alert-rules|helper|advisor|activities|log-detail|license|license-details|license-change|license-renewed|license-changed|cert-changed picks what the screenshot shows (default: a VM's
+    // schedule-pick|take-snapshots|details|details-search|change-ip|new-vm-snapshot|new-vm-copying|new-vm-cloud-init|new-vm-user-data|vm-usb|vm-usb-add|vm-whole-disk|whole-disk-add|whole-disk-look|whole-disk-give|whole-disk-delete|backup|restore|toolstack|renew-cert|status-report|root-password|pool-actions|vm-actions|host-actions|sr-alert-rules|helper|advisor|activities|log-detail|cert-changed picks what the screenshot shows (default: a VM's
     // General tab; welcome is Home with no server; storage, search, logs, console and isos show that
     // tab; iso-describe an ISO's description being typed; iso-upload a demo upload under way, -done its
     // finished card; iso-upload-choose and -web the Upload dialog's two steps; sr-unmounted the ISO
@@ -141,14 +158,25 @@ fn main() -> eframe::Result {
         return Ok(());
     }
 
+    // (before the window opens: Wayland desktops take its icon from the entry)
+    #[cfg(target_os = "linux")]
+    if shot.is_none() {
+        menu_entry::keep();
+    }
+
     conn::VIEW_ONLY.store(shot.is_none() && app::saved_view_only(), std::sync::atomic::Ordering::Relaxed);
 
+    // (a screenshot never reads the saved size: it has its own)
+    let opening = if shot.is_some() { [1180.0, 740.0] } else { app::opening_size() };
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1180.0, 740.0])
-        .with_min_inner_size([760.0, 480.0])
+        .with_inner_size(opening)
+        .with_min_inner_size([app::WINDOW_LEAST.0, app::WINDOW_LEAST.1])
         .with_title("xcp-manager")
         // Wayland app id / X11 class: matches packaging/xcp-manager.desktop (Hyprland, GNOME, KDE)
-        .with_app_id("xcp-manager");
+        .with_app_id("xcp-manager")
+        // the window's and taskbar's icon (packaging/xcp-manager.svg at 256 px): without one,
+        // eframe shows its own "e"
+        .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../packaging/xcp-manager.png")).expect("the app's icon"));
     if shot.is_some() {
         // never take focus during a check; on Windows also sit behind other windows (it still draws there).
         // A fixed size, so tiling window managers float it and every screenshot comes out the same.

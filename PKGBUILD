@@ -8,15 +8,15 @@
 # Remove it again with:  sudo pacman -R xcp-manager
 
 pkgname=xcp-manager
-pkgver=1.33.0
+pkgver=0.1.0
 pkgrel=1
-pkgdesc="Simple desktop console for XenServer / XCP-ng pools: browse servers and VMs, use their consoles, start, shut down, reboot, suspend"
+pkgdesc="Simple desktop console for XCP-ng pools: browse servers and VMs, use their consoles, start, shut down, reboot, suspend"
 arch=('x86_64' 'aarch64')
 url="https://github.com/acebmxer/xcp-manager"
 license=('MIT' 'OFL-1.1')
 depends=(
   'gcc-libs' 'glibc' 'openssl'
-  'libxkbcommon' 'wayland' 'libx11' 'libxcursor' 'libxrandr' 'libxi'
+  'libxkbcommon' 'libxkbcommon-x11' 'wayland' 'libx11' 'libxcursor' 'libxrandr' 'libxi'
   'vulkan-icd-loader' 'mesa'
   'hicolor-icon-theme'
 )

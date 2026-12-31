@@ -79,8 +79,6 @@ pub(super) struct AlertRow {
     /// A server's certificate running out: which server, and whether it's the one for the pool
     /// (Renew makes a new one).
     pub renew: Option<(String, bool)>,
-    /// It's about the pool's license: the License dialog looks into it.
-    pub license: bool,
 }
 
 /// The Alerts page: everything or only what needs attention, which pool (None: all), what's
@@ -268,8 +266,7 @@ impl App {
             let sid = key.split(':').nth(1).and_then(|x| x.parse().ok()).unwrap_or(0);
             let pool = self.server(sid).map(|s| s.name()).unwrap_or_default();
             let time = self.app_alerts_since.get(&text).copied().unwrap_or_else(unix_now);
-            let license = text.contains("'s license ");
-            out.push(AlertRow { key: format!("app:{}", text), sid, sev: Severity::Warning, title: text, detail, body: String::new(), raw: String::new(), source: Source::App, node: Some(key), obj: String::new(), pool, time, dismiss: None, perf: false, renew: None, license });
+            out.push(AlertRow { key: format!("app:{}", text), sid, sev: Severity::Warning, title: text, detail, body: String::new(), raw: String::new(), source: Source::App, node: Some(key), obj: String::new(), pool, time, dismiss: None, perf: false, renew: None });
         }
         for s in &self.servers {
             let (Some(d), Some(c)) = (&s.data, self.messages.get(&s.id)) else { continue };
@@ -320,7 +317,6 @@ impl App {
                     dismiss: Some(m.rref.clone()),
                     perf,
                     renew,
-                    license: crate::license::about_license(m),
                 });
             }
         }
@@ -458,7 +454,7 @@ impl App {
                         ui.add_space(18.0);
                         ui.label(egui::RichText::new(day.to_uppercase()).size(11.0).color(pal.ink_faint));
                         ui.add_space(8.0);
-                        egui::Frame::none().fill(pal.surface).stroke(Stroke::new(1.0_f32, pal.border.gamma_multiply(0.7))).rounding(Rounding::same(12.0)).show(ui, |ui| {
+                        egui::Frame::new().fill(pal.surface).corner_radius(CornerRadius::from(12.0)).line(Stroke::new(1.0_f32, pal.border.gamma_multiply(0.7))).show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.spacing_mut().item_spacing.y = 0.0;
                             for (i, r) in list.iter().enumerate() {
@@ -599,7 +595,7 @@ fn alert_row(ui: &mut Ui, pal: &Pal, r: &AlertRow, open: bool, first: bool, pool
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     if open || resp.hovered() {
-        p.rect_filled(rect.shrink2(vec2(4.0, 2.0)), Rounding::same(8.0), if open { pal.hover.gamma_multiply(0.6) } else { pal.hover });
+        p.rect_filled(rect.shrink2(vec2(4.0, 2.0)), CornerRadius::from(8.0), if open { pal.hover.gamma_multiply(0.6) } else { pal.hover });
     }
     if !first {
         p.line_segment([pos2(rect.min.x + 50.0, rect.min.y), pos2(rect.max.x, rect.min.y)], Stroke::new(1.0_f32, pal.border.gamma_multiply(0.6)));
@@ -626,7 +622,7 @@ fn alert_row(ui: &mut Ui, pal: &Pal, r: &AlertRow, open: bool, first: bool, pool
     }
     let tag = p.layout_no_wrap(r.source.label().to_string(), FontId::proportional(11.0), if r.source == Source::App { pal.link } else { pal.ink_soft });
     let tr = Rect::from_min_size(pos2(x, meta_y - 1.0), tag.size() + vec2(12.0, 3.0));
-    p.rect_stroke(tr, Rounding::same(5.0), Stroke::new(1.0_f32, pal.border));
+    p.rect_stroke(tr, CornerRadius::from(5.0), Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
     p.galley(tr.min + vec2(6.0, 1.5), tag, pal.ink_soft);
     // when, and the X
     let tw = time.size().x;
@@ -636,7 +632,7 @@ fn alert_row(ui: &mut Ui, pal: &Pal, r: &AlertRow, open: bool, first: bool, pool
         let xr = Rect::from_min_size(pos2(rect.max.x - 16.0 - 30.0, top - 5.0), vec2(30.0, 28.0));
         let xresp = ui.interact(xr, ui.id().with(("dismiss", &r.key)), Sense::click()).on_hover_text("Dismiss");
         if xresp.hovered() {
-            p.rect_filled(xr, Rounding::same(6.0), pal.border);
+            p.rect_filled(xr, CornerRadius::from(6.0), pal.border);
         }
         paint_glyph(&p, Rect::from_center_size(xr.center(), vec2(14.0, 14.0)), "close", if xresp.hovered() { pal.ink } else { pal.ink_soft });
         x_clicked = xresp.clicked();
@@ -652,7 +648,7 @@ fn opened(ui: &mut Ui, pal: &Pal, r: &AlertRow, out: &mut Vec<Intent>) {
         ui.vertical(|ui| {
             ui.set_width(ui.available_width() - 16.0);
             ui.spacing_mut().item_spacing.y = 4.0;
-            egui::Frame::none().fill(pal.window).stroke(Stroke::new(1.0_f32, pal.border.gamma_multiply(0.7))).rounding(Rounding::same(8.0)).inner_margin(egui::Margin::symmetric(12.0, 10.0)).show(ui, |ui| {
+            egui::Frame::new().fill(pal.window).corner_radius(CornerRadius::from(8.0)).inner_margin(egui::Margin::from(egui::vec2(12.0, 10.0))).line(Stroke::new(1.0_f32, pal.border.gamma_multiply(0.7))).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let mut said = false;
                 for t in [&r.detail, &r.body] {
@@ -676,9 +672,6 @@ fn opened(ui: &mut Ui, pal: &Pal, r: &AlertRow, out: &mut Vec<Intent>) {
                     if link(ui, "Renew it  ›") {
                         out.push(Intent::AskRenewCert(r.sid, h.clone(), *internal, r.dismiss.clone()));
                     }
-                }
-                if r.license && link(ui, "Look into the license  ›") {
-                    out.push(Intent::License(Some(r.sid)));
                 }
                 if r.perf {
                     if let Some(n) = &r.node {
@@ -716,15 +709,15 @@ pub(super) fn alert_strip(ui: &mut Ui, pal: &Pal, rows: &[AlertRow], out: &mut V
     } else {
         (Color32::from_rgb(255, 247, 222), Color32::from_rgb(236, 200, 128), Color32::from_rgb(120, 92, 40))
     };
-    egui::Frame::none().fill(fill).stroke(Stroke::new(1.0_f32, edge)).rounding(Rounding::same(12.0)).inner_margin(egui::Margin::symmetric(14.0, 4.0)).show(ui, |ui| {
+    egui::Frame::new().fill(fill).corner_radius(CornerRadius::from(12.0)).inner_margin(egui::Margin::from(egui::vec2(14.0, 4.0))).line(Stroke::new(1.0_f32, edge)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 0.0;
         for (i, r) in rows.iter().take(3).enumerate() {
             let w = ui.available_width();
             let p = ui.painter().clone();
             let when = p.layout_no_wrap(fmt_when(r.time, unix_now(), local_offset(r.time)), FontId::proportional(12.5), soft);
-            let linked = r.perf || r.renew.is_some() || r.license;
-            let link = if r.renew.is_some() { "Renew  ›" } else if r.license { "Look into it  ›" } else if r.perf { "See it  ›" } else { "" };
+            let linked = r.perf || r.renew.is_some();
+            let link = if r.renew.is_some() { "Renew  ›" } else if r.perf { "See it  ›" } else { "" };
             let link_g = p.layout_no_wrap(link.to_string(), FontId::proportional(13.0), pal.link);
             let right = when.size().x + 14.0 + if linked { link_g.size().x + 14.0 } else { 0.0 } + 34.0;
             let mut job = egui::text::LayoutJob::default();
@@ -747,7 +740,7 @@ pub(super) fn alert_strip(ui: &mut Ui, pal: &Pal, rows: &[AlertRow], out: &mut V
                 let xr = Rect::from_center_size(pos2(x + 14.0, cy), vec2(26.0, 26.0));
                 let xresp = ui.interact(xr, ui.id().with(("strip-dismiss", &r.key)), Sense::click()).on_hover_text("Dismiss");
                 if xresp.hovered() {
-                    p.rect_filled(xr, Rounding::same(6.0), edge.gamma_multiply(0.5));
+                    p.rect_filled(xr, CornerRadius::from(6.0), edge.gamma_multiply(0.5));
                 }
                 paint_glyph(&p, Rect::from_center_size(xr.center(), vec2(13.0, 13.0)), "close", soft);
                 if xresp.clicked() {
@@ -762,7 +755,6 @@ pub(super) fn alert_strip(ui: &mut Ui, pal: &Pal, rows: &[AlertRow], out: &mut V
                 if lresp.clicked() {
                     match &r.renew {
                         Some((h, internal)) => out.push(Intent::AskRenewCert(r.sid, h.clone(), *internal, r.dismiss.clone())),
-                        None if r.license => out.push(Intent::License(Some(r.sid))),
                         None => out.push(Intent::Tab(Tab::Performance)),
                     }
                 }
@@ -840,7 +832,7 @@ pub(super) fn rules_window(ctx: &egui::Context, pal: &Pal, d: &mut RulesDialog) 
                 if d.app_watches {
                     ui.add_space(8.0);
                     let text = "This kind of storage doesn't tell the pool how full it is, so the pool can't raise this alert itself, nor email it. This app checks it instead while it's open, and shows it in Alerts.";
-                    egui::Frame::none().fill(pal.orange.gamma_multiply(if pal.dark { 0.16 } else { 0.10 })).rounding(Rounding::same(8.0)).inner_margin(egui::Margin::symmetric(12.0, 9.0)).show(ui, |ui| {
+                    egui::Frame::new().fill(pal.orange.gamma_multiply(if pal.dark { 0.16 } else { 0.10 })).corner_radius(CornerRadius::from(8.0)).inner_margin(egui::Margin::from(egui::vec2(12.0, 9.0))).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.add(egui::Label::new(egui::RichText::new(text).size(12.5).color(pal.ink)).wrap());
                     });

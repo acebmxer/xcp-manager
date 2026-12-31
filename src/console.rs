@@ -1,6 +1,6 @@
 //! The Console tab: a VM's screen, keyboard and mouse.
 //!
-//! XenServer / XCP-ng serve each running VM's screen as VNC (the RFB protocol), reached through an
+//! XCP-ng serves each running VM's screen as VNC (the RFB protocol), reached through an
 //! HTTP CONNECT tunnel on the server's HTTPS port, as the original console does (conn.rs opens the
 //! tunnel). This module is a small RFB 3.3 to 3.8 client: it draws the screen into a picture the
 //! window shows, and sends keys and mouse moves back. Keys go as PC scancodes when the server takes
@@ -8,21 +8,21 @@
 //! keyboard; otherwise as X11 keysyms. The demo server's VMs show a pretend text console instead.
 //!
 //! The clipboard: text a console puts on its clipboard (RFB ServerCutText: a server's text console
-//! when text is selected with the mouse, a Windows VM with XenServer VM Tools when something is
+//! when text is selected with the mouse, a Windows VM with guest tools when something is
 //! copied there) comes onto this computer's, only within seconds of a key or a click on the
 //! console (a VM can't fill this computer's clipboard while you're elsewhere), without control
 //! characters, and up to 1 MB. This computer's never goes to the VM by a key: Ctrl+V
 //! and Ctrl+Shift+V reach the VM as keys (the first time, a note says where to paste ours). It goes
 //! only when asked, from the Actions menu: "Type the clipboard" types it, a key for each character;
-//! on a Windows VM with VM Tools, "Paste the clipboard" gives it to them (ClientCutText, which
-//! XenServer's QEMU hands its VM Tools) and presses Ctrl+V. Older VM Tools, and the login screen,
+//! on a Windows VM with guest tools, "Paste the clipboard" gives it to them (ClientCutText, which
+//! XCP-ng's QEMU hands its guest tools) and presses Ctrl+V. Older guest tools, and the login screen,
 //! don't take it, and nothing tells: a note says to type it then.
 
 use crate::app::{dialog_button, Look};
 use crate::conn::{Connection, ConsoleStream};
 use crate::scrollback::Scrollback;
 use crate::theme::Pal;
-use eframe::egui::{self, pos2, vec2, Align2, Color32, Event, FontId, Key, Modifiers, Rect, Rounding, Sense, Stroke, Ui};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, Event, FontId, Key, Modifiers, Rect, CornerRadius, Sense, Stroke, Ui};
 use std::io::{ErrorKind, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -176,7 +176,7 @@ enum Input {
     StopTyping,
 }
 
-/// Keys waiting to be sent, one at a time, so the VM takes every one. XenServer's QEMU passes a key
+/// Keys waiting to be sent, one at a time, so the VM takes every one. XCP-ng's QEMU passes a key
 /// on to the VM every 10 ms and drops what comes once about 340 are waiting: a clipboard typed any
 /// faster loses keys part way, a Shift let go among them, and the rest comes out scrambled.
 #[derive(Default)]
@@ -1754,7 +1754,7 @@ pub struct ConsoleView {
     pub share_clipboard: bool,
     /// The mouse wheel's turn not sent yet (a part of a step).
     wheel: f32,
-    /// A Windows VM with XenServer VM Tools (the app's): they take this computer's clipboard,
+    /// A Windows VM with guest tools (the app's): they take this computer's clipboard,
     /// for Paste the clipboard.
     pub vm_tools: bool,
     /// The clipboard asked of the window (it comes as a Paste event a frame later), what for, and
@@ -1831,7 +1831,7 @@ impl ConsoleView {
             was_connected: false,
             last_pass: 0,
             wake_pending: true,
-            host: os.starts_with("XenServer "), // what the app passes for a server's console
+            host: os.starts_with("XCP-ng "), // what the app passes for a server's console
             share_clipboard: true,
             wheel: 0.0,
             vm_tools: false,
@@ -1847,7 +1847,7 @@ impl ConsoleView {
             rel_buttons: 0,
             ctrl_alt: false,
             usb_tablet: true,
-            text_history: !os.starts_with("XenServer ") && !os.to_lowercase().contains("windows"),
+            text_history: !os.starts_with("XCP-ng ") && !os.to_lowercase().contains("windows"),
             back: 0,
             back_rest: 0.0,
             back_tex: None,
@@ -1918,7 +1918,7 @@ impl ConsoleView {
 
         let area = ui.available_rect_before_wrap();
         let area = Rect::from_min_max(area.min, pos2(area.max.x, area.max.y - 10.0));
-        ui.painter().rect_filled(area, Rounding::same(4.0), SCREEN_BG);
+        ui.painter().rect_filled(area, CornerRadius::from(4.0), SCREEN_BG);
 
         if let Some(demo) = self.demo.as_mut() {
             Self::demo_screen(ui, self.id, area, demo, focused, allow_keyboard);
@@ -1934,7 +1934,7 @@ impl ConsoleView {
             }
             Status::Failed(msg) if self.retry_at.is_none() => {
                 let msg = msg.clone();
-                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(area.shrink(24.0)), |ui| {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(area.shrink(24.0)), |ui| {
                     ui.vertical_centered(|ui| {
                         ui.add_space((area.height() / 2.0 - 60.0).max(0.0));
                         ui.label(egui::RichText::new("Couldn't show the console").size(16.0).color(Color32::from_gray(225)));
@@ -1968,7 +1968,7 @@ impl ConsoleView {
         ui.allocate_rect(area, Sense::hover());
         self.input(ui, &resp, img, s, focused, allow_keyboard);
         if focused {
-            ui.painter().rect_stroke(area, Rounding::same(4.0), Stroke::new(1.5_f32, pal.accent));
+            ui.painter().rect_stroke(area, CornerRadius::from(4.0), Stroke::new(1.5_f32, pal.accent), egui::StrokeKind::Middle);
         }
         self.overlays(ui, pal, area, &status);
     }
@@ -1979,7 +1979,7 @@ impl ConsoleView {
         let pill = |ui: &mut Ui, text: &str, y: f32| {
             let g = ui.painter().layout(text.into(), FontId::proportional(13.0), Color32::from_gray(235), area.width() - 60.0);
             let r = Rect::from_center_size(pos2(area.center().x, y), g.size() + vec2(24.0, 12.0));
-            ui.painter().rect_filled(r, Rounding::same(6.0), Color32::from_black_alpha(200));
+            ui.painter().rect_filled(r, CornerRadius::from(6.0), Color32::from_black_alpha(200));
             ui.painter().galley(r.min + vec2(12.0, 6.0), g, Color32::from_gray(235));
         };
         if matches!(status, Status::Failed(_)) && self.retry_at.is_some() {
@@ -1996,10 +1996,10 @@ impl ConsoleView {
         }
         if let Some((_, _, line)) = self.hist.filter(|_| self.back > 0) {
             let r = Rect::from_center_size(pos2(area.center().x, area.max.y - 34.0), vec2(440.0_f32.min(area.width() - 20.0), 40.0));
-            ui.painter().rect_filled(r, Rounding::same(8.0), Color32::from_black_alpha(215));
+            ui.painter().rect_filled(r, CornerRadius::from(8.0), Color32::from_black_alpha(215));
             let lines = self.back.div_ceil(line.max(1));
             let mut live = false;
-            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(r.shrink2(vec2(12.0, 6.0))), |ui| {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(r.shrink2(vec2(12.0, 6.0))), |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.label(egui::RichText::new(format!("Showing earlier lines · {} up", lines)).color(Color32::from_gray(235)));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2015,9 +2015,9 @@ impl ConsoleView {
         let typing = typing.or_else(|| std::env::var("SVM_SHOT_TYPING").ok().map(|_| (312, 1480))); // for --screenshot
         if let Some((done, total)) = typing {
             let r = Rect::from_center_size(pos2(area.center().x, area.max.y - 34.0), vec2(330.0_f32.min(area.width() - 20.0), 40.0));
-            ui.painter().rect_filled(r, Rounding::same(8.0), Color32::from_black_alpha(215));
+            ui.painter().rect_filled(r, CornerRadius::from(8.0), Color32::from_black_alpha(215));
             let mut stop = false;
-            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(r.shrink2(vec2(12.0, 6.0))), |ui| {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(r.shrink2(vec2(12.0, 6.0))), |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.label(egui::RichText::new(format!("Typing the clipboard… {} of {}", done, total)).color(Color32::from_gray(235)));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2098,8 +2098,8 @@ impl ConsoleView {
         let tip = "This VM's mouse is still a PS/2 mouse: it takes moves, not where the pointer is, so its pointer would drift from yours. The screen holds your mouse instead while you use it there. The app gives every VM a USB tablet, which follows your pointer exactly: it comes at the VM's next restart, and then the mouse is never held.";
         let w = (ui.painter().layout_no_wrap(text.into(), FontId::proportional(13.0), Color32::WHITE).size().x + 28.0).min(area.width() - 12.0);
         let r = Rect::from_center_size(pos2(area.center().x, area.min.y + 34.0), vec2(w, 40.0));
-        ui.painter().rect_filled(r, Rounding::same(8.0), Color32::from_black_alpha(215));
-        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(r.shrink2(vec2(12.0, 6.0))).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+        ui.painter().rect_filled(r, CornerRadius::from(8.0), Color32::from_black_alpha(215));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(r.shrink2(vec2(12.0, 6.0))).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
             ui.add(egui::Label::new(egui::RichText::new(text).size(13.0).color(Color32::from_gray(235))).truncate()).on_hover_text(tip);
         });
     }
@@ -2246,7 +2246,7 @@ impl ConsoleView {
         for (label, keys) in KEY_MENU {
             if ui.button(label).clicked() {
                 combo = Some(keys.to_vec());
-                ui.close_menu();
+                crate::app::close_menu(ui);
             }
         }
         ui.separator();
@@ -2254,7 +2254,7 @@ impl ConsoleView {
             for n in 1..=12 {
                 if ui.button(format!("Ctrl+Alt+F{}", n)).clicked() {
                     combo = Some(vec![CTRL, ALT, function_key(n)]);
-                    ui.close_menu();
+                    crate::app::close_menu(ui);
                 }
             }
         });
@@ -2347,7 +2347,7 @@ impl ConsoleView {
         let top = img.min.y + img.height() * (kept - self.back) as f32 / total;
         let len = (img.height() * h / total).max(18.0);
         let r = Rect::from_min_size(pos2(img.max.x - 6.0, top.min(img.max.y - len)), vec2(4.0, len));
-        ui.painter().rect_filled(r, Rounding::same(2.0), Color32::from_white_alpha(70));
+        ui.painter().rect_filled(r, CornerRadius::from(2.0), Color32::from_white_alpha(70));
     }
 
     fn send_key(&self, down: bool, keysym: u32, scancode: u32) {

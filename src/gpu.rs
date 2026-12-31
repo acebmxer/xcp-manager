@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 /// The window's context, so a callback from the renderer can ask for the next frame.
 static CTX: OnceLock<egui::Context> = OnceLock::new();
 /// The GPU's queue, to hand over a frame's copies when the frame couldn't be drawn.
-static QUEUE: OnceLock<Arc<wgpu::Queue>> = OnceLock::new();
+static QUEUE: OnceLock<wgpu::Queue> = OnceLock::new();
 /// The GPU device was lost: the app should start again.
 static DEVICE_LOST: AtomicBool = AtomicBool::new(false);
 /// Surface errors in a row (none for `ROW_ENDS` ends a row), to quiet the warnings and slow down
@@ -71,7 +71,8 @@ fn on_surface_error(err: wgpu::SurfaceError) -> SurfaceErrorAction {
     }
     match err {
         wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated | wgpu::SurfaceError::OutOfMemory => SurfaceErrorAction::RecreateSurface,
-        wgpu::SurfaceError::Timeout => SurfaceErrorAction::SkipFrame,
+        // (Other: something wgpu doesn't name; tried again like a timeout)
+        wgpu::SurfaceError::Timeout | wgpu::SurfaceError::Other => SurfaceErrorAction::SkipFrame,
     }
 }
 
@@ -105,7 +106,7 @@ pub fn watch(cc: &eframe::CreationContext<'_>) {
     let ctx = cc.egui_ctx.clone();
     rs.device.set_device_lost_callback(move |reason, msg| {
         // dropping or replacing the device at exit calls it too: those aren't a loss
-        if matches!(reason, wgpu::DeviceLostReason::Unknown | wgpu::DeviceLostReason::DeviceInvalid) {
+        if matches!(reason, wgpu::DeviceLostReason::Unknown) {
             eprintln!("The GPU device was lost ({:?}: {}); starting again", reason, msg);
             DEVICE_LOST.store(true, Ordering::Relaxed);
             ctx.request_repaint();
@@ -200,7 +201,7 @@ mod tests {
     fn a_dropped_picture_outlives_its_frame() {
         let ctx = egui::Context::default();
         let there = |id| ctx.tex_manager().read().meta(id).is_some();
-        let p = Picture::from(ctx.load_texture("console", egui::ColorImage::new([2, 2], egui::Color32::BLACK), Default::default()));
+        let p = Picture::from(ctx.load_texture("console", egui::ColorImage::filled([2, 2], egui::Color32::BLACK), Default::default()));
         let id = p.id();
         drop(p);
         assert!(there(id));
@@ -213,6 +214,6 @@ mod tests {
         let ours = wgpu_options();
         let theirs = WgpuConfiguration::default();
         assert_eq!(ours.present_mode, theirs.present_mode);
-        assert_eq!(ours.supported_backends, theirs.supported_backends);
+        assert_eq!(ours.desired_maximum_frame_latency, theirs.desired_maximum_frame_latency);
     }
 }

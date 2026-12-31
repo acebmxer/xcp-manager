@@ -7,6 +7,29 @@
 - The app's "Update it" button installs the newest signed release on the VM. Install this version
   by hand once; the button works from then on.
 - Its releases are now attached to xcp-manager's releases.
+- "Update it" takes beta releases when "Include beta versions" is ticked in the app's Settings,
+  Updates, and full releases only when it isn't. `sudo svm-helper update --betas` does the same
+  by hand. The signature is checked as before.
+  This is version 0.3.1, so a helper already at 0.3.0 is offered it.
+
+### Changed
+
+- Named as the original is: `svm-helper` in place of `svm-vmhelper`. That is the command, the
+  service, its user, `/etc/svm-helper`, `/opt/svm-helper`, `/var/lib/svm-helper`, the release
+  files (`svm-helper.tar.gz`) and its signer name. A helper installed as `svm-vmhelper` (0.2.0
+  or older) moves over by itself when setup runs or when it updates: its answers, the pool's
+  password, Claude's sign-in, pinned certificates and state come along, and the old helper is
+  removed once the new one runs. If it can't, the old one keeps working. Setup refuses to
+  install over the original Simple VM Manager's own helper. Releases also carry
+  `svm-vmhelper.tar.gz`, signed with the same key, so the older helpers can update into this one.
+- Signing in with a Claude subscription is done in the terminal: setup shows Claude's link, and the
+  code Claude gives is pasted back there. The QR code and the page the VM served are gone (#6).
+
+### Removed
+
+- Copying disks from VMware and Proxmox servers for xcp-manager's conversions, and the
+  `svm-helper approve` command that went with it. The app no longer asks for it. Servers a
+  0.2.0 helper had approved are forgotten when it moves over.
 
 ## [0.1.1] - 2026-12-28
 

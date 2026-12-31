@@ -147,7 +147,7 @@ impl App {
         };
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let filter = ("XenServer backup (.xbk)", &["xbk", "XBK"][..]);
+            let filter = ("XCP-ng backup (.xbk)", &["xbk", "XBK"][..]);
             let path = match pick {
                 Pick::Save(dir, name) => pollster::block_on(rfd::AsyncFileDialog::new().set_title("Back up to").add_filter(filter.0, filter.1).set_directory(dir).set_file_name(name).save_file()),
                 Pick::Open(dir) => pollster::block_on(rfd::AsyncFileDialog::new().set_title("The backup to restore").add_filter(filter.0, filter.1).add_filter("Any file", &["*"]).set_directory(dir).pick_file()),
@@ -322,7 +322,7 @@ impl App {
                     }
                     ToolThen::Restored(name) => {
                         if matches!(self.dialog, Dialog::None) {
-                            let text = format!("The backup is on the backup partition of '{}'. To finish:\n\n1. Start {} from the XenServer installer (a USB stick or its ISO, the same version).\n2. Choose to restore from the backup when it offers to.\n3. Once it starts again, it's as it was when backed up.", name, name);
+                            let text = format!("The backup is on the backup partition of '{}'. To finish:\n\n1. Start {} from the XCP-ng installer (a USB stick or its ISO, the same version).\n2. Choose to restore from the backup when it offers to.\n3. Once it starts again, it's as it was when backed up.", name, name);
                             self.dialog = Dialog::Message { title: "Restore From Backup".into(), text };
                         }
                     }
@@ -388,7 +388,7 @@ pub(super) fn tool_entries(ui: &mut Ui, pal: &Pal, entries: Vec<Entry>, out: &mu
     for (glyph, label, intent, ok, why) in entries {
         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), if ok { Sense::click() } else { Sense::hover() });
         if ok && resp.hovered() {
-            ui.painter().rect_filled(r, Rounding::same(5.0), pal.hover);
+            ui.painter().rect_filled(r, CornerRadius::from(5.0), pal.hover);
         }
         let ink = if ok { pal.ink } else { pal.ink_faint };
         paint_glyph(ui.painter(), Rect::from_min_size(r.min + vec2(7.0, 7.0), vec2(16.0, 16.0)), glyph, if ok { pal.accent } else { pal.ink_faint });
@@ -396,7 +396,7 @@ pub(super) fn tool_entries(ui: &mut Ui, pal: &Pal, entries: Vec<Entry>, out: &mu
         let resp = if ok { resp } else { resp.on_hover_text(why) };
         if ok && resp.clicked() {
             out.push(intent);
-            ui.close_menu();
+            crate::app::close_menu(ui);
         }
     }
 }
@@ -422,7 +422,7 @@ pub(super) fn menu_row(ui: &mut Ui, pal: &Pal, icon: Icon, label: &str, shortcut
 pub(super) fn action_row(ui: &mut Ui, pal: &Pal, icon: Icon, label: &str, shortcut: &str, ok: bool, why: &str) -> bool {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), if ok { Sense::click() } else { Sense::hover() });
     if ok && resp.hovered() {
-        ui.painter().rect_filled(r, Rounding::same(5.0), pal.hover);
+        ui.painter().rect_filled(r, CornerRadius::from(5.0), pal.hover);
     }
     match icon {
         Icon::Tool(op) => paint_tool(ui.painter(), Rect::from_min_size(r.min + vec2(4.0, 5.0), vec2(20.0, 20.0)), op, ok, pal),
@@ -435,7 +435,7 @@ pub(super) fn action_row(ui: &mut Ui, pal: &Pal, icon: Icon, label: &str, shortc
     let resp = if ok || why.is_empty() { resp } else { resp.on_hover_text(why) };
     let clicked = ok && resp.clicked();
     if clicked {
-        ui.close_menu();
+        crate::app::close_menu(ui);
     }
     clicked
 }
@@ -451,7 +451,7 @@ pub(super) fn submenu_row(ui: &mut Ui, pal: &Pal, glyph: &str, label: &str, ok: 
         for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
             w.bg_stroke = Stroke::NONE;
             w.expansion = 0.0;
-            w.rounding = Rounding::same(5.0);
+            w.corner_radius = CornerRadius::from(5.0);
             w.fg_stroke.color = pal.ink;
             w.weak_bg_fill = pal.hover;
         }
@@ -477,7 +477,7 @@ pub(super) fn red_entry(ui: &mut Ui, pal: &Pal, glyph: &str, label: &str, intent
 pub(super) fn red_entry_if(ui: &mut Ui, pal: &Pal, glyph: &str, label: &str, intent: Intent, ok: bool, why: &str, out: &mut Vec<Intent>) {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), if ok { Sense::click() } else { Sense::hover() });
     if ok && resp.hovered() {
-        ui.painter().rect_filled(r, Rounding::same(5.0), pal.red.gamma_multiply(if pal.dark { 0.22 } else { 0.10 }));
+        ui.painter().rect_filled(r, CornerRadius::from(5.0), pal.red.gamma_multiply(if pal.dark { 0.22 } else { 0.10 }));
     }
     let col = if ok { pal.red } else { pal.ink_faint };
     paint_glyph(ui.painter(), Rect::from_min_size(r.min + vec2(7.0, 7.0), vec2(16.0, 16.0)), glyph, col);
@@ -485,7 +485,7 @@ pub(super) fn red_entry_if(ui: &mut Ui, pal: &Pal, glyph: &str, label: &str, int
     let resp = if ok || why.is_empty() { resp } else { resp.on_hover_text(why) };
     if ok && resp.clicked() {
         out.push(intent);
-        ui.close_menu();
+        crate::app::close_menu(ui);
     }
 }
 
@@ -504,7 +504,7 @@ pub(super) fn migrate_rows(ui: &mut Ui, pal: &Pal, sid: u32, vm: &str, targets: 
         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), if ok { Sense::click() } else { Sense::hover() });
         let hovered = ok && resp.hovered();
         if hovered {
-            ui.painter().rect_filled(r, Rounding::same(5.0), pal.hover);
+            ui.painter().rect_filled(r, CornerRadius::from(5.0), pal.hover);
         }
         let kind = if !t.up {
             IconKind::HostOff
@@ -532,7 +532,7 @@ pub(super) fn migrate_rows(ui: &mut Ui, pal: &Pal, sid: u32, vm: &str, targets: 
                 Some(MigrateGo::Now(m)) => Some(Intent::MigrateVm(sid, m.clone())),
                 _ => Some(Intent::MoveVm(sid, vm.to_string(), Some(t.host.clone()))),
             };
-            ui.close_menu();
+            crate::app::close_menu(ui);
         }
     }
     out

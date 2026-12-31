@@ -1,6 +1,6 @@
 //! A server's tools, from the "…" menu on its page (and a pool's): Back Up and Restore From
 //! Backup (its own system, in a .xbk file), the Server Status Report (its logs and settings, as
-//! XenServer's support asks for them) and Change Root Password (the pool's).
+//! XCP-ng's support asks for them) and Change Root Password (the pool's).
 
 use crate::app::{dialog_button, dialog_buttons, dialog_window, field_label, text_field, Look};
 use crate::model::*;
@@ -127,9 +127,9 @@ impl BackupDialog {
             ui.set_width(520.0);
             ui.spacing_mut().item_spacing.y = 8.0;
             if self.restore {
-                note(ui, pal, &format!("Puts a backup of '{}' (made with Back Up…) on its backup partition. To finish, start {} from the XenServer installer (a USB stick or its ISO) and choose to restore from the backup: it's then as it was when backed up. Its VMs and their disks aren't touched.", self.name, self.name));
+                note(ui, pal, &format!("Puts a backup of '{}' (made with Back Up…) on its backup partition. To finish, start {} from the XCP-ng installer (a USB stick or its ISO) and choose to restore from the backup: it's then as it was when backed up. Its VMs and their disks aren't touched.", self.name, self.name));
             } else {
-                note(ui, pal, &format!("Saves the system of '{}' in one file on this computer: XenServer as installed there, with its settings and the pool's database as it has it. Not its VMs or their disks (export those, or keep them on shared storage). Restore From Backup puts it back.", self.name));
+                note(ui, pal, &format!("Saves the system of '{}' in one file on this computer: XCP-ng as installed there, with its settings and the pool's database as it has it. Not its VMs or their disks (export those, or keep them on shared storage). Restore From Backup puts it back.", self.name));
             }
             ui.add_space(2.0);
             ui.horizontal(|ui| {
@@ -236,7 +236,7 @@ impl ReportDialog {
         dialog_window(ctx, "Server Status Report").id(egui::Id::new("report-dialog")).show(ctx, |ui| {
             ui.set_width(520.0);
             ui.spacing_mut().item_spacing.y = 8.0;
-            note(ui, pal, "Gathers each server's logs and settings into a file: what XenServer's support asks for, or to look into a problem yourself (a snapshot schedule that didn't run, say). A server takes a few minutes to make its own.");
+            note(ui, pal, "Gathers each server's logs and settings into a file: what XCP-ng's support asks for, or to look into a problem yourself (a snapshot schedule that didn't run, say). A server takes a few minutes to make its own.");
             ui.add_space(2.0);
             ui.horizontal_top(|ui| {
                 field_label(ui, "Servers:", LABEL);

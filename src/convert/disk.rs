@@ -2,11 +2,11 @@
 //! optimized as in an .ova, flat, split in 2 GB pieces), VHD (Hyper-V's older, Virtual PC, Azure),
 //! VHDX (Hyper-V), QCOW2 (Proxmox, KVM, QEMU; zlib or zstd compressed clusters too), VDI
 //! (VirtualBox) and raw images. Each says which parts of the disk hold anything, so only those are
-//! sent: `VhdStream` makes the dynamic VHD that XenServer's /import_raw_vdi takes in
+//! sent: `VhdStream` makes the dynamic VHD that XCP-ng's /import_raw_vdi takes in
 //! (format=vhd), its 2 MiB blocks only where the disk has something.
 //!
-//! A disk's file is read through `ReadAt`: a file on this computer, a part of one (a disk inside an
-//! .ova), or one on another machine (Proxmox, over SSH).
+//! A disk's file is read through `ReadAt`: a file on this computer, or a part of one (a disk inside an
+//! .ova).
 
 use std::collections::HashMap;
 use std::io::{self, Read};
@@ -994,7 +994,7 @@ impl VhdStream {
         f[16..24].copy_from_slice(&512u64.to_be_bytes());
         let since2000 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0).saturating_sub(946_684_800);
         f[24..28].copy_from_slice(&(since2000 as u32).to_be_bytes());
-        // made by "tap": XenServer's own (readers take the size field, not the geometry)
+        // made by "tap": XCP-ng's own (readers take the size field, not the geometry)
         f[28..32].copy_from_slice(b"tap\0");
         f[32..36].copy_from_slice(&0x0001_0000u32.to_be_bytes());
         f[36..40].copy_from_slice(b"Wi2k");

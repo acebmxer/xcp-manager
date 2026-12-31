@@ -7,7 +7,6 @@ use crate::alerts::{AlertSettings, Severity, Watched, XenMessage};
 use crate::history::{Records, Span};
 use crate::ipconf::{IpAction, IpChange, IpDialog};
 use crate::isolib::{mount_trouble, IsoAction, IsoDialog, MountTrouble};
-use crate::license::{LicenseAction, LicenseDialog, LicenseView};
 use crate::wholedisk::{WholeAction, WholeDialog, WholeView};
 use crate::reconnect::{Ended, ReconnectAction, ReconnectDialog, ReconnectView};
 use crate::newnet::{Editing, NetworkAction, NetworkDialog, PoolCards};
@@ -27,7 +26,7 @@ use crate::update;
 use crate::icons::*;
 use crate::model::*;
 use crate::theme::{self, Pal, ThemeMode};
-use eframe::egui::{self, pos2, vec2, Align2, Color32, FontFamily, FontId, Key, Modifiers, Rect, Rounding, Sense, Stroke, Ui};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, FontFamily, FontId, Key, Modifiers, Rect, CornerRadius, Sense, Stroke, Ui};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -212,13 +211,14 @@ enum Msg {
     AlertSettingsSaved { obj: String, log: usize, result: Result<(), ApiError> },
     /// A pool's updates read; fetched from its channel; installed (or why not).
     PoolUpdatesRead { sid: u32, result: Result<PoolUpdates, ApiError> },
-    /// This computer tried a pool's license server (for its License dialog).
-    LicenseProbed { sid: u32, probe: crate::license::Probe },
-    /// A pool's servers were asked to get their license again (after being pointed at the license
-    /// server `moved_to`, when changed): each server's name and how it went.
-    LicenseTried { sid: u32, log: usize, moved_to: Option<(String, String)>, results: Vec<(String, Result<(), ApiError>)> },
+    /// What each server of an XCP-ng pool has waiting (see `poll_xcp_updates`).
+    XcpUpdatesRead { sid: u32, hosts: Vec<HostPackages> },
+    /// The same, read for a scheduled update that's starting (kept apart from the Updates window's).
+    XcpScheduledRead { sid: u32, hosts: Vec<HostPackages> },
     PoolSynced { sid: u32, log: usize, result: Result<String, ApiError> },
     PoolUpdated { sid: u32, log: usize, result: Result<String, String> },
+    /// An update waits to be told what to do with VMs that can't move.
+    AskStuck { sid: u32, vms: Vec<crate::pool_update::StuckVm>, answer: std::sync::mpsc::Sender<Option<crate::pool_update::Decisions>> },
     /// A pool's Rolling Pool Upgrade ended.
     PoolUpgraded { sid: u32, log: usize, result: Result<String, String> },
     /// A server is restarting for an update, or is back from it.
@@ -245,6 +245,8 @@ enum Msg {
     /// Whether a storage answered, for the New VM dialog.
     SrChecked { sid: u32, sr: String, host: Option<String>, result: Result<(), ApiError> },
     /// Deleting an ISO file ended.
+    /// Ejecting the ISOs of VMs of one pool is over: the VMs (rref), how many were done, the failures (name, why).
+    IsosEjected { sid: u32, vms: Vec<String>, done: usize, failed: Vec<(String, String)> },
     IsoDeleted { sid: u32, sr: String, vdi: String, name: String, result: Result<(), ApiError> },
     /// Shutting a server down ended.
     HostShutdown { sid: u32, host: String, name: String, reboot: bool, log: usize, result: Result<(), ApiError> },
@@ -260,7 +262,7 @@ enum Msg {
     /// A link in the Upload dialog was checked.
     LinkChecked { url: String, result: Result<WebFile, String> },
     /// GitHub's latest release, or why it couldn't be had; `asked`: from Settings' Check now.
-    UpdateChecked { asked: bool, result: Result<update::Release, String> },
+    UpdateChecked { asked: bool, result: Result<update::Found, String> },
     /// A new version is in place of this one (its file), or why not.
     UpdateInstalled { result: Result<PathBuf, String> },
     /// The file chooser closed: the file picked to upload to library `sr`, if any.
@@ -568,6 +570,48 @@ impl Tab {
     }
 }
 
+/// What each server (reference, name, whether it's on) of an XCP-ng pool has waiting, all asked at
+/// once (so the slowest decides); the beta ones too, over SSH (switched on for it where it's off),
+/// when `beta`. Nothing is installed.
+fn read_xcp_hosts(conn: &dyn Connection, hosts: &[(String, String, bool)], beta: bool) -> Vec<HostPackages> {
+    std::thread::scope(|sc| {
+        let jobs: Vec<_> = hosts
+            .iter()
+            .map(|(r, name, up)| {
+                sc.spawn(move || {
+                    let mut warn = None;
+                    let result = if *up {
+                        conn.host_packages(r).map_err(|e| crate::conn::packages_error(&e)).and_then(|normal| {
+                            if !beta {
+                                return Ok(normal);
+                            }
+                            // (the beta ones are only seen over SSH)
+                            let (b, left) = crate::sshswitch::with_ssh(conn, r, name, Duration::from_secs(900), || conn.beta_packages(r));
+                            warn = left;
+                            b.map(|b| crate::beta::merge(normal, b)).map_err(|e| format!("The beta updates couldn't be read: {}", e.message()))
+                        })
+                    } else {
+                        Err("It's off.".into())
+                    };
+                    HostPackages { host: r.clone(), result, warn }
+                })
+            })
+            .collect();
+        jobs.into_iter().zip(hosts).map(|(j, (r, _, _))| j.join().unwrap_or_else(|_| HostPackages { host: r.clone(), result: Err("Reading it failed.".into()), warn: None })).collect()
+    })
+}
+
+/// What an XCP-ng update confirmation is for: one server (its reference), or the pool (and whether
+/// the ISOs are ejected first).
+#[derive(Clone)]
+enum XcpAsk {
+    Host(String),
+    Pool { eject: bool },
+    /// The pool's update to come at a time: when, whether the computer is kept awake, whether the
+    /// ISOs are ejected.
+    Schedule { at: i64, awake: bool, eject: bool },
+}
+
 enum Dialog {
     None,
     /// A snapshot schedule (new or to change); the one some VMs are on.
@@ -582,7 +626,12 @@ enum Dialog {
     AlertRules(Box<RulesDialog>),
     AddServer { server: String, user: String, password: String, error: String, remember: bool },
     Confirm { action: usize, sid: u32, vm: String, title: String, text: String },
+    /// Before looking for a server's disks while its SSH is off: whether the app may switch it on
+    /// for the look (and off again). (pool, VM, server, the server's name)
+    SshAsk { sid: u32, vm: String, host: String, name: String },
     Message { title: String, text: String },
+    /// Eject all the ISOs: the VMs (server, VM, name) and what to say first.
+    ConfirmEjectIsos { vms: Vec<(u32, String, String)>, text: String },
     /// A server showed another certificate than the one it had (pins.rs): its address, the
     /// certificate pinned and the one shown (SHA-256s). Trust the new one, or not.
     CertChanged { host: String, old: String, new: String },
@@ -595,10 +644,13 @@ enum Dialog {
     ExportMany(Box<ExportManyDialog>),
     /// A pool's updates: what's waiting, fetching, installing.
     PoolUpdate(Box<PoolUpdateDialog>),
+    /// Before an XCP-ng server's or pool's update starts: what it will do (the Updates window it came
+    /// from is kept, to go back to).
+    ConfirmXcpUpdate { back: Box<PoolUpdateDialog>, sid: u32, ask: XcpAsk, title: String, lines: Vec<String>, go: String },
+    /// VMs that can't move while their server updates: what to do with each (the update waits).
+    StuckVms(Box<crate::pool_update::StuckDialog>),
     /// A pool's Rolling Pool Upgrade, to a new version (pool_upgrade.rs).
     PoolUpgrade(Box<UpgradeDialog>),
-    /// A pool's license, looked at closely (license.rs).
-    License(Box<LicenseDialog>),
     /// Moving a VM to another server or storage.
     MoveVm(Box<MoveDialog>),
     /// Moving several of a server's running VMs to another server (Migrate VMs).
@@ -678,7 +730,8 @@ enum Dialog {
 /// way, and what went wrong.
 struct UpdateDialog {
     release: update::Release,
-    exe: Option<PathBuf>,
+    /// How this copy was installed (so how it updates), or why it can't update itself.
+    how: Result<update::How, String>,
     transfer: Option<Arc<Transfer>>,
     error: Option<String>,
 }
@@ -765,8 +818,6 @@ enum Intent {
     PoolUpdates(Option<u32>),
     /// A pool's Rolling Pool Upgrade (the selected one's when None).
     PoolUpgrade(Option<u32>),
-    /// A pool's license, looked at closely (this pool's, else the first).
-    License(Option<u32>),
     RescanSr(u32, String),
     AskForgetSr(u32, String),
     /// Mount a storage again where it isn't (asking where it is, if the pool has forgotten).
@@ -779,6 +830,10 @@ enum Intent {
     NewVm(Option<u32>, Option<String>),
     /// Ask before deleting an ISO file: server, library, disc.
     AskDeleteIso(u32, String, String),
+    /// Eject the ISOs of these VMs now (server, VM, its name).
+    EjectIsos(Vec<(u32, String, String)>),
+    /// Ask before ejecting the ISOs of all these VMs.
+    AskEjectIsos(Vec<(u32, String, String)>),
     /// Ask before deleting a VM: server, VM.
     AskDeleteVm(u32, String),
     /// Open the Take Snapshot dialog: server, VM.
@@ -923,8 +978,17 @@ pub struct App {
     theme_mode: ThemeMode,
     /// The interface's size (egui's zoom factor), kept in the settings.
     zoom: f32,
+    /// The window's size as last seen (not maximized), in logical pixels; kept in the settings once
+    /// it has stayed so for a second.
+    window: Option<(f32, f32)>,
+    /// When it last changed and isn't saved yet.
+    window_changed: Option<Instant>,
+    /// The window has been fitted to its screen (once, as it opens).
+    window_fitted: bool,
     /// Look for a newer version as the app starts (Settings).
     check_updates: bool,
+    /// Updates may be to a beta, and a beta goes back to the stable version when that's off.
+    check_betas: bool,
     /// Looking for one now; the answer to a look asked for in Settings ("You have the latest").
     update_checking: bool,
     update_note: Option<String>,
@@ -998,6 +1062,8 @@ pub struct App {
     sched_asking: Option<String>,
     /// ISO files being deleted, by disc.
     iso_deleting: HashSet<String>,
+    /// VMs whose ISO is being ejected now.
+    iso_ejecting: HashSet<String>,
     /// VMs being deleted right now.
     vm_deleting: HashSet<String>,
     /// VMs being made (New VM, Instant VM), by pool and name, till they're made and, when asked,
@@ -1028,6 +1094,17 @@ pub struct App {
     /// their channel (and why the last fetch failed); updates under way.
     pool_updates: HashMap<u32, (Instant, Result<PoolUpdates, String>)>,
     pool_updates_busy: HashMap<u32, Instant>,
+    /// An XCP-ng pool's servers' packages with updates, as last read (when the Updates window is
+    /// open), and those being read.
+    xcp_updates: HashMap<u32, (Instant, Vec<HostPackages>)>,
+    /// The pools whose Updates window includes the beta updates (accepted in its warning; off
+    /// again when it closes).
+    xcp_beta: HashSet<u32>,
+    xcp_updates_busy: HashMap<u32, Instant>,
+    /// What a scheduled XCP-ng update read when its time came (with the choices it was scheduled
+    /// with), and the pools it's reading for.
+    xcp_sched_reads: HashMap<u32, (Instant, Vec<HostPackages>)>,
+    xcp_sched_busy: HashSet<u32>,
     pool_syncing: HashSet<u32>,
     pool_sync_error: HashMap<u32, String>,
     pool_runs: HashMap<u32, Arc<UpdateRun>>,
@@ -1075,10 +1152,12 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, start: Startup) -> App {
         crate::gpu::watch(cc);
         setup_fonts(&cc.egui_ctx);
+        keep_soft_edges(&cc.egui_ctx);
         // Accents in text fields on Linux. A focused text field turns the input method on (fcitx5
         // on Omarchy), and the input method then puts a dead key's accent on the next letter: "´"
-        // then "i" comes back from it as "í". But egui 0.29 drops everything an input method sends
-        // on Linux (egui issue 5008), so those letters were lost. With the input method left off,
+        // then "i" comes back from it as "í". But egui 0.29 dropped everything an input method sends
+        // on Linux (egui issue 5008), so those letters were lost (not tried again on 0.32: it takes
+        // a real input method). With the input method left off,
         // winit joins dead keys and Compose sequences itself, and "í" arrives as ordinary text.
         if cfg!(target_os = "linux") {
             cc.egui_ctx.on_end_pass("no-input-method", std::sync::Arc::new(|ctx: &egui::Context| ctx.output_mut(|o| o.ime = None)));
@@ -1137,7 +1216,11 @@ impl App {
             sidebar_open: start.sidebar_open.unwrap_or(saved.sidebar_open),
             theme_mode,
             zoom: saved.zoom,
+            window: saved.window,
+            window_changed: None,
+            window_fitted: false,
             check_updates: saved.updates,
+            check_betas: saved.betas,
             update_checking: false,
             update_note: None,
             pending_update: None,
@@ -1178,6 +1261,7 @@ impl App {
             sched_asking: None,
             snap_deleting: HashSet::new(),
             iso_deleting: HashSet::new(),
+            iso_ejecting: HashSet::new(),
             vm_deleting: HashSet::new(),
             making: HashMap::new(),
             move_queue: HashMap::new(),
@@ -1190,6 +1274,11 @@ impl App {
             host_maint: HashMap::new(),
             pool_updates: HashMap::new(),
             pool_updates_busy: HashMap::new(),
+            xcp_updates: HashMap::new(),
+            xcp_beta: HashSet::new(),
+            xcp_updates_busy: HashMap::new(),
+            xcp_sched_reads: HashMap::new(),
+            xcp_sched_busy: HashSet::new(),
             pool_syncing: HashSet::new(),
             pool_sync_error: HashMap::new(),
             pool_runs: HashMap::new(),
@@ -1253,6 +1342,8 @@ impl App {
                 }
                 "sr-detached" => std::env::set_var("SVM_DEMO_DETACHED", "sr-iso"),
                 "whole-disk-look" => std::env::set_var("SVM_DEMO_NO_SSH", "1"),
+                // SSH off, and the app may switch it: asked first
+                "whole-disk-ask" => std::env::set_var("SVM_DEMO_NO_SSH", "switch"),
                 "vm-whole-disk" | "whole-disk-add" | "whole-disk-give" | "whole-disk-delete" => std::env::set_var("SVM_DEMO_WHOLE_DISKS", "1"),
                 // the NFS storage not answering (a rescan waiting for it for eleven minutes); with
                 // its VMs off for Reconnect to go ahead, and held by the coordinator for -held
@@ -1292,9 +1383,51 @@ impl App {
         self.applied_dark = Some(dark);
     }
 
+    /// The window's size is kept in the settings (not while it's maximized or full screen, and
+    /// never for a screenshot), and a window that opens bigger than its screen is made to fit it.
+    fn keep_window_size(&mut self, ctx: &egui::Context) {
+        if self.shot_path.is_some() {
+            return;
+        }
+        let (inner, monitor, big) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.inner_rect, v.monitor_size, v.maximized.unwrap_or(false) || v.fullscreen.unwrap_or(false))
+        });
+        let Some(inner) = inner else { return };
+        // (egui's points are the window's logical pixels divided by the zoom)
+        let zoom = ctx.zoom_factor();
+        let size = (inner.width() * zoom, inner.height() * zoom);
+        if !self.window_fitted {
+            self.window_fitted = true;
+            if let Some(m) = monitor.filter(|_| !big) {
+                // (less than the screen's height: its title bar and panels)
+                let room = (m.x * zoom, (m.y * zoom - 80.0).max(WINDOW_LEAST.1));
+                if size.0 > room.0 || size.1 > room.1 {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(size.0.min(room.0) / zoom, size.1.min(room.1) / zoom)));
+                    return;
+                }
+            }
+        }
+        if big {
+            return;
+        }
+        if self.window.map_or(true, |w| (w.0 - size.0).abs() > 1.5 || (w.1 - size.1).abs() > 1.5) {
+            self.window = Some(size);
+            self.window_changed = Some(Instant::now());
+        }
+        if let Some(t) = self.window_changed {
+            if t.elapsed() >= Duration::from_secs(1) {
+                self.window_changed = None;
+                self.save_settings();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(1100));
+            }
+        }
+    }
+
     fn save_settings(&self) {
         if self.shot_path.is_none() {
-            save_settings(&Settings { theme: self.theme_mode, sidebar_open: self.sidebar_open, zoom: self.zoom, updates: self.check_updates, repair: self.auto_repair, clipboard: self.share_clipboard, view_only: crate::conn::view_only() });
+            save_settings(&Settings { theme: self.theme_mode, sidebar_open: self.sidebar_open, zoom: self.zoom, updates: self.check_updates, betas: self.check_betas, repair: self.auto_repair, clipboard: self.share_clipboard, view_only: crate::conn::view_only(), window: self.window });
         }
     }
 
@@ -1450,7 +1583,7 @@ impl App {
         // a share mounted as files (NFS, SMB, ISO libraries) is let go of by hand on a server (as
         // root: only for a uuid that is one, never other text typed on its shell)
         let command = (matches!(x.kind.as_str(), "nfs" | "iso" | "smb" | "cifs") && crate::reconnect::is_uuid(&x.uuid)).then(|| format!("umount -f -l /run/sr-mount/{}", x.uuid));
-        let consoles = d.hosts.iter().filter(|h| !h.control_domain.is_empty()).map(|h| (h.rref.clone(), (h.control_domain.clone(), format!("XenServer {}", h.version)))).collect();
+        let consoles = d.hosts.iter().filter(|h| !h.control_domain.is_empty()).map(|h| (h.rref.clone(), (h.control_domain.clone(), format!("XCP-ng {}", h.version)))).collect();
         let conn = self.server(dl.sid).map(|s| s.conn.clone());
         ReconnectView { found: true, users, stuck, order, busy: self.sr_busy.contains(&x.rref) && !self.reconnects.contains_key(&x.rref), command, consoles, conn }
     }
@@ -1458,14 +1591,35 @@ impl App {
     /// Opens the dialog that finds a server's disks, to give one to a VM: in the background the app
     /// looks at them itself (over SSH) or, when it can't, waits for what the command typed on the
     /// server's console reports.
-    fn look_for_disks(&mut self, sid: u32, vm: String, host: String, ctx: &egui::Context) {
+    ///
+    /// With SSH off on the server, the user is asked first whether it may be switched on for the
+    /// look and off again; no sends them to its console.
+    fn ask_look_for_disks(&mut self, sid: u32, vm: String, host: String, ctx: &egui::Context) {
+        let off = self.server(sid).and_then(|s| s.data.as_ref()).and_then(|d| d.host(&host)).filter(|h| h.ssh == Some(false) && !crate::conn::view_only()).map(|h| h.name.clone());
+        match off {
+            Some(name) => self.dialog = Dialog::SshAsk { sid, vm, host, name },
+            None => self.look_for_disks(sid, vm, host, false, ctx),
+        }
+    }
+
+    /// Looks, `switch`ing SSH on for it where it's off.
+    fn look_for_disks(&mut self, sid: u32, vm: String, host: String, switch: bool, ctx: &egui::Context) {
         let Some(s) = self.server(sid) else { return };
+        let name = s.data.as_ref().and_then(|d| d.host(&host)).map(|h| h.name.clone()).unwrap_or_default();
         let dl = WholeDialog::look(sid, vm, host.clone());
-        let (conn, tx, ctx, token, stop, by_hand) = (s.conn.clone(), self.tx.clone(), ctx.clone(), dl.token.clone(), dl.stop.clone(), dl.by_hand.clone());
+        let (conn, tx, ctx, token, stop, by_hand, ssh_left) = (s.conn.clone(), self.tx.clone(), ctx.clone(), dl.token.clone(), dl.stop.clone(), dl.by_hand.clone(), dl.ssh_left.clone());
         std::thread::spawn(move || {
             // (given up on once the dialog's closed, or its console asked for)
             let quit = || stop.load(std::sync::atomic::Ordering::Relaxed) || by_hand.lock().unwrap().is_some();
-            if let Err(why) = conn.look_at_disks(&host, &token, &quit) {
+            let look = || conn.look_at_disks(&host, &token, &quit);
+            let looked = if switch {
+                let (r, left) = crate::sshswitch::with_ssh(conn.as_ref(), &host, &name, Duration::from_secs(600), look);
+                *ssh_left.lock().unwrap() = left;
+                r
+            } else {
+                look()
+            };
+            if let Err(why) = looked {
                 by_hand.lock().unwrap().get_or_insert(why);
                 ctx.request_repaint();
             }
@@ -1485,7 +1639,7 @@ impl App {
             found: true,
             vm_name: v.name.clone(),
             host_name: h.name.clone(),
-            console: (!h.control_domain.is_empty()).then(|| (h.control_domain.clone(), format!("XenServer {}", h.version))),
+            console: (!h.control_domain.is_empty()).then(|| (h.control_domain.clone(), format!("XCP-ng {}", h.version))),
             conn: Some(s.conn.clone()),
             disks: d.whole_disks.iter().filter(|w| w.host == dl.host).map(|w| (w.clone(), d.whole_taken(w, &dl.vm), d.seen_of(w))).collect(),
             used: d.used_disks(&dl.host),
@@ -1639,9 +1793,10 @@ impl App {
             return;
         }
         self.update_checking = true;
+        let betas = self.check_betas;
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let result = update::latest();
+            let result = update::latest(betas);
             let _ = tx.send(Msg::UpdateChecked { asked, result });
             ctx.request_repaint();
         });
@@ -1650,14 +1805,14 @@ impl App {
     /// Downloads the new version into this copy's place, in the background.
     fn install_update(&mut self, ctx: &egui::Context) {
         let Dialog::Update(d) = &mut self.dialog else { return };
-        let (Some(exe), Some((url, size)), Some(sig)) = (d.exe.clone(), d.release.download.clone(), d.release.signature.clone()) else { return };
-        let version = d.release.version.clone();
+        let (Ok(how), true) = (d.how.clone(), d.release.installable()) else { return };
+        let release = d.release.clone();
         let t = Arc::new(Transfer::default());
         d.transfer = Some(t.clone());
         d.error = None;
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let result = update::install(&url, &sig, &version, size, &exe, &t).map(|_| exe);
+            let result = update::install(&release, &how, &t);
             let _ = tx.send(Msg::UpdateInstalled { result });
             ctx.request_repaint();
         });
@@ -1952,6 +2107,80 @@ impl App {
         }
     }
 
+    /// Reads what each server of an XCP-ng pool has waiting, in the background, for a scheduled
+    /// update (the beta ones too, over SSH, if it was scheduled with them).
+    fn read_xcp_for_schedule(&mut self, sid: u32, beta: bool, ctx: &egui::Context) {
+        if !self.xcp_sched_busy.insert(sid) {
+            return;
+        }
+        let Some(s) = self.server(sid) else {
+            self.xcp_sched_busy.remove(&sid);
+            return;
+        };
+        let hosts = s.data.as_ref().map(|d| d.hosts_on()).unwrap_or_default();
+        let conn = s.conn.clone();
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let found = read_xcp_hosts(conn.as_ref(), &hosts, beta);
+            let _ = tx.send(Msg::XcpScheduledRead { sid, hosts: found });
+            ctx.request_repaint();
+        });
+    }
+
+    /// While the Updates window shows an XCP-ng pool, what each of its servers has waiting is read
+    /// (through the server's own updater plugin; nothing is installed), once, and again when it's
+    /// older than the pools' own reads or when asked.
+    fn poll_xcp_updates(&mut self, ctx: &egui::Context) {
+        let Dialog::PoolUpdate(d) = &self.dialog else {
+            // (the beta tick stays while a question about the update is up)
+            if !matches!(self.dialog, Dialog::ConfirmXcpUpdate { .. } | Dialog::StuckVms(_)) {
+                self.xcp_beta.clear();
+            }
+            return;
+        };
+        let sid = d.sid;
+        // (not while a server updates: its plugin is busy then, and answers so)
+        if self.pool_runs.get(&sid).map_or(false, |r| r.ended().is_none()) {
+            return;
+        }
+        if self.xcp_updates_busy.contains_key(&sid) || self.xcp_updates.get(&sid).map_or(false, |(t, _)| t.elapsed() < POOL_UPDATES_EVERY) {
+            return;
+        }
+        let Some(s) = self.server(sid) else { return };
+        let Some(data) = s.data.as_ref().filter(|d| d.hosts.iter().any(|h| h.brand.to_lowercase().contains("xcp"))) else { return };
+        let hosts = data.hosts_on();
+        let conn = s.conn.clone();
+        let beta = self.xcp_beta.contains(&sid);
+        self.xcp_updates_busy.insert(sid, Instant::now());
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let found = read_xcp_hosts(conn.as_ref(), &hosts, beta);
+            let _ = tx.send(Msg::XcpUpdatesRead { sid, hosts: found });
+            ctx.request_repaint();
+        });
+    }
+
+    /// An XCP-ng pool's updates in words, and how they stand.
+    fn xcp_status(&self, sid: u32) -> (String, Standing) {
+        let Some((_, found)) = self.xcp_updates.get(&sid) else { return ("Asking each server for its updates…".into(), Standing::Unknown) };
+        let waiting: usize = found.iter().filter_map(|h| h.result.as_ref().ok()).map(|p| p.len()).sum();
+        let servers = found.iter().filter(|h| h.result.as_ref().map_or(false, |p| !p.is_empty())).count();
+        let failed = found.iter().filter(|h| h.result.is_err()).count();
+        let mut text = match (waiting, servers) {
+            (0, _) => "Every server that answered is up to date".to_string(),
+            (n, m) => format!("{} update{} waiting on {} server{}", n, if n == 1 { "" } else { "s" }, m, if m == 1 { "" } else { "s" }),
+        };
+        if failed > 0 {
+            text.push_str(&format!(" · {} couldn't be read", failed));
+        }
+        let standing = match (waiting, failed) {
+            (0, 0) => Standing::Good,
+            (0, _) => Standing::Watch,
+            _ => Standing::Pending,
+        };
+        (text, standing)
+    }
+
     /// A pool's updates in words, and how they stand (None when it has no channel to speak of).
     fn pool_update_status(&self, sid: u32) -> Option<(String, Standing)> {
         let d = self.server(sid)?.data.as_ref()?;
@@ -1962,124 +2191,28 @@ impl App {
         d.update_status(found, crate::pool_update::now())
     }
 
-    /// Opens a pool's License dialog, and tries its license server from this computer.
-    fn open_license(&mut self, sid: u32, ctx: &egui::Context) {
-        let hosts = self.server(sid).and_then(|s| s.data.as_ref()).map(|d| d.hosts.clone()).unwrap_or_default();
-        self.dialog = Dialog::License(Box::new(LicenseDialog::new(sid, &hosts)));
-        self.license_probe(ctx);
-        // (and the pool read again, for the servers' latest)
-        self.refresh_soon(sid);
-    }
-
-    /// The License dialog's license server, tried from this computer in the background.
-    fn license_probe(&mut self, ctx: &egui::Context) {
-        let Dialog::License(d) = &self.dialog else { return };
-        let (sid, (address, port)) = (d.sid, d.target());
-        let conn = self.server(sid).map(|s| s.conn.clone());
-        let Dialog::License(d) = &mut self.dialog else { return };
-        let Some(conn) = conn.filter(|_| !address.is_empty()) else {
-            (d.probe, d.probing) = (None, false);
-            return;
-        };
-        d.probing = true;
-        let (tx, ctx) = (self.tx.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let probe = conn.probe_license_server(&address, &port);
-            let _ = tx.send(Msg::LicenseProbed { sid, probe });
-            ctx.request_repaint();
-        });
-    }
-
-    /// Has every server of a pool get its license again, now; first pointing them all at the
-    /// license server `to` (address, port), when given.
-    fn license_renew(&mut self, sid: u32, to: Option<(String, String)>, ctx: &egui::Context) {
-        let Some(s) = self.server(sid) else { return };
-        let Some(d) = s.data.as_ref() else { return };
-        let (conn, server) = (s.conn.clone(), s.name());
-        let mut hosts: Vec<&HostInfo> = d.hosts.iter().filter(|h| !h.edition_name().is_empty()).collect();
-        hosts.sort_by_key(|h| (!h.is_master, h.name.to_lowercase()));
-        let hosts: Vec<(String, String, String)> = hosts.iter().map(|h| (h.rref.clone(), h.name.clone(), h.edition.clone())).collect();
-        if hosts.is_empty() {
-            return;
-        }
-        // (where they pointed before, to go back to)
-        let before = d.hosts.iter().filter(|h| !h.license_server.is_empty()).min_by_key(|h| !h.is_master).map(|h| if h.license_port.is_empty() { h.license_server.clone() } else { format!("{}:{}", h.license_server, h.license_port) });
-        let text = match &to {
-            Some((a, p)) => format!(
-                "Pointing {}'s servers at license server {}{}{}",
-                server,
-                a,
-                if p.is_empty() { String::new() } else { format!(":{}", p) },
-                before.map(|b| format!(" (before: {})", b)).unwrap_or_default()
-            ),
-            None => format!("Renewing {}'s license: each server asks its license server again", server),
-        };
-        let log = self.add_log(sid, &server, None, &server, &text, "In progress");
-        if let Dialog::License(dl) = &mut self.dialog {
-            if dl.sid == sid {
-                dl.working = Some(if to.is_some() { "change" } else { "renew" });
-                dl.tried = None;
-            }
-        }
-        let prog = self.progress(log);
-        let (tx, ctx) = (self.tx.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            crate::conn::watch(&prog);
-            let mut results: Vec<(String, Result<(), ApiError>)> = vec![];
-            if let Some((a, p)) = &to {
-                for (r, name, _) in &hosts {
-                    if let Err(e) = conn.set_license_server(r, a, p) {
-                        results.push((name.clone(), Err(e)));
-                    }
-                }
-                // (not every one pointed there: none is asked for a license)
-                if !results.is_empty() {
-                    let _ = tx.send(Msg::LicenseTried { sid, log, moved_to: None, results });
-                    ctx.request_repaint();
-                    return;
-                }
-            }
-            for (r, name, edition) in &hosts {
-                results.push((name.clone(), conn.apply_edition(r, edition)));
-            }
-            let _ = tx.send(Msg::LicenseTried { sid, log, moved_to: to, results });
-            ctx.request_repaint();
-        });
-    }
-
-    /// What the License dialog shows of a pool.
-    fn license_view(&self, sid: u32) -> LicenseView {
-        let s = self.server(sid);
-        let d = s.and_then(|s| s.data.as_ref());
-        let mut alerts: Vec<XenMessage> = self.messages.get(&sid).map(|c| c.list.iter().filter(|m| crate::license::about_license(m)).cloned().collect()).unwrap_or_default();
-        alerts.sort_by_key(|m| std::cmp::Reverse(m.time));
-        LicenseView {
-            pools: self.servers.iter().filter(|s| s.data.is_some()).map(|s| (s.id, s.name())).collect(),
-            name: s.map(|s| s.name()).unwrap_or_default(),
-            hosts: d.map(|d| d.hosts.clone()).unwrap_or_default(),
-            alerts,
-            names: d.map(|d| d.hosts.iter().map(|h| (h.uuid.clone(), h.name.clone())).collect()).unwrap_or_default(),
-            now: unix_now(),
-        }
-    }
-
     /// What the Updates dialog shows of a pool.
     fn pool_view(&self, sid: u32) -> PoolView {
         let s = self.server(sid);
         let d = s.and_then(|s| s.data.as_ref());
         let mut hosts: Vec<(String, String, bool, bool)> = vec![];
         if let Some(d) = d {
-            let mut hs: Vec<&HostInfo> = d.hosts.iter().collect();
-            hs.sort_by_key(|h| (!h.is_master, h.name.to_lowercase()));
-            hosts = hs.iter().map(|h| (h.rref.clone(), h.name.clone(), h.is_up(), h.pending_guidance.iter().any(|g| g.starts_with("reboot_host")))).collect();
+            hosts = d.hosts_master_first().iter().map(|h| (h.rref.clone(), h.name.clone(), h.is_up(), h.pending_guidance.iter().any(|g| g.starts_with("reboot_host")))).collect();
         }
+        let xcp = d.map_or(false, |d| d.hosts.iter().any(|h| h.brand.to_lowercase().contains("xcp")));
         PoolView {
             pools: self.servers.iter().filter(|s| s.data.is_some()).map(|s| (s.id, s.name())).collect(),
             name: s.map(|s| s.name()).unwrap_or_default(),
             channel: d.and_then(|d| d.update_channel.clone()),
             bundle: d.map_or(false, |d| d.update_bundle),
-            xcp: d.map_or(false, |d| d.hosts.iter().any(|h| h.brand.to_lowercase().contains("xcp"))),
-            status: self.pool_update_status(sid),
+            xcp,
+            status: if xcp { Some(self.xcp_status(sid)) } else { self.pool_update_status(sid) },
+            xcp_found: self.xcp_updates.get(&sid).map(|(_, f)| f.clone()),
+            beta: self.xcp_beta.contains(&sid),
+            ha: d.map_or(false, |d| d.ha),
+            in_maintenance: d.map(|d| d.hosts.iter().filter(|h| h.maintenance).map(|h| h.rref.clone()).collect()).unwrap_or_default(),
+            isos: d.map(|d| crate::isolib::mounted_isos(d, true).into_iter().map(|x| crate::pool_update::IsoVm { vm: x.vm, name: x.name, iso: x.iso }).collect()).unwrap_or_default(),
+            xcp_reading: self.xcp_updates_busy.get(&sid).map(|t| t.elapsed()),
             found: self.pool_updates.get(&sid).map(|(_, r)| r.clone()),
             never_checked: d.map_or(false, |d| d.last_update_sync.is_none()),
             reading: self.pool_updates_busy.get(&sid).map(|t| t.elapsed()),
@@ -2207,6 +2340,9 @@ impl App {
         let sid = sid.ok_or("the app wasn't connected to the pool")?;
         let s = self.server(sid).filter(|s| s.state == ConnState::Connected).ok_or("the pool didn't answer")?;
         let (server, d) = (s.name(), s.data.as_ref().ok_or("the pool didn't answer")?);
+        if let Some(c) = x.xcp {
+            return self.start_scheduled_xcp(sid, &server, c, since, ctx);
+        }
         if d.update_channel.is_none() || d.last_update_sync.is_none() {
             return Err("the pool has no updates fetched from its channel".into());
         }
@@ -2238,6 +2374,43 @@ impl App {
         Ok(())
     }
 
+    /// An XCP-ng pool's scheduled update whose time has come: what each server has waiting is read
+    /// now (with the beta ones, if it was scheduled with them), then the same rolling update as
+    /// Update the pool, with the ISOs ejected if so scheduled. It doesn't ask again: it was asked
+    /// when scheduled. Nothing waiting: it says so and changes nothing.
+    fn start_scheduled_xcp(&mut self, sid: u32, server: &str, c: update_schedule::XcpChoices, since: i64, ctx: &egui::Context) -> Result<(), String> {
+        if crate::conn::view_only() {
+            return Err("View only was on in Settings".into());
+        }
+        if self.pool_runs.get(&sid).map_or(false, |r| r.ended().is_none()) || self.pool_upgrades.get(&sid).map_or(false, |r| r.steps.ended().is_none()) {
+            return Err("another update of the pool was under way".into());
+        }
+        // its servers as they are now: a read from before its time is read again
+        let fresh = self.xcp_sched_reads.get(&sid).map_or(false, |(t, _)| (t.elapsed().as_secs() as i64) <= unix_now() - since);
+        if !fresh {
+            self.xcp_sched_reads.remove(&sid);
+            self.read_xcp_for_schedule(sid, c.beta, ctx);
+            return Err("its servers' updates were still being read".into());
+        }
+        let found = self.xcp_sched_reads.remove(&sid).map(|r| r.1).unwrap_or_default();
+        let mut view = self.pool_view(sid);
+        (view.xcp_found, view.beta) = (Some(found), c.beta);
+        match view.xcp_pool_plan(c.eject) {
+            Ok(plan) => {
+                self.unseen_runs.insert(sid);
+                self.update_xcp_pool_with(sid, plan, ctx);
+            }
+            Err(why) if why == crate::pool_update::NOTHING_WAITING => self.notice(sid, server, None, server, &format!("{}'s scheduled update had nothing to install: every server is up to date", server), "Done"),
+            // (a server off, one that couldn't be read, one in maintenance mode: tried again for a while)
+            Err(why) => {
+                self.xcp_sched_reads.remove(&sid);
+                return Err(why.trim_end_matches('.').to_string());
+            }
+        }
+        self.show_scheduled = Some(sid);
+        Ok(())
+    }
+
     /// Fetches a pool's latest updates from its channel, in the background.
     fn sync_pool(&mut self, sid: u32, ctx: &egui::Context) {
         let Some((conn, server)) = self.server(sid).map(|s| (s.conn.clone(), s.name())) else { return };
@@ -2256,20 +2429,70 @@ impl App {
         });
     }
 
-    /// Updates a pool as `plan` says, in the background: its steps in the Updates dialog, the
-    /// calls in Activities.
-    fn update_pool(&mut self, sid: u32, plan: crate::pool_update::Plan, ctx: &egui::Context) {
-        let Some((conn, server)) = self.server(sid).map(|s| (s.conn.clone(), s.name())) else { return };
+    /// Puts what an XCP-ng update will do to you before it starts (nothing happens till you
+    /// confirm); the Updates window comes back either way.
+    fn ask_xcp_update(&mut self, sid: u32, ask: XcpAsk) {
+        if crate::conn::view_only() {
+            return;
+        }
+        let view = self.pool_view(sid);
+        let (title, lines, go) = match &ask {
+            XcpAsk::Host(host) => {
+                let Some(name) = view.hosts.iter().find(|h| h.0 == *host).map(|h| h.1.clone()) else { return };
+                let updates = view.xcp_found.as_ref().and_then(|f| f.iter().find(|h| h.host == *host)).and_then(|h| h.result.as_ref().ok()).map_or(0, |p| p.len());
+                (format!("Update {}?", name), crate::pool_update::confirm_host(&name, updates, view.beta, view.ha), format!("Update {}", name))
+            }
+            XcpAsk::Pool { eject } => {
+                let Ok(plan) = view.xcp_pool_plan(*eject) else { return };
+                ("Update the pool?".to_string(), crate::pool_update::confirm_pool(&plan, view.ha), "Update the pool".to_string())
+            }
+            XcpAsk::Schedule { at, awake, eject } => {
+                let Ok(plan) = view.xcp_pool_plan(*eject) else { return };
+                let when = update_schedule::when(*at, unix_now());
+                (format!("Update the pool {}?", when), crate::pool_update::confirm_scheduled(&plan, view.ha, &when, *awake), "Schedule update".to_string())
+            }
+        };
+        let back = match std::mem::replace(&mut self.dialog, Dialog::None) {
+            Dialog::PoolUpdate(d) => d,
+            other => {
+                self.dialog = other;
+                return;
+            }
+        };
+        self.dialog = Dialog::ConfirmXcpUpdate { back, sid, ask, title, lines, go };
+    }
+
+    /// Who an XCP-ng update asks about VMs that can't move: the question comes up in a window, the
+    /// update's thread waits for the answer (none: cancelled, also when the window is dropped).
+    fn stuck_asker(&self, sid: u32, ctx: &egui::Context) -> crate::pool_update::Asker {
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        Arc::new(move |vms| {
+            let (answer, wait) = std::sync::mpsc::channel();
+            tx.send(Msg::AskStuck { sid, vms, answer }).ok()?;
+            ctx.request_repaint();
+            wait.recv().ok().flatten()
+        })
+    }
+
+    /// Starts an update of pool `sid` in the background, as `go` does it: its steps in the Updates
+    /// dialog, the calls in Activities under `name` (the pool's or the server's) as `title`, and
+    /// `if_closed` said if the app is closed meanwhile. With `asker`, a VM that can't move is asked
+    /// about in a window (see `stuck_asker`). Not while another update of the pool is under way.
+    fn launch_update<F>(&mut self, sid: u32, name: &str, title: String, if_closed: &str, asker: bool, ctx: &egui::Context, go: F)
+    where
+        F: FnOnce(&dyn Connection, &UpdateRun, &dyn Fn(&str, bool)) -> Result<String, String> + Send + 'static,
+    {
+        let Some(conn) = self.server(sid).map(|s| s.conn.clone()) else { return };
         if self.pool_runs.get(&sid).map_or(false, |r| r.ended().is_none()) {
             return;
         }
-        let log = self.add_log(sid, &server, None, &server, &format!("Updating {}", server), "In progress");
-        self.if_closed(
-            log,
-            "It stops after the step under way: the servers after it aren't updated, one may be left not taking VMs, and VMs shut down for a restart aren't started again.".into(),
-        );
+        let log = self.add_log(sid, name, None, name, &title, "In progress");
+        self.if_closed(log, if_closed.into());
         let prog = self.progress(log);
         let run = Arc::new(UpdateRun::new(prog.trace.clone()));
+        if asker {
+            run.set_asker(self.stuck_asker(sid, ctx));
+        }
         self.pool_runs.insert(sid, run.clone());
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
@@ -2278,10 +2501,60 @@ impl App {
             let restarting = move |host: &str, back: bool| {
                 let _ = say.send(Msg::UpdateRestarting { host: host.to_string(), back });
             };
-            let result = crate::pool_update::run(conn.as_ref(), &plan, &run, &restarting);
+            let result = go(conn.as_ref(), &run, &restarting);
             let _ = tx.send(Msg::PoolUpdated { sid, log, result });
             ctx.request_repaint();
         });
+    }
+
+    /// Updates a pool as `plan` says, in the background: its steps in the Updates dialog, the
+    /// calls in Activities.
+    fn update_pool(&mut self, sid: u32, plan: crate::pool_update::Plan, ctx: &egui::Context) {
+        let Some(server) = self.server(sid).map(|s| s.name()) else { return };
+        let title = format!("Updating {}", server);
+        let closed = "It stops after the step under way: the servers after it aren't updated, one may be left not taking VMs, and VMs shut down for a restart aren't started again.";
+        self.launch_update(sid, &server, title, closed, false, ctx, move |conn, run, restarting| crate::pool_update::run(conn, &plan, run, restarting));
+    }
+
+    /// Updates one XCP-ng server in the background (maintenance mode, install, restart, back): its
+    /// steps in the Updates dialog, the calls in Activities.
+    fn update_xcp_host(&mut self, sid: u32, host: &str, ctx: &egui::Context) {
+        if crate::conn::view_only() || self.pool_runs.get(&sid).map_or(false, |r| r.ended().is_none()) {
+            return;
+        }
+        let view = self.pool_view(sid);
+        let Some(name) = view.hosts.iter().find(|h| h.0 == host).map(|h| h.1.clone()) else { return };
+        if view.master_first(host).is_some() {
+            return;
+        }
+        let updates = view.xcp_found.as_ref().and_then(|f| f.iter().find(|h| h.host == host)).and_then(|h| h.result.as_ref().ok()).map_or(0, |p| p.len());
+        if updates == 0 {
+            return;
+        }
+        let plan = crate::pool_update::HostPlan { rref: host.to_string(), name: name.clone(), updates, vm_names: view.vm_names.clone(), beta: view.beta, moves: view.move_data() };
+        let closed = "It stops after the step under way: the server may be left in maintenance mode, with its VMs on the other servers (Exit Maintenance Mode, on its page, brings them back).";
+        self.launch_update(sid, &name, format!("Updating {}", name), closed, true, ctx, move |conn, run, restarting| crate::pool_update::run_host(conn, &plan, run, restarting));
+    }
+
+    /// Updates every XCP-ng server of a pool in the background, one after the other, the
+    /// coordinator first: its steps in the Updates dialog, the calls in Activities.
+    fn update_xcp_pool(&mut self, sid: u32, eject: bool, ctx: &egui::Context) {
+        if crate::conn::view_only() || self.pool_runs.get(&sid).map_or(false, |r| r.ended().is_none()) {
+            return;
+        }
+        let Ok(plan) = self.pool_view(sid).xcp_pool_plan(eject) else { return };
+        self.update_xcp_pool_with(sid, plan, ctx);
+    }
+
+    /// The same, as `plan` says (a scheduled update's, made from what it read when its time came).
+    fn update_xcp_pool_with(&mut self, sid: u32, plan: crate::pool_update::XcpPoolPlan, ctx: &egui::Context) {
+        if crate::conn::view_only() {
+            return;
+        }
+        let Some(server) = self.server(sid).map(|s| s.name()) else { return };
+        let title = format!("Updating {} (rolling)", server);
+        let closed = "It stops after the step under way: the servers after it aren't updated, and the one under way may be left in maintenance mode with its VMs on the other servers (Exit Maintenance Mode, on its page, brings them back).";
+        self.launch_update(sid, &server, title, closed, true, ctx, move |conn, run, restarting| crate::pool_update::run_pool(conn, &plan, run, restarting));
     }
 
     /// Opens a pool's Rolling Pool Upgrade: the one under way, else a new one (one that ended is
@@ -2299,7 +2572,7 @@ impl App {
         let d = s.and_then(|s| s.data.as_ref());
         let mut hosts: Vec<UpHost> = d.map(|d| d.hosts.iter().map(|h| UpHost { rref: h.rref.clone(), name: h.name.clone(), version: h.version.clone(), coordinator: h.is_master, up: h.is_up() }).collect()).unwrap_or_default();
         hosts.sort_by_key(|h| (!h.coordinator, h.name.to_lowercase()));
-        let brand = d.and_then(|d| d.hosts.iter().min_by_key(|h| !h.is_master)).map(|h| h.brand.clone()).filter(|b| !b.is_empty()).unwrap_or_else(|| "XenServer".into());
+        let brand = d.and_then(|d| d.hosts.iter().min_by_key(|h| !h.is_master)).map(|h| h.brand.clone()).filter(|b| !b.is_empty()).unwrap_or_else(|| "XCP-ng".into());
         UpgradeView {
             pools: self.servers.iter().filter(|s| s.data.is_some()).map(|s| (s.id, s.name())).collect(),
             name: s.map(|s| s.name()).unwrap_or_default(),
@@ -2678,7 +2951,7 @@ impl App {
     fn pick_export_path(&mut self, dir: PathBuf, name: String, ctx: &egui::Context) {
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let dialog = rfd::AsyncFileDialog::new().set_title("Export to a file").add_filter("XenServer VM (.xva)", &["xva"]).set_directory(dir).set_file_name(name);
+            let dialog = rfd::AsyncFileDialog::new().set_title("Export to a file").add_filter("XCP-ng VM (.xva)", &["xva"]).set_directory(dir).set_file_name(name);
             let path = pollster::block_on(dialog.save_file()).map(|f| f.path().to_path_buf());
             let _ = tx.send(Msg::ExportPicked(path));
             ctx.request_repaint();
@@ -2700,7 +2973,7 @@ impl App {
     fn pick_xva(&mut self, ctx: &egui::Context) {
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let mut dialog = rfd::AsyncFileDialog::new().set_title("Import a VM").add_filter("XenServer VM (.xva)", &["xva", "XVA"]);
+            let mut dialog = rfd::AsyncFileDialog::new().set_title("Import a VM").add_filter("XCP-ng VM (.xva)", &["xva", "XVA"]);
             let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
             if let Some(dir) = home.map(|h| h.join("Downloads")).filter(|d| d.is_dir()) {
                 dialog = dialog.set_directory(dir);
@@ -2853,6 +3126,36 @@ impl App {
             let _ = tx.send(Msg::SnapDescribed { sid, vm, snap, name, text, result });
             ctx.request_repaint();
         });
+    }
+
+    /// Ejects the ISOs of these VMs in the background, a thread for each pool; the ones that
+    /// can't be are named when it's over.
+    fn eject_isos(&mut self, vms: Vec<(u32, String, String)>, ctx: &egui::Context) {
+        if crate::conn::view_only() {
+            return;
+        }
+        let mut sids: Vec<u32> = vms.iter().map(|x| x.0).collect();
+        sids.dedup();
+        sids.sort();
+        sids.dedup();
+        for sid in sids {
+            let Some(s) = self.server(sid) else { continue };
+            let (conn, tx, ctx, server) = (s.conn.clone(), self.tx.clone(), ctx.clone(), s.name());
+            let mine: Vec<(String, String)> = vms.iter().filter(|x| x.0 == sid && !self.iso_ejecting.contains(&x.1)).map(|x| (x.1.clone(), x.2.clone())).collect();
+            if mine.is_empty() {
+                continue;
+            }
+            self.iso_ejecting.extend(mine.iter().map(|x| x.0.clone()));
+            let text = if let [(_, name)] = mine.as_slice() { format!("Ejecting the ISO from '{}'", name) } else { format!("Ejecting the ISOs from {} VMs", mine.len()) };
+            let key = format!("isoeject:{}", sid);
+            let prog = self.job(key, sid, &server, None, &server, &text);
+            std::thread::spawn(move || {
+                crate::conn::watch(&prog);
+                let (done, failed) = crate::isolib::eject_isos(&*conn, &mine, true);
+                let _ = tx.send(Msg::IsosEjected { sid, vms: mine.into_iter().map(|x| x.0).collect(), done, failed });
+                ctx.request_repaint();
+            });
+        }
     }
 
     /// Deletes an ISO file in the background.
@@ -3847,6 +4150,28 @@ impl App {
                         s.next_refresh = Instant::now();
                     }
                 }
+                Msg::AskStuck { sid, vms, answer } => {
+                    self.dialog = Dialog::StuckVms(Box::new(crate::pool_update::StuckDialog::new(sid, vms, answer)));
+                }
+                Msg::IsosEjected { sid, vms, done, failed } => {
+                    for v in &vms {
+                        self.iso_ejecting.remove(v);
+                    }
+                    let server = self.server(sid).map(|s| s.name()).unwrap_or_default();
+                    let key = format!("isoeject:{}", sid);
+                    let ok = format!("Ejected the ISO{} of {} VM{}", if done == 1 { "" } else { "s" }, done, if done == 1 { "" } else { "s" });
+                    if failed.is_empty() {
+                        self.job_done(&key, sid, &server, None, &server, &ok, "Done");
+                    } else {
+                        let list = failed.iter().map(|(n, w)| format!("{}: {}", n, w)).collect::<Vec<_>>().join("\n");
+                        self.job_done(&key, sid, &server, None, &server, &format!("{}; couldn't eject {} ({})", ok, failed.len(), failed.iter().map(|x| x.0.as_str()).collect::<Vec<_>>().join(", ")), "Failed");
+                        let lead = if done > 0 { format!("{} ejected; the rest couldn't be:", done) } else { "Couldn't eject:".to_string() };
+                        self.dialog = Dialog::Message { title: "Eject ISOs".into(), text: format!("{}\n\n{}", lead, list) };
+                    }
+                    if let Some(s) = self.server_mut(sid) {
+                        s.next_refresh = Instant::now();
+                    }
+                }
                 Msg::IsoDeleted { sid, sr, vdi, name, result } => {
                     self.iso_deleting.remove(&vdi);
                     let server = self.server(sid).map(|s| s.name()).unwrap_or_default();
@@ -4005,17 +4330,18 @@ impl App {
                 }
                 Msg::UpdateChecked { asked, result } => {
                     self.update_checking = false;
-                    let current = env!("CARGO_PKG_VERSION");
+                    let current = update::Version::this_copy().words();
                     match result {
-                        Ok(r) if update::newer(&r.version, current) => {
-                            self.update_note = asked.then(|| format!("Version {} is out.", r.version));
+                        Ok(update::Found::Offer(r)) => {
+                            self.update_note = asked.then(|| format!("Version {} is out.", update::words(&r.version)));
                             self.pending_update = Some(r);
                             if asked {
                                 // asked for in Settings: shown now, in its place
                                 self.dialog = Dialog::None;
                             }
                         }
-                        Ok(_) => self.update_note = asked.then(|| format!("You have the latest version ({}).", current)),
+                        Ok(update::Found::Current) => self.update_note = asked.then(|| format!("You have the latest version ({}).", current)),
+                        Ok(update::Found::NoStable) => self.update_note = asked.then(|| format!("No stable version is out yet, so this beta ({}) stays as it is.", current)),
                         // a look as the app starts that fails says nothing (offline, say)
                         Err(e) => self.update_note = asked.then(|| format!("Couldn't look: {}", e)),
                     }
@@ -4024,7 +4350,8 @@ impl App {
                     Ok(exe) => {
                         // the new version starts, this one closes
                         let args: Vec<String> = std::env::args().skip(1).collect();
-                        match std::process::Command::new(&exe).args(args).env(crate::single::TAKING_OVER, "1").spawn() {
+                        // (without what this AppImage's runtime set for itself: the new one sets its own)
+                        match std::process::Command::new(&exe).args(args).env(crate::single::TAKING_OVER, "1").env_remove("APPIMAGE").env_remove("APPDIR").env_remove("ARGV0").env_remove("OWD").spawn() {
                             Ok(_) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                             Err(e) => {
                                 if let Dialog::Update(d) = &mut self.dialog {
@@ -4269,46 +4596,18 @@ impl App {
                         }
                     }
                 }
-                Msg::LicenseProbed { sid, probe } => {
-                    if let Dialog::License(d) = &mut self.dialog {
-                        if d.sid == sid && d.target().0 == probe.address {
-                            d.probe = Some(probe);
-                            d.probing = false;
-                        }
-                    }
-                }
-                Msg::LicenseTried { sid, log, moved_to, results } => {
-                    let failed: Vec<String> = results.iter().filter_map(|(n, r)| r.as_ref().err().map(|e| format!("{}: {}", n, license_problem(e)))).collect();
-                    let server = self.server(sid).map(|s| s.name()).unwrap_or_default();
-                    match (&moved_to, failed.is_empty()) {
-                        (_, true) => self.end_log(log, "Done", None),
-                        (Some((a, _)), false) => {
-                            let before = self.log.get(log).and_then(|e| e.text.split_once("(before: ").map(|(_, b)| b.trim_end_matches(')').to_string()));
-                            let back = before.map(|b| format!(" (before: {}; Change, in its License dialog, can put that back)", b)).unwrap_or_default();
-                            self.end_log(log, "Failed", Some(format!("{}'s servers now point at license server {}{}, but not every one got a license from it. {}", server, a, back, failed.join("; "))))
-                        }
-                        (None, false) => self.end_log(log, "Failed", Some(format!("Not every server of {} got its license again. {}", server, failed.join("; ")))),
-                    }
-                    let mut probe = false;
-                    if let Dialog::License(d) = &mut self.dialog {
-                        if d.sid == sid {
-                            d.working = None;
-                            d.tried = Some(results.iter().map(|(n, r)| (n.clone(), r.as_ref().map(|_| ()).map_err(license_problem))).collect());
-                            if let Some((a, p)) = &moved_to {
-                                d.changed_to(a, p);
-                                probe = true;
-                            }
-                        }
-                    }
-                    if probe {
-                        self.license_probe(ctx);
-                    }
-                    self.refresh_soon(sid);
-                }
                 Msg::PoolUpdatesRead { sid, result } => {
                     self.pool_updates_busy.remove(&sid);
                     let result = result.map_err(|e| if e.code == "NO_REPOSITORY_ENABLED" { "its update channel hasn't been fetched from yet".to_string() } else { e.message() });
                     self.pool_updates.insert(sid, (Instant::now(), result));
+                }
+                Msg::XcpScheduledRead { sid, hosts } => {
+                    self.xcp_sched_busy.remove(&sid);
+                    self.xcp_sched_reads.insert(sid, (Instant::now(), hosts));
+                }
+                Msg::XcpUpdatesRead { sid, hosts } => {
+                    self.xcp_updates_busy.remove(&sid);
+                    self.xcp_updates.insert(sid, (Instant::now(), hosts));
                 }
                 Msg::PoolSynced { sid, log, result } => {
                     self.pool_syncing.remove(&sid);
@@ -4328,6 +4627,8 @@ impl App {
                 }
                 Msg::PoolUpdated { sid, log, result } => {
                     self.pool_updates.remove(&sid);
+                    // (an XCP-ng pool's lists are read again, to show what's left)
+                    self.xcp_updates.remove(&sid);
                     self.refresh_soon(sid);
                     let server = self.server(sid).map(|s| s.name()).unwrap_or_default();
                     match &result {
@@ -4374,14 +4675,14 @@ impl App {
                                         format!("{} can't send a disk away while its VM runs (its kind of storage doesn't support live storage migration). Shut the VM down to move its disks.", sr)
                                     }
                                 }
-                                "STORAGE_GONE" => format!("{} is storage that no longer exists, and XenServer uses it when moving a VM's disks. Make another storage the pool's default (Make Default, on its page), then move it again.", e.details.first().cloned().unwrap_or_default()),
+                                "STORAGE_GONE" => format!("{} is storage that no longer exists, and XCP-ng uses it when moving a VM's disks. Make another storage the pool's default (Make Default, on its page), then move it again.", e.details.first().cloned().unwrap_or_default()),
                                 // a setting pointing to storage that's gone (the pool's default storage…)
                                 "HANDLE_INVALID" if e.details.first().map_or(false, |c| c == "SR") => {
                                     let r = e.details.get(1).cloned().unwrap_or_default();
                                     let what = self.server(sid).and_then(|s| s.data.as_ref()).and_then(|d| d.gone_storage().into_iter().find(|g| g.1 == r)).map(|g| g.0);
                                     match what {
-                                        Some(w) => format!("{} is storage that no longer exists, and XenServer uses it when moving a VM's disks (for its snapshots and saved memory). Set another in XenCenter (the pool's or the server's Properties), or with xe, then move it again.", w),
-                                        None => "XenServer was pointed to storage that no longer exists (the pool's default storage, a server's storage for suspended VMs, or one of the VM's snapshots). Check those in XenCenter, then move it again.".to_string(),
+                                        Some(w) => format!("{} is storage that no longer exists, and XCP-ng uses it when moving a VM's disks (for its snapshots and saved memory). Set another in XenCenter (the pool's or the server's Properties), or with xe, then move it again.", w),
+                                        None => "XCP-ng was pointed to storage that no longer exists (the pool's default storage, a server's storage for suspended VMs, or one of the VM's snapshots). Check those in XenCenter, then move it again.".to_string(),
                                     }
                                 }
                                 _ => e.message(),
@@ -4641,7 +4942,7 @@ impl App {
                     if shot && is_demo {
                         match self.shot_show.as_str() {
                             "home" | "iso-library" | "vm-storage" | "new-storage" | "new-storage-inside" | "new-storage-error" => self.select("root".into()),
-                            "storage" | "pool" | "pool-details" | "pool-updates" | "pool-updating" | "pool-update-stopped" | "pool-update-schedule" | "pool-update-scheduled" | "pool-update-missed" | "pool-upgrade" | "pool-upgrade-checked" | "pool-upgrade-blocked" | "pool-upgrading" | "pool-upgrade-by-hand" | "status-report" | "root-password" | "pool-actions" | "helper" | "license" | "license-renewed" | "license-changed" | "license-details" | "license-change" => self.select(format!("srv:{}", id)),
+                            "storage" | "pool" | "pool-details" | "pool-updates" | "pool-updates-beta" | "pool-stuck-vms" | "pool-confirm" | "pool-confirm-schedule" | "pool-update-due" | "pool-updating" | "pool-update-stopped" | "pool-update-schedule" | "pool-update-scheduled" | "pool-update-missed" | "pool-upgrade" | "pool-upgrade-checked" | "pool-upgrade-blocked" | "pool-upgrading" | "pool-upgrade-by-hand" | "status-report" | "root-password" | "pool-actions" | "helper" => self.select(format!("srv:{}", id)),
                             "isos" | "iso-disconnect" | "iso-delete" | "iso-describe" | "iso-upload" | "iso-upload-choose" | "iso-upload-web" | "iso-upload-done" | "sr-unmounted" | "sr-detached" | "sr-auto-repair" | "sr-repair-failed" => self.select(format!("sr:{}:sr-iso", id)),
                             "search" | "logs" => self.select("root".into()),
                             "host-down" => self.select(format!("host:{}:host-b", id)),
@@ -4790,7 +5091,7 @@ impl App {
             return Some((s.id, vm.rref.clone(), vm.name.clone(), vm.os.clone(), vm.power));
         }
         let (s, h) = self.host_of(node)?;
-        Some((s.id, h.control_domain.clone(), h.name.clone(), format!("XenServer {}", h.version), PowerState::Running))
+        Some((s.id, h.control_domain.clone(), h.name.clone(), format!("XCP-ng {}", h.version), PowerState::Running))
     }
 
     /// Whether a VM can be exported now: off or suspended as it is, running from a snapshot.
@@ -5092,6 +5393,12 @@ impl App {
                         self.dialog = Dialog::NewVm(Box::new(NewVmDialog::new(sid.unwrap_or_default(), d, iso.as_deref())));
                     }
                 }
+                Intent::EjectIsos(vms) => self.eject_isos(vms, ctx),
+                Intent::AskEjectIsos(vms) => {
+                    let n = vms.len();
+                    let text = format!("Eject the ISO from {} VM{}?\n\nA VM that is still installing from its ISO loses it, and the install stops. The ISO files themselves aren't touched.", n, if n == 1 { "" } else { "s" });
+                    self.dialog = Dialog::ConfirmEjectIsos { vms, text };
+                }
                 Intent::AskDeleteIso(sid, sr, vdi) => {
                     let found = self.server(sid).and_then(|s| s.data.as_ref()).and_then(|d| d.sr(&sr)).and_then(|x| x.files.iter().find(|f| f.vdi == vdi).map(|f| (x, f)));
                     if let Some((x, f)) = found {
@@ -5271,7 +5578,7 @@ impl App {
                 Intent::ShowLog(index) => self.dialog = Dialog::LogDetail { index, copied: None },
                 Intent::EditVm(sid, vm, change) => self.edit_vm(sid, vm, change, ctx),
                 Intent::AskWholeDisk(sid, vm, host, Some(vdi)) => self.dialog = Dialog::WholeDisk(Box::new(WholeDialog::give(sid, vm, host, vdi))),
-                Intent::AskWholeDisk(sid, vm, host, None) => self.look_for_disks(sid, vm, host, ctx),
+                Intent::AskWholeDisk(sid, vm, host, None) => self.ask_look_for_disks(sid, vm, host, ctx),
                 Intent::AskEditVm(sid, vm, change, title, text) => self.dialog = Dialog::ConfirmEditVm { sid, vm, change, title, text },
                 i @ (Intent::AskToolstack(..) | Intent::AskRenewCert(..) | Intent::BackupHost(..) | Intent::StatusReport(..) | Intent::ChangePassword(..)) => self.open_tool(i),
                 Intent::NewVmFromSnapshot(sid, snap) => {
@@ -5367,12 +5674,6 @@ impl App {
                         self.open_upgrade(sid);
                     }
                 }
-                Intent::License(sid) => {
-                    let pools: Vec<u32> = self.servers.iter().filter(|s| s.data.is_some()).map(|s| s.id).collect();
-                    if let Some(sid) = sid.or(sel.sid).filter(|id| pools.contains(id)).or(pools.first().copied()) {
-                        self.open_license(sid, ctx);
-                    }
-                }
                 // the toolbar's ISO Library and VM Storage: All servers' page of them
                 Intent::IsoLibrary => {
                     self.select("root".into());
@@ -5403,7 +5704,7 @@ impl App {
                     if !matches!(self.tab, Tab::Convert | Tab::Conversions) {
                         self.tab = Tab::Convert;
                     }
-                    self.convert_open(ctx);
+                    self.convert_open();
                 }
                 Intent::OpenVmSnapshots(sid, vm) => {
                     self.select(format!("vm:{}:{}", sid, vm));
@@ -5614,7 +5915,7 @@ impl App {
                 Intent::About => {
                     self.dialog = Dialog::Message {
                         title: "About".into(),
-                        text: format!("xcp-manager {}\n\nBased on Simple VM Manager (MIT).\n\n{}", env!("CARGO_PKG_VERSION"), "A simpler console for virtualization servers: add servers, browse their pools, servers, virtual machines, storage and networks, and start, stop, restart, suspend or resume virtual machines.\n\nRuns on Windows, Linux and macOS, in a light or dark theme. It talks to servers over HTTPS (port 443) and accepts their certificates without asking."),
+                        text: format!("xcp-manager {}\n\nBased on Simple VM Manager (MIT).\n\n{}", update::this_copy_label(), "A simpler console for virtualization servers: add servers, browse their pools, servers, virtual machines, storage and networks, and start, stop, restart, suspend or resume virtual machines.\n\nRuns on Windows, Linux and macOS, in a light or dark theme. It talks to servers over HTTPS (port 443) and accepts their certificates without asking."),
                     }
                 }
             }
@@ -5671,7 +5972,7 @@ impl App {
             if tool_button(ui, "newvm", "New VM", has_pool, false, compact(2), &pal).on_hover_text("Create a virtual machine that installs from an ISO file").clicked() {
                 out.push(Intent::NewVm(sel.sid, None));
             }
-            if tool_button(ui, "convert", "Convert", true, on(Tab::Convert), compact(2), &pal).on_hover_text("Bring VMs over from VMware, Proxmox, or disk files (.ova, .vmdk, .vhdx, .qcow2…)").clicked() {
+            if tool_button(ui, "convert", "Convert", true, on(Tab::Convert), compact(2), &pal).on_hover_text("Bring VMs over from other hypervisors' disk files (.ova, .vmdk, .vhdx, .qcow2…)").clicked() {
                 out.push(Intent::Convert);
             }
             if tool_button(ui, "iso", "ISO Library", has_pool, on(Tab::IsoLibrary), compact(2), &pal).on_hover_text("Your installation discs (.iso files) in every library, and adding a library").clicked() {
@@ -5728,7 +6029,7 @@ impl App {
                 let g = ui.painter().layout_no_wrap(text, FontId::new(10.0, FontFamily::Name("bold".into())), Color32::WHITE);
                 let at = if compact(2) { resp.rect.center() + vec2(8.0, -8.0) } else { resp.rect.min + vec2(23.0, 8.0) };
                 let pill = Rect::from_center_size(at, vec2((g.size().x + 8.0).max(15.0), 15.0));
-                ui.painter().rect(pill, Rounding::same(7.5), col, Stroke::new(1.5_f32, pal.toolbar));
+                ui.painter().rect(pill, CornerRadius::from(7.5), col, Stroke::new(1.5_f32, pal.toolbar), egui::StrokeKind::Middle);
                 ui.painter().galley(pill.center() - g.size() / 2.0, g, Color32::WHITE);
             }
             let tip = match need.len() {
@@ -5772,7 +6073,7 @@ impl App {
 
     /// What's wrong with a pool right now, for its Details (each what it's about, and what's
     /// wrong): the connection lost, servers off or not answering, storage not mounted where it
-    /// should be, its license running out or run out, its servers on different versions.
+    /// should be, its servers on different versions.
     fn pool_issues(&self, s: &ServerEntry) -> Vec<(String, String)> {
         let mut out = vec![];
         let Some(d) = &s.data else { return out };
@@ -5817,13 +6118,6 @@ impl App {
             seen.push(r);
             let what = if pools && what.contains("default") { "Default storage".to_string() } else { what };
             out.push((what, "No longer exists: use Make Default on another storage".to_string()));
-        }
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|t| t.as_secs() as i64).unwrap_or(0);
-        if let Some((text, standing)) = d.license(now) {
-            let trial = d.hosts.iter().any(|h| ["trial", "free"].iter().any(|w| h.edition.to_lowercase().contains(w)));
-            if standing == Standing::Bad || (standing == Standing::Watch && !trial) {
-                out.push(("License".to_string(), text));
-            }
         }
         let versions = d.versions();
         if versions.len() > 1 {
@@ -5891,12 +6185,6 @@ impl App {
                     out.push((format!("sr:{}:{}", s.id, x.rref), format!("{} isn't answering", x.name), detail));
                 }
             }
-            let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|t| t.as_secs() as i64).unwrap_or(0);
-            match d.license(now) {
-                Some((text, Standing::Bad)) => out.push((format!("srv:{}", s.id), format!("{}'s license ran out", s.name()), text)),
-                Some((text, Standing::Watch)) if d.license(now + 30 * 86_400).map_or(false, |l| l.1 == Standing::Bad) => out.push((format!("srv:{}", s.id), format!("{}'s license runs out soon", s.name()), text)),
-                _ => {}
-            }
         }
         out
     }
@@ -5906,6 +6194,7 @@ impl App {
     /// server doesn't answer; then the last few that ended, and a way to the whole log. `open`:
     /// it opens by itself, as a click on it would (something the user started is under way, logged
     /// from that line on), and shuts by itself once that's ended (see `AutoShut`).
+    #[allow(deprecated)]
     fn activities_button(&self, ui: &mut Ui, open: Option<usize>, out: &mut Vec<Intent>) {
         let pal = self.pal;
         let running: Vec<usize> = (0..self.log.len()).filter(|&i| self.log[i].status == "In progress" && self.log[i].activity).collect();
@@ -5974,7 +6263,7 @@ impl App {
                 let h = 4.0 + g.size().y + if running { 20.0 } else { 0.0 } + if fraction.is_some() { 10.0 } else { 0.0 } + 6.0;
                 let (r, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
                 if resp.hovered() {
-                    ui.painter().rect_filled(r, Rounding::same(5.0), pal.hover);
+                    ui.painter().rect_filled(r, CornerRadius::from(5.0), pal.hover);
                 }
                 let top = r.min + vec2(0.0, 4.0);
                 let mark = Rect::from_min_size(top + vec2(4.0, 1.0), vec2(16.0, 16.0));
@@ -5984,7 +6273,7 @@ impl App {
                     ui.painter().circle_filled(mark.center(), 3.5, status_color(&e.status, &pal));
                 }
                 let gh = g.size().y;
-                let first = g.rows.first().map_or(gh, |r| r.rect.height());
+                let first = g.rows.first().map_or(gh, |r| r.rect().height());
                 ui.painter().galley(top + vec2(26.0, 0.0), g, ink);
                 if let Some(t) = time {
                     ui.painter().galley(pos2(r.max.x - 6.0 - t.size().x, top.y + (first - t.size().y) / 2.0), t, pal.ink_faint);
@@ -6000,12 +6289,12 @@ impl App {
                 }
                 if let Some(f) = fraction {
                     let bar = Rect::from_min_size(pos2(top.x + 26.0, y), vec2(w - 34.0, 4.0));
-                    ui.painter().rect_filled(bar, Rounding::same(2.0), pal.border);
-                    ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * f.clamp(0.0, 1.0), 4.0)), Rounding::same(2.0), pal.accent);
+                    ui.painter().rect_filled(bar, CornerRadius::from(2.0), pal.border);
+                    ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * f.clamp(0.0, 1.0), 4.0)), CornerRadius::from(2.0), pal.accent);
                 }
                 if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Show what happened, and what the server said").clicked() {
                     out.push(Intent::ShowLog(i));
-                    ui.close_menu();
+                    close_menu(ui);
                 }
             };
             // always two parts: what's under way (or that nothing is), then what ended
@@ -6039,12 +6328,12 @@ impl App {
             if ui.add(egui::Label::new(egui::RichText::new("All of it in History").size(12.5).color(pal.accent)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 out.push(Intent::Select("root".into()));
                 out.push(Intent::Tab(Tab::Logs));
-                ui.close_menu();
+                close_menu(ui);
             }
         };
         // with room around it
         let body = |ui: &mut Ui, out: &mut Vec<Intent>| {
-            egui::Frame::none().inner_margin(egui::Margin::symmetric(6.0, 4.0)).show(ui, |ui| inner(ui, out));
+            egui::Frame::new().inner_margin(egui::Margin::from(egui::vec2(6.0, 4.0))).show(ui, |ui| inner(ui, out));
         };
         let bar = ui.id(); // (where egui keeps which of this row's menus is open)
         // where it's shown, when it is (egui's menu gives back its contents' answer only as it
@@ -6109,7 +6398,7 @@ impl App {
             ctx.request_repaint();
         }
         if m.response.hovered() || shown.is_some() {
-            ui.painter().set(slot, egui::epaint::RectShape::filled(r, Rounding::same(6.0), pal.hover));
+            ui.painter().set(slot, egui::epaint::RectShape::filled(r, CornerRadius::from(6.0), pal.hover));
         }
         if self.shot_path.is_some() && matches!(self.shot_show.as_str(), "activities" | "activities-moving" | "exporting" | "importing" | "snapshots-exporting" | "snapshots-deleted") {
             // the check's screenshot shows it open
@@ -6139,14 +6428,14 @@ impl App {
     fn sidebar(&mut self, ui: &mut Ui, tree: &Node, out: &mut Vec<Intent>) {
         let pal = self.pal;
         ui.spacing_mut().item_spacing.y = 0.0;
-        egui::Frame::none().inner_margin(egui::Margin::symmetric(6.0, 6.0)).show(ui, |ui| {
+        egui::Frame::new().inner_margin(egui::Margin::from(egui::vec2(6.0, 6.0))).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let w = ui.available_width() - 30.0;
-                egui::Frame::none()
+                egui::Frame::new()
                     .fill(pal.input)
-                    .stroke(Stroke::new(1.0_f32, pal.border_strong))
-                    .rounding(Rounding::same(6.0))
-                    .inner_margin(egui::Margin::symmetric(6.0, 3.0))
+                    .corner_radius(CornerRadius::from(6.0))
+                    .inner_margin(egui::Margin::from(egui::vec2(6.0, 3.0)))
+                    .line(Stroke::new(1.0_f32, pal.border_strong))
                     .show(ui, |ui| {
                         ui.set_width(w - 14.0);
                         ui.horizontal(|ui| {
@@ -6167,14 +6456,14 @@ impl App {
             ui.horizontal(|ui| {
                 // Infrastructure | Objects: a two-part switch, the chosen half raised.
                 let (r, _) = ui.allocate_exact_size(vec2(ui.available_width() - 32.0, 28.0), Sense::hover());
-                ui.painter().rect_filled(r, Rounding::same(7.0), pal.rail);
+                ui.painter().rect_filled(r, CornerRadius::from(7.0), pal.rail);
                 let half = r.width() / 2.0;
                 for (i, (label, objects)) in [("Infrastructure", false), ("Objects", true)].into_iter().enumerate() {
                     let hr = Rect::from_min_size(pos2(r.min.x + i as f32 * half, r.min.y), vec2(half, r.height())).shrink(2.5);
                     let resp = ui.interact(hr, ui.id().with(("view", label)), Sense::click());
                     let on = self.objects_view == objects;
                     if on {
-                        ui.painter().rect(hr, Rounding::same(5.0), pal.surface, Stroke::new(1.0_f32, pal.border));
+                        ui.painter().rect(hr, CornerRadius::from(5.0), pal.surface, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
                     }
                     let col = if on || resp.hovered() { pal.ink } else { pal.ink_soft };
                     ui.painter().text(hr.center(), Align2::CENTER_CENTER, label, FontId::proportional(12.5), col);
@@ -6269,7 +6558,7 @@ impl App {
             pal.sidebar
         };
         if selected || resp.hovered() {
-            p.rect_filled(row, Rounding::same(5.0), bg);
+            p.rect_filled(row, CornerRadius::from(5.0), bg);
         }
         if has_kids {
             let c = pos2(x0 + 5.0, rect.center().y);
@@ -6303,14 +6592,14 @@ impl App {
                 let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("drag-vm")));
                 let g = painter.layout_no_wrap(format!("Move '{}' to a server…", node.text), FontId::proportional(12.5), pal.on_accent);
                 let r = Rect::from_min_size(at + vec2(14.0, 10.0), g.size() + vec2(16.0, 8.0));
-                painter.rect_filled(r, Rounding::same(6.0), pal.accent);
+                painter.rect_filled(r, CornerRadius::from(6.0), pal.accent);
                 painter.galley(r.min + vec2(8.0, 4.0), g, pal.on_accent);
             }
         }
         if node.kind == Kind::Host {
             // a VM of its pool held over it: outlined; dropped: the Move dialog, to it
             if resp.dnd_hover_payload::<DragVm>().map_or(false, |p| Some(p.sid) == node.sid) {
-                p.rect_stroke(row, Rounding::same(5.0), Stroke::new(1.5_f32, pal.accent));
+                p.rect_stroke(row, CornerRadius::from(5.0), Stroke::new(1.5_f32, pal.accent), egui::StrokeKind::Middle);
             }
             if let Some(p) = resp.dnd_release_payload::<DragVm>() {
                 if Some(p.sid) == node.sid {
@@ -6355,24 +6644,24 @@ impl App {
                     let busy = self.server(sid).map_or(false, |s| s.busy.contains_key(&t));
                     if ui.add_enabled(!busy, egui::Button::new("New VM from Template…")).clicked() {
                         out.push(Intent::NewVmFromTemplate(sid, t.clone()));
-                        ui.close_menu();
+                        close_menu(ui);
                     }
                     if ui.add_enabled(!busy, egui::Button::new("Instant VM from Template")).on_hover_text(INSTANT_TIP).clicked() {
                         out.push(Intent::InstantVm(sid, t.clone()));
-                        ui.close_menu();
+                        close_menu(ui);
                     }
                     if ui.add_enabled(!busy, egui::Button::new("Copy Template…")).clicked() {
                         out.push(Intent::CopyVm(sid, t.clone()));
-                        ui.close_menu();
+                        close_menu(ui);
                     }
                     if ui.add_enabled(!busy, egui::Button::new("Export to a File…")).clicked() {
                         out.push(Intent::ExportVm(sid, t.clone()));
-                        ui.close_menu();
+                        close_menu(ui);
                     }
                     ui.separator();
                     if ui.add_enabled(!busy, egui::Button::new(egui::RichText::new("Delete Template…").color(self.pal.red))).clicked() {
                         out.push(Intent::AskDeleteTemplate(sid, t));
-                        ui.close_menu();
+                        close_menu(ui);
                     }
                 }
             }
@@ -6386,31 +6675,31 @@ impl App {
                     let uploading = self.uploads.get(&sr).map_or(false, Upload::active);
                     if iso && ui.add_enabled(!busy && !uploading && trouble.is_none(), egui::Button::new("Upload…")).clicked() {
                         out.push(Intent::Upload(sid, sr.clone()));
-                        ui.close_menu();
+                        close_menu(ui);
                     }
                     if let Some(t) = &trouble {
                         let label = if busy { "Working…" } else if t.detached { "Repair…" } else { "Repair" };
                         if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
                             out.push(Intent::RepairSr(sid, sr.clone()));
-                            ui.close_menu();
+                            close_menu(ui);
                         }
                     } else if x.stuck(unix_now()).is_some() {
                         // (a rescan would only wait as well)
                     } else if ui.add_enabled(!busy, egui::Button::new(if busy { "Working…" } else { "Rescan" })).clicked() {
                         out.push(Intent::RescanSr(sid, sr.clone()));
-                        ui.close_menu();
+                        close_menu(ui);
                     }
                     // (one under way: shown again)
                     let following = self.reconnects.contains_key(&sr);
                     if x.can_reconnect() && ui.add_enabled((!busy && !uploading) || following, egui::Button::new("Reconnect…")).on_hover_text("Each server unmounts it and mounts it again, looking up its address afresh").clicked() {
                         out.push(Intent::AskReconnectSr(sid, sr.clone()));
-                        ui.close_menu();
+                        close_menu(ui);
                     }
                     if iso {
                         ui.separator();
                         if ui.add_enabled(!busy && !uploading, egui::Button::new(egui::RichText::new("Disconnect…").color(self.pal.red))).clicked() {
                             out.push(Intent::AskForgetSr(sid, sr));
-                            ui.close_menu();
+                            close_menu(ui);
                         }
                     }
                 }
@@ -6420,7 +6709,7 @@ impl App {
                     if ui.add_enabled(self.can_run(a, node), egui::Button::new(a.label).shortcut_text(a.shortcut.text())).clicked() {
                         out.push(Intent::Select(node.key.clone()));
                         out.push(Intent::Action(i));
-                        ui.close_menu();
+                        close_menu(ui);
                     }
                 }
                 if let (Some(sid), Some(vm)) = (node.sid, node.rref.clone()) {
@@ -6436,7 +6725,7 @@ impl App {
                     if ui.add_enabled(snap_ok && !deleting, egui::Button::new("Take Snapshot…")).on_disabled_hover_text(tip(NOT_NOW)).clicked() {
                         out.push(Intent::Select(node.key.clone()));
                         out.push(Intent::TakeSnapshot(sid, vm.clone()));
-                        ui.close_menu();
+                        close_menu(ui);
                     }
                     let move_ok = self.vm_of(node).map_or(false, |(s, d, v)| matches!(v.power, PowerState::Running | PowerState::Halted) && !s.busy.contains_key(&v.rref) && d.host_down_for(v).is_none());
                     // while it runs: Migrate to Server, its pool's servers (one click moves it live)
@@ -6454,37 +6743,37 @@ impl App {
                     if ui.add_enabled(move_ok && !deleting, egui::Button::new("Move…")).clicked() {
                         out.push(Intent::Select(node.key.clone()));
                         out.push(Intent::MoveVm(sid, vm.clone(), None));
-                        ui.close_menu();
+                        close_menu(ui);
                     }
                     let off = !whole && self.vm_of(node).map_or(false, |(s, _, v)| v.power == PowerState::Halted && !s.busy.contains_key(&v.rref));
                     for (label, intent) in [("Copy VM…", Intent::CopyVm(sid, vm.clone())), ("Make Template…", Intent::MakeTemplate(sid, vm.clone())), ("Convert to Template…", Intent::ConvertToTemplate(sid, vm.clone()))] {
                         if ui.add_enabled(off && !deleting, egui::Button::new(label)).on_disabled_hover_text(tip(SHUT_DOWN_FIRST)).clicked() {
                             out.push(Intent::Select(node.key.clone()));
                             out.push(intent);
-                            ui.close_menu();
+                            close_menu(ui);
                         }
                     }
                     if ui.add_enabled(self.export_ok(node) && !deleting, egui::Button::new("Export to a File…")).on_disabled_hover_text(tip(CANT_EXPORT)).clicked() {
                         out.push(Intent::Select(node.key.clone()));
                         out.push(Intent::ExportVm(sid, vm.clone()));
-                        ui.close_menu();
+                        close_menu(ui);
                     }
                     let del = ui.add_enabled(!deleting && busy.is_none(), egui::Button::new(egui::RichText::new("Delete VM…").color(pal.red)));
                     if del.on_disabled_hover_text(busy.as_deref().unwrap_or("")).clicked() {
                         out.push(Intent::Select(node.key.clone()));
                         out.push(Intent::AskDeleteVm(sid, vm));
-                        ui.close_menu();
+                        close_menu(ui);
                     }
                 }
             }
             Kind::Root | Kind::Category => {
                 if ui.button("Connect…").clicked() {
                     out.push(Intent::AddServer);
-                    ui.close_menu();
+                    close_menu(ui);
                 }
                 if ui.button("Connect to Demo Server").clicked() {
                     out.push(Intent::Demo);
-                    ui.close_menu();
+                    close_menu(ui);
                 }
                 if node.kind == Kind::Root {
                     // the whole tree, like the button beside Infrastructure | Objects
@@ -6493,11 +6782,11 @@ impl App {
                     ui.separator();
                     if ui.add_enabled(!searching && !closed.is_empty(), egui::Button::new("Expand All")).clicked() {
                         out.push(Intent::Unfold(closed, true));
-                        ui.close_menu();
+                        close_menu(ui);
                     }
                     if ui.add_enabled(!searching && !open.is_empty(), egui::Button::new("Collapse All")).clicked() {
                         out.push(Intent::Unfold(open, false));
-                        ui.close_menu();
+                        close_menu(ui);
                     }
                 }
             }
@@ -6507,27 +6796,27 @@ impl App {
                     if let Some((ConnState::Disconnected, false)) = st {
                         if ui.button("Connect again…").clicked() {
                             out.push(Intent::Reconnect(sid));
-                            ui.close_menu();
+                            close_menu(ui);
                         }
                     }
                     let has_data = self.server(sid).map_or(false, |s| s.data.is_some());
                     if has_data && ui.button("New VM…").clicked() {
                         out.push(Intent::NewVm(Some(sid), None));
-                        ui.close_menu();
+                        close_menu(ui);
                     }
                     if ui.button("Refresh Now").clicked() {
                         out.push(Intent::Refresh(Some(sid)));
-                        ui.close_menu();
+                        close_menu(ui);
                     }
                     let has_saved = self.server(sid).map_or(false, |s| self.saved.contains_key(&(s.conn.hostname(), s.conn.username())));
                     if has_saved && ui.button("Forget saved password").clicked() {
                         out.push(Intent::ForgetPassword(sid));
-                        ui.close_menu();
+                        close_menu(ui);
                     }
                     let label = if matches!(st, Some((ConnState::Disconnected, _))) { "Remove" } else { "Disconnect" };
                     if ui.button(label).clicked() {
                         out.push(Intent::Remove(sid));
-                        ui.close_menu();
+                        close_menu(ui);
                     }
                 }
             }
@@ -6820,7 +7109,7 @@ impl App {
                         c.paste_clipboard(ui.ctx());
                     }
                     if on {
-                        r.response.on_hover_text("Gives the text on this computer's clipboard to the VM's XenServer VM Tools and presses Ctrl+V: at once, accents and all. Older VM Tools and the login screen don't take it: Type the clipboard does");
+                        r.response.on_hover_text("Gives the text on this computer's clipboard to the VM's guest tools and presses Ctrl+V: at once, accents and all. Older guest tools and the login screen don't take it: Type the clipboard does");
                     }
                 }
                 let (glyph, tip) = if c.vm_tools {
@@ -7029,7 +7318,7 @@ impl App {
                     let resp = ui.interact(hit, ui.id().with("rename"), if free { Sense::click() } else { Sense::hover() });
                     let hot = free && resp.hovered();
                     if hot {
-                        p.rect_filled(pen, Rounding::same(5.0), pal.hover);
+                        p.rect_filled(pen, CornerRadius::from(5.0), pal.hover);
                     }
                     paint_glyph(&p, Rect::from_center_size(pen.center(), vec2(14.0, 14.0)), "edit", if hot { pal.ink } else if free { pal.ink_soft } else { pal.ink_faint });
                     let resp = resp.on_hover_text(if free { "Rename" } else { "It can't be renamed while something's being done to it" });
@@ -7144,7 +7433,7 @@ impl App {
             }
             if on {
                 let line = Rect::from_center_size(pos2(r.center().x, row.max.y - 1.0), vec2(tw + 4.0, 2.5));
-                ui.painter().rect_filled(line, Rounding::same(1.25), pal.accent);
+                ui.painter().rect_filled(line, CornerRadius::from(1.25), pal.accent);
             }
             if resp.clicked() {
                 out.push(Intent::Tab(*t));
@@ -7196,7 +7485,7 @@ impl App {
             let p = ui.painter().clone();
             for (i, (title, value, note, bar)) in cards.iter().enumerate() {
                 let r = Rect::from_min_size(area.min + vec2(pad + (i % cols) as f32 * (card_w + gap), (i / cols) as f32 * (card_h + gap)), vec2(card_w, card_h));
-                p.rect(r, Rounding::same(10.0), pal.surface, Stroke::new(1.0_f32, pal.border));
+                p.rect(r, CornerRadius::from(10.0), pal.surface, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
                 p.text(r.min + vec2(16.0, 16.0), Align2::LEFT_TOP, *title, FontId::proportional(12.5), pal.ink_soft);
                 p.text(r.min + vec2(16.0, 36.0), Align2::LEFT_TOP, value, FontId::new(24.0, FontFamily::Name("bold".into())), pal.ink);
                 let note_y = if bar.is_some() { r.max.y - 34.0 } else { r.max.y - 26.0 };
@@ -7215,7 +7504,7 @@ impl App {
             let listed = hosts.len() + not_connected;
             let (list, _) = ui.allocate_exact_size(vec2(full, listed as f32 * row_h), Sense::hover());
             let list = Rect::from_min_max(list.min + vec2(pad, 0.0), list.max - vec2(pad, 0.0));
-            ui.painter().rect(list, Rounding::same(10.0), pal.surface, Stroke::new(1.0_f32, pal.border));
+            ui.painter().rect(list, CornerRadius::from(10.0), pal.surface, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
             let mut y = list.min.y;
             let mut divider = false;
             for (s, h) in &hosts {
@@ -7227,7 +7516,7 @@ impl App {
                 }
                 divider = true;
                 if resp.hovered() {
-                    p.rect_filled(r.shrink(2.0), Rounding::same(8.0), pal.hover);
+                    p.rect_filled(r.shrink(2.0), CornerRadius::from(8.0), pal.hover);
                 }
                 let icon = self.host_icon(h);
                 paint_icon(p, Rect::from_center_size(pos2(r.min.x + 24.0, r.center().y), vec2(16.0, 16.0)), icon, &pal, if resp.hovered() { pal.hover } else { pal.surface });
@@ -7276,7 +7565,7 @@ impl App {
             let (list, _) = ui.allocate_exact_size(vec2(full, recent.len().max(1) as f32 * 36.0), Sense::hover());
             let list = Rect::from_min_max(list.min + vec2(pad, 0.0), list.max - vec2(pad, 0.0));
             let p = ui.painter();
-            p.rect(list, Rounding::same(10.0), pal.surface, Stroke::new(1.0_f32, pal.border));
+            p.rect(list, CornerRadius::from(10.0), pal.surface, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
             if recent.is_empty() {
                 p.text(pos2(list.min.x + 16.0, list.center().y), Align2::LEFT_CENTER, "Nothing yet", FontId::proportional(13.0), pal.ink_soft);
             }
@@ -7324,7 +7613,7 @@ impl App {
         ui.add_space(12.0);
         ui.label(egui::RichText::new("Welcome to xcp-manager").font(FontId::new(20.0, FontFamily::Name("bold".into()))).color(pal.ink));
         ui.add_space(8.0);
-        ui.label(egui::RichText::new("Connect to a XenServer or XCP-ng server to see its pools, servers, virtual machines, storage and networks, and to use your VMs' consoles.").color(pal.ink_soft));
+        ui.label(egui::RichText::new("Connect to an XCP-ng server to see its pools, servers, virtual machines, storage and networks, and to use your VMs' consoles.").color(pal.ink_soft));
         ui.add_space(20.0);
         if dialog_button(ui, &pal, "connect", "Connect to a server", Look::Primary, true) {
             out.push(Intent::AddServer);
@@ -7395,7 +7684,6 @@ impl App {
                     0 => "No server is on".to_string(),
                     k => format!("{} of {} servers on", k, n),
                 };
-                let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|t| t.as_secs() as i64).unwrap_or(0);
                 let on: Vec<&HostInfo> = d.hosts.iter().filter(|h| h.is_up()).collect();
                 secs.push((
                     "General".into(),
@@ -7404,7 +7692,6 @@ impl App {
                         row("State", state),
                         row("Pool coordinator", master.map(|h| format!("{}  ({})", h.name, h.address)).unwrap_or_default()),
                         row("Version", d.versions().join(", ")),
-                        row("License", d.license(now).map_or("None needed".to_string(), |l| l.0)),
                         row("Servers", n.to_string()),
                         row("Virtual machines", format!("{} ({} running)", d.vms.len(), running)),
                         row("Default storage", match d.default_sr.as_deref() {
@@ -7672,11 +7959,11 @@ impl App {
         let title_font = FontId::new(13.5, FontFamily::Name("bold".into()));
             for (r, name, rows, open) in cards {
                 let p = ui.painter().clone();
-                p.rect(r, Rounding::same(8.0), pal.surface, Stroke::new(1.0_f32, pal.border));
+                p.rect(r, CornerRadius::from(8.0), pal.surface, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
                 let head = Rect::from_min_size(r.min, vec2(r.width(), HEAD));
                 let hresp = ui.interact(head, ui.id().with(("sec", name.as_str())), Sense::click());
                 if hresp.hovered() {
-                    let round = if open { Rounding { nw: 8.0, ne: 8.0, sw: 0.0, se: 0.0 } } else { Rounding::same(8.0) };
+                    let round = if open { CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 } } else { CornerRadius::from(8.0) };
                     p.rect_filled(head.shrink(1.0), round, pal.hover);
                 }
                 // what needs attention: its title with the dot its tab has
@@ -7711,23 +7998,9 @@ impl App {
                     }
                     p.galley(kr.min, kg, pal.ink_soft);
                     let vx = r.min.x + 16.0 + label_w;
-                    // a pool's License: a click looks into it (the License dialog), after its value
-                    let license = k == "License" && (name == "General" || name == "Needs attention") && v != "None needed";
-                    let room = r.max.x - 14.0 - vx - if license { 112.0 } else { 0.0 };
-                    let g = p.layout_job(details::marked(v, q, FontId::proportional(13.0), pal.ink, mark, room));
+                    let g = p.layout_job(details::marked(v, q, FontId::proportional(13.0), pal.ink, mark, r.max.x - 14.0 - vx));
                     let vr = Rect::from_min_size(pos2(vx, rr.center().y - g.size().y / 2.0), g.size());
                     p.galley(vr.min, g, pal.ink);
-                    if license {
-                        let lg = p.layout_no_wrap("Look into it  ›".to_string(), FontId::proportional(12.5), pal.link);
-                        let at = pos2(vr.max.x + 14.0, rr.center().y - lg.size().y / 2.0);
-                        if at.x + lg.size().x <= r.max.x - 10.0 {
-                            let resp = ui.interact(Rect::from_min_size(at, lg.size()).expand(3.0), ui.id().with(("license", name.as_str())), Sense::click()).on_hover_text("What each server has, its license server, why it stands so, and what to do").on_hover_cursor(egui::CursorIcon::PointingHand);
-                            p.galley(at, lg, pal.link);
-                            if resp.clicked() {
-                                out.push(Intent::License(None));
-                            }
-                        }
-                    }
                     if !v.is_empty() {
                         let vresp = ui.interact(vr, ui.id().with(("val", name.as_str(), k.as_str())), Sense::click()).on_hover_text(format!("{}\nClick to copy", v));
                         if vresp.hovered() {
@@ -7921,9 +8194,9 @@ impl App {
                 let hot = resp.hovered() || ui.rect_contains_pointer(rr);
                 if picked.contains(&ri) {
                     let tint = if pal.dark { 0.18 } else { 0.10 } + if hot { 0.06 } else { 0.0 };
-                    p.rect_filled(rr.shrink2(vec2(2.0, 2.0)), Rounding::same(6.0), pal.accent.gamma_multiply(tint));
+                    p.rect_filled(rr.shrink2(vec2(2.0, 2.0)), CornerRadius::from(6.0), pal.accent.gamma_multiply(tint));
                 } else if hot {
-                    p.rect_filled(rr.shrink2(vec2(2.0, 2.0)), Rounding::same(6.0), pal.hover);
+                    p.rect_filled(rr.shrink2(vec2(2.0, 2.0)), CornerRadius::from(6.0), pal.hover);
                 } else if di > 0 {
                     p.line_segment([pos2(rr.min.x + pad, rr.min.y), pos2(rr.max.x - pad, rr.min.y)], Stroke::new(1.0_f32, pal.border.gamma_multiply(0.6)));
                 }
@@ -8094,7 +8367,7 @@ impl App {
                 let nb = Rect::from_center_size(pos2(r.max.x - 43.0, r.center().y), vec2(26.0, 26.0));
                 let nresp = ui.interact(nb, ui.id().with(("newvm", &f.vdi)), Sense::click()).on_hover_text("Create a VM that installs from this ISO");
                 if nresp.hovered() {
-                    ui.painter().rect_filled(nb, Rounding::same(5.0), pal.border);
+                    ui.painter().rect_filled(nb, CornerRadius::from(5.0), pal.border);
                 }
                 paint_glyph(ui.painter(), Rect::from_center_size(nb.center(), vec2(16.0, 16.0)), "newvm", if nresp.hovered() { pal.accent } else if hot { pal.ink_soft } else { pal.ink_faint });
                 if nresp.clicked() {
@@ -8113,7 +8386,7 @@ impl App {
                 };
                 let resp = resp.on_hover_text(tip);
                 if can && resp.hovered() {
-                    ui.painter().rect_filled(b, Rounding::same(5.0), pal.red.gamma_multiply(if pal.dark { 0.25 } else { 0.12 }));
+                    ui.painter().rect_filled(b, CornerRadius::from(5.0), pal.red.gamma_multiply(if pal.dark { 0.25 } else { 0.12 }));
                 }
                 let colour = if !can {
                     pal.ink_faint.gamma_multiply(0.45)
@@ -8173,7 +8446,7 @@ impl App {
             let b = Rect::from_center_size(pos2(end + 19.0, r.center().y), vec2(26.0, 26.0));
             let resp = ui.interact(b, ui.id().with(("describe", &f.vdi)), Sense::click()).on_hover_text("Edit the description");
             if resp.hovered() {
-                ui.painter().rect_filled(b, Rounding::same(5.0), pal.border);
+                ui.painter().rect_filled(b, CornerRadius::from(5.0), pal.border);
             }
             paint_glyph(ui.painter(), Rect::from_center_size(b.center(), vec2(16.0, 16.0)), "edit", if hot { pal.ink_soft } else { pal.ink_faint });
             if resp.clicked() {
@@ -8235,6 +8508,7 @@ impl App {
             ui.label(egui::RichText::new("No ISO library yet").color(pal.ink_soft));
             let text = "An ISO library is a shared folder with installation discs (.iso files), on a NAS or a Windows computer: your servers mount it to install new VMs from. Add one with New ISO Library.";
             ui.add(egui::Label::new(egui::RichText::new(text).size(12.0).color(pal.ink_faint)).wrap());
+            self.mounted_isos_section(ui, out);
             return;
         }
         let count: usize = libs.iter().map(|l| l.2.files.len()).sum();
@@ -8268,7 +8542,46 @@ impl App {
             })
             .collect();
         rows.sort_by_key(|r| r.file.name.to_lowercase());
+        self.mounted_isos_section(ui, out);
         self.iso_table(ui, "all-isos", rows, out);
+    }
+
+    /// The ISO Library page's Mounted ISOs: every VM, on or off, with an ISO in its DVD drive, an
+    /// Eject for each and one for all (which asks first). Nothing when none has one.
+    fn mounted_isos_section(&mut self, ui: &mut Ui, out: &mut Vec<Intent>) {
+        let pal = self.pal;
+        let several = self.servers.iter().filter(|s| s.data.is_some()).count() > 1;
+        let all: Vec<(u32, String, crate::isolib::MountedIso)> = self.servers.iter().filter_map(|s| s.data.as_ref().map(|d| (s.id, s.name(), d))).flat_map(|(sid, pool, d)| crate::isolib::mounted_isos(d, false).into_iter().map(move |x| (sid, pool.clone(), x))).collect();
+        if all.is_empty() {
+            return;
+        }
+        let view_only = crate::conn::view_only();
+        let tip = if view_only { "View only is on: nothing is changed on a server" } else { "" };
+        ui.add_space(16.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(format!("Mounted ISOs  ·  {} VM{}", all.len(), if all.len() == 1 { "" } else { "s" })).strong().color(pal.ink));
+            let free: Vec<_> = all.iter().filter(|x| !self.iso_ejecting.contains(&x.2.vm)).map(|x| (x.0, x.2.vm.clone(), x.2.name.clone())).collect();
+            if flat_button(ui, "close", "Eject all", Some(pal.accent), !view_only && !free.is_empty(), false, &pal).on_hover_text("Empty the DVD drive of every VM in this list").on_disabled_hover_text(tip).clicked() {
+                out.push(Intent::AskEjectIsos(free));
+            }
+        });
+        ui.label(egui::RichText::new("VMs with an ISO in their DVD drive. A VM with one can fail to move to another server.").size(12.0).color(pal.ink_faint));
+        ui.add_space(4.0);
+        egui::Grid::new("mounted-isos").num_columns(4).spacing([16.0, 4.0]).show(ui, |ui| {
+            for (sid, pool, x) in &all {
+                let busy = self.iso_ejecting.contains(&x.vm);
+                if flat_button(ui, "close", if busy { "Ejecting…" } else { "Eject" }, None, !view_only && !busy, false, &pal).on_hover_text(format!("Empty {}'s DVD drive", x.name)).on_disabled_hover_text(tip).clicked() {
+                    out.push(Intent::EjectIsos(vec![(*sid, x.vm.clone(), x.name.clone())]));
+                }
+                let place = if !x.on { "Off".to_string() } else if x.host.is_empty() { "On".to_string() } else { x.host.clone() };
+                let place = if several { format!("{}  ·  {}", place, pool) } else { place };
+                ui.label(egui::RichText::new(&x.name).color(pal.ink));
+                ui.label(egui::RichText::new(place).size(12.5).color(pal.ink_soft));
+                ui.label(egui::RichText::new(&x.iso).size(12.5).color(pal.ink_soft));
+                ui.end_row();
+            }
+        });
+        ui.add_space(10.0);
     }
 
     /// Next to the ISO Library page's tabs: Upload (into which library, when there are several),
@@ -8305,11 +8618,11 @@ impl App {
             if up.clicked() {
                 match ready.as_slice() {
                     [(sid, _, x)] => out.push(Intent::Upload(*sid, x.rref.clone())),
-                    _ => child.memory_mut(|m| m.toggle_popup(menu)),
+                    _ => egui::Popup::toggle_id(child.ctx(), menu),
                 }
             }
             // into which library
-            egui::popup::popup_below_widget(&child, menu, &up, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+            drop_down(menu, &up, false, egui::PopupCloseBehavior::CloseOnClick, |ui| {
                 ui.set_min_width(200.0);
                 ui.label(egui::RichText::new("Upload to").size(12.0).color(pal.ink_soft));
                 for (sid, pool, x) in &ready {
@@ -8336,7 +8649,7 @@ impl App {
                 let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                 let p = ui.painter();
                 let bg = if resp.hovered() { pal.hover } else { pal.surface };
-                p.rect(r, Rounding::same(10.0), bg, Stroke::new(1.0_f32, pal.border.gamma_multiply(0.7)));
+                p.rect(r, CornerRadius::from(10.0), bg, Stroke::new(1.0_f32, pal.border.gamma_multiply(0.7)), egui::StrokeKind::Middle);
                 paint_icon(p, Rect::from_min_size(r.min + vec2(14.0, 13.0), vec2(16.0, 16.0)), sr_icon(d, x, self.sr_busy.contains(&x.rref)), &pal, bg);
                 let trouble = d.sr_trouble_words(x, unix_now());
                 let files = x.files.len();
@@ -8502,7 +8815,7 @@ impl App {
         };
         let removing = self.sched_busy.contains(&format!("off:{}:{}", sid, vm));
         let running = x.map_or(false, |x| self.sched_busy.contains(&format!("run:{}", x.rref)));
-        egui::Frame::none().fill(fill).stroke(Stroke::new(1.0_f32, edge)).rounding(Rounding::same(12.0)).inner_margin(egui::Margin::symmetric(14.0, 10.0)).show(ui, |ui| {
+        egui::Frame::new().fill(fill).corner_radius(CornerRadius::from(12.0)).inner_margin(egui::Margin::from(egui::vec2(14.0, 10.0))).line(Stroke::new(1.0_f32, edge)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
@@ -8840,7 +9153,7 @@ impl App {
                 }
                 if current {
                     let pill = Rect::from_min_size(pos2(end + 8.0, r.center().y - 9.0), vec2(PILL, 18.0));
-                    p.rect_filled(pill, Rounding::same(9.0), pal.accent.gamma_multiply(if pal.dark { 0.3 } else { 0.15 }));
+                    p.rect_filled(pill, CornerRadius::from(9.0), pal.accent.gamma_multiply(if pal.dark { 0.3 } else { 0.15 }));
                     p.text(pill.center(), Align2::CENTER_CENTER, "Now", FontId::proportional(11.5), pal.accent);
                     ui.interact(pill, ui.id().with(("now", &x.rref)), Sense::hover()).on_hover_text("The VM's current state comes from this snapshot");
                 }
@@ -8905,7 +9218,7 @@ impl App {
             let b = Rect::from_center_size(pos2(end + 19.0, r.center().y), vec2(26.0, 26.0));
             let resp = ui.interact(b, ui.id().with(("describe", &x.rref)), Sense::click()).on_hover_text("Edit the description");
             if resp.hovered() {
-                p.rect_filled(b, Rounding::same(5.0), pal.border);
+                p.rect_filled(b, CornerRadius::from(5.0), pal.border);
             }
             paint_glyph(&p, Rect::from_center_size(b.center(), vec2(16.0, 16.0)), "edit", if hot { pal.ink_soft } else { pal.ink_faint });
             if resp.clicked() {
@@ -9005,7 +9318,7 @@ impl App {
             let xb = Rect::from_center_size(pos2(r.max.x - 43.0, r.center().y), vec2(26.0, 26.0));
             let xresp = ui.interact(xb, ui.id().with(("texport", &t.rref)), Sense::click()).on_hover_text("Export this template to a file…");
             if xresp.hovered() {
-                p.rect_filled(xb, Rounding::same(5.0), pal.border);
+                p.rect_filled(xb, CornerRadius::from(5.0), pal.border);
             }
             paint_glyph(&p, Rect::from_center_size(xb.center(), vec2(16.0, 16.0)), "download", if xresp.hovered() { pal.accent } else if hot { pal.ink_soft } else { pal.ink_faint });
             if xresp.clicked() {
@@ -9014,7 +9327,7 @@ impl App {
             let cb = Rect::from_center_size(pos2(r.max.x - 73.0, r.center().y), vec2(26.0, 26.0));
             let cresp = ui.interact(cb, ui.id().with(("tcopy", &t.rref)), Sense::click()).on_hover_text("Copy this template…");
             if cresp.hovered() {
-                p.rect_filled(cb, Rounding::same(5.0), pal.border);
+                p.rect_filled(cb, CornerRadius::from(5.0), pal.border);
             }
             paint_glyph(&p, Rect::from_center_size(cb.center(), vec2(16.0, 16.0)), "copy", if cresp.hovered() { pal.accent } else if hot { pal.ink_soft } else { pal.ink_faint });
             if cresp.clicked() {
@@ -9023,7 +9336,7 @@ impl App {
             let nb = Rect::from_center_size(pos2(r.max.x - 103.0, r.center().y), vec2(26.0, 26.0));
             let nresp = ui.interact(nb, ui.id().with(("tnew", &t.rref)), Sense::click()).on_hover_text("Make a VM from this template…");
             if nresp.hovered() {
-                p.rect_filled(nb, Rounding::same(5.0), pal.border);
+                p.rect_filled(nb, CornerRadius::from(5.0), pal.border);
             }
             paint_glyph(&p, Rect::from_center_size(nb.center(), vec2(16.0, 16.0)), "newvm", if nresp.hovered() { pal.accent } else if hot { pal.ink_soft } else { pal.ink_faint });
             if nresp.clicked() {
@@ -9032,7 +9345,7 @@ impl App {
             let b = Rect::from_center_size(pos2(r.max.x - 13.0, r.center().y), vec2(26.0, 26.0));
             let resp = ui.interact(b, ui.id().with(("tdel", &t.rref)), Sense::click()).on_hover_text("Delete this template…");
             if resp.hovered() {
-                p.rect_filled(b, Rounding::same(5.0), pal.red.gamma_multiply(if pal.dark { 0.25 } else { 0.12 }));
+                p.rect_filled(b, CornerRadius::from(5.0), pal.red.gamma_multiply(if pal.dark { 0.25 } else { 0.12 }));
             }
             paint_glyph(&p, Rect::from_center_size(b.center(), vec2(16.0, 16.0)), "trash", if resp.hovered() { pal.red } else if hot { pal.ink_soft } else { pal.ink_faint });
             if resp.clicked() {
@@ -9103,7 +9416,7 @@ impl App {
             let e = Rect::from_center_size(pos2(r.max.x - 43.0, r.center().y), vec2(26.0, 26.0));
             let resp = ui.interact(e, ui.id().with(("nedit", &n.rref)), Sense::click()).on_hover_text("Edit this network: its name, description, MTU or VLAN");
             if resp.hovered() {
-                ui.painter().rect_filled(e, Rounding::same(5.0), pal.hover);
+                ui.painter().rect_filled(e, CornerRadius::from(5.0), pal.hover);
             }
             paint_glyph(ui.painter(), Rect::from_center_size(e.center(), vec2(16.0, 16.0)), "edit", if resp.hovered() { pal.ink } else if hot { pal.ink_soft } else { pal.ink_faint });
             if resp.clicked() {
@@ -9114,7 +9427,7 @@ impl App {
             let resp = ui.interact(b, ui.id().with(("ndel", &n.rref)), if why.is_none() { Sense::click() } else { Sense::hover() });
             let resp = resp.on_hover_text(why.as_deref().unwrap_or("Delete this network…"));
             if why.is_none() && resp.hovered() {
-                ui.painter().rect_filled(b, Rounding::same(5.0), pal.red.gamma_multiply(if pal.dark { 0.25 } else { 0.12 }));
+                ui.painter().rect_filled(b, CornerRadius::from(5.0), pal.red.gamma_multiply(if pal.dark { 0.25 } else { 0.12 }));
             }
             let colour = if why.is_some() {
                 pal.ink_faint.gamma_multiply(0.45)
@@ -9168,7 +9481,7 @@ impl App {
             (true, false) => format!("Uploaded {}", u.name),
             (true, true) => format!("Downloaded {}", u.name),
         };
-        egui::Frame::none().fill(pal.surface).stroke(Stroke::new(1.0_f32, pal.border)).rounding(Rounding::same(8.0)).inner_margin(egui::Margin::symmetric(12.0, 10.0)).show(ui, |ui| {
+        egui::Frame::new().fill(pal.surface).corner_radius(CornerRadius::from(8.0)).inner_margin(egui::Margin::from(egui::vec2(12.0, 10.0))).line(Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
             ui.set_width(ui.available_width()); // as wide as the list under it
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
@@ -9359,6 +9672,9 @@ impl App {
         };
         let mut forget_sr: Option<(u32, String)> = None;
         let mut delete_iso: Option<(u32, String, String, String)> = None;
+        let mut eject_all: Option<Vec<(u32, String, String)>> = None;
+        let mut stuck_answer: Option<bool> = None;
+        let mut xcp_confirmed: Option<bool> = None;
         // from the Delete VM question: server, VM, its name, whether its disks go too
         let mut delete_vm: Option<(u32, String, String, bool)> = None;
         // from the snapshot dialogs: take one (server, VM, name, description, memory), revert to
@@ -9391,6 +9707,7 @@ impl App {
         let mut forget: Option<(String, String)> = None;
         // from Settings and the Update dialog
         let mut updates_on = self.check_updates;
+        let mut betas_on = self.check_betas;
         let mut repair_on = self.auto_repair;
         let mut clipboard_on = self.share_clipboard;
         let mut view_only_on = crate::conn::view_only();
@@ -9399,10 +9716,6 @@ impl App {
         let (update_checking, update_note, blocked) = (self.update_checking, self.update_note.clone(), self.update_blocked());
         let (theme_mode, zoom_now) = (self.theme_mode, self.zoom);
         let saved_keys: Vec<(String, String)> = self.saved.keys().cloned().collect();
-        // Settings' Licenses: each connected pool's (with its standing), and the one to look into
-        let now_secs = unix_now();
-        let licenses: Vec<(u32, String, String, Standing)> = self.servers.iter().filter_map(|s| s.data.as_ref().and_then(|d| d.license(now_secs)).map(|(t, st)| (s.id, s.name(), t, st))).collect();
-        let mut look_license: Option<u32> = None;
         let mut new_vm: Option<(u32, NewVm, Arc<Trace>)> = None;
         // New VM, from a file: the file chooser, or the import to start
         let mut pick_xva = false;
@@ -9419,6 +9732,7 @@ impl App {
         let mut upload: Option<(u32, String, Option<(Source, String)>)> = None;
         let (keychain, saved) = (self.keychain, self.saved.clone());
         let mut confirm: Option<(usize, u32, String)> = None;
+        let mut ssh_look: Option<(u32, String, String, bool)> = None;
         let hosts = self.known_hosts.clone();
         let red = self.pal.red;
         let pal = self.pal;
@@ -9466,12 +9780,6 @@ impl App {
             _ => None,
         };
         let mut upgrade_action = UpgradeAction::None;
-        // the License dialog: what it shows of its pool, and what's asked of it
-        let license_view = match &self.dialog {
-            Dialog::License(d) => Some(self.license_view(d.sid)),
-            _ => None,
-        };
-        let mut license_action = LicenseAction::None;
         // the Reconnect dialog: what it shows of its storage, and what's asked of it
         let reconnect_view = match &self.dialog {
             Dialog::Reconnect(d) => Some(self.reconnect_view(d)),
@@ -9582,6 +9890,30 @@ impl App {
                     pool_action = d.ui(ctx, &pal, v);
                 }
             }
+            Dialog::StuckVms(d) => {
+                stuck_answer = d.ui(ctx, &pal);
+            }
+            Dialog::ConfirmXcpUpdate { title, lines, go, .. } => {
+                dialog_window(ctx, "Update").show(ctx, |ui| {
+                    ui.set_width(460.0);
+                    ui.label(title.as_str());
+                    ui.add_space(8.0);
+                    for l in lines.iter() {
+                        ui.add(egui::Label::new(egui::RichText::new(l.as_str()).color(pal.ink_soft)).wrap());
+                        ui.add_space(4.0);
+                    }
+                    ui.add_space(8.0);
+                    dialog_buttons(ui, |ui| {
+                        // Esc or Cancel change nothing; only a click on the button starts it
+                        if dialog_button(ui, &pal, "close", "Cancel", Look::Plain, true) || ui.input(|i| i.key_pressed(Key::Escape)) {
+                            xcp_confirmed = Some(false);
+                        }
+                        if dialog_button(ui, &pal, "download", go.as_str(), Look::Primary, true) {
+                            xcp_confirmed = Some(true);
+                        }
+                    });
+                });
+            }
             Dialog::PoolUpgrade(d) => {
                 if let Some(v) = &upgrade_view {
                     upgrade_action = d.ui(ctx, &pal, v);
@@ -9589,11 +9921,6 @@ impl App {
                     if self.shot_path.is_some() && matches!(upgrade_action, UpgradeAction::None) && matches!(self.shot_show.as_str(), "pool-upgrade-checked" | "pool-upgrade-blocked" | "pool-upgrading" | "pool-upgrade-by-hand") {
                         upgrade_action = d.next_for_shot(v, matches!(self.shot_show.as_str(), "pool-upgrading" | "pool-upgrade-by-hand"));
                     }
-                }
-            }
-            Dialog::License(d) => {
-                if let Some(v) = &license_view {
-                    license_action = d.ui(ctx, &pal, v);
                 }
             }
             Dialog::Reconnect(d) => {
@@ -9621,15 +9948,15 @@ impl App {
                         // Earlier servers: a small ▾ button opens the list under the box.
                         let (r, resp) = ui.allocate_exact_size(vec2(FIELD_HEIGHT, FIELD_HEIGHT), Sense::click());
                         let p = ui.painter();
-                        p.rect(r, Rounding::same(5.0), if resp.hovered() { pal.hover } else { pal.input }, Stroke::new(1.0_f32, pal.border_strong));
+                        p.rect(r, CornerRadius::from(5.0), if resp.hovered() { pal.hover } else { pal.input }, Stroke::new(1.0_f32, pal.border_strong), egui::StrokeKind::Middle);
                         let c = r.center();
                         p.add(egui::Shape::line(vec![pos2(c.x - 4.0, c.y - 2.0), pos2(c.x, c.y + 2.0), pos2(c.x + 4.0, c.y - 2.0)], Stroke::new(1.6_f32, pal.ink_soft)));
                         let popup = ui.make_persistent_id("known-hosts");
                         if resp.on_hover_text("Earlier servers").clicked() {
-                            ui.memory_mut(|m| m.toggle_popup(popup));
+                            egui::Popup::toggle_id(ui.ctx(), popup);
                         }
                         let anchor = ui.interact(field.union(r), popup.with("anchor"), Sense::hover());
-                        egui::popup::popup_below_widget(ui, popup, &anchor, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                        drop_down(popup, &anchor, false, egui::PopupCloseBehavior::CloseOnClick, |ui| {
                             ui.set_min_width(field.union(r).width() - 12.0);
                             for (h, u) in &hosts {
                                 let label = egui::RichText::new(format!("{}   ", h)).color(pal.ink);
@@ -9643,7 +9970,7 @@ impl App {
                                     *server = h.clone();
                                     *user = u.clone();
                                     *password = saved.get(&(h.clone(), u.clone())).cloned().unwrap_or_default();
-                                    ui.memory_mut(|m| m.close_popup());
+                                    egui::Popup::close_all(ui.ctx());
                                 }
                             }
                             if hosts.is_empty() {
@@ -9651,7 +9978,7 @@ impl App {
                             }
                         });
                     });
-                    egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(GROUP_INSET - 1.0)).show(ui, |ui| {
+                    egui::Frame::group(ui.style()).inner_margin(egui::Margin::from(GROUP_INSET - 1.0)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 8.0;
                         ui.label(egui::RichText::new("User login credentials").color(pal.ink_soft));
@@ -9710,6 +10037,23 @@ impl App {
                         }
                         if dialog_button(ui, &pal, "check", "Yes", Look::Primary, true) {
                             confirm = Some((*action, *sid, vm.clone()));
+                        }
+                    });
+                });
+            }
+            Dialog::SshAsk { sid, vm, host, name } => {
+                dialog_window(ctx, "Switch SSH on?").show(ctx, |ui| {
+                    ui.set_max_width(440.0);
+                    ui.label(format!("SSH is turned off on {}. Finding its disks needs it: the app can switch it on just for that, and off again when it has looked. Nothing on the disks changes.", name));
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new("If you'd rather not, its console is used instead: you log in as root there and the app types the command.").size(12.5).color(pal.ink_soft));
+                    ui.add_space(12.0);
+                    dialog_buttons(ui, |ui| {
+                        if dialog_button(ui, &pal, "close", "Use its console", Look::Plain, true) {
+                            ssh_look = Some((*sid, vm.clone(), host.clone(), false));
+                        }
+                        if dialog_button(ui, &pal, "check", "Switch SSH on", Look::Primary, true) {
+                            ssh_look = Some((*sid, vm.clone(), host.clone(), true));
                         }
                     });
                 });
@@ -9806,6 +10150,21 @@ impl App {
                     }
                     UploadAction::Download { url, name, size } => upload = Some((sid, sr, Some((Source::Web { url, size }, name)))),
                 }
+            }
+            Dialog::ConfirmEjectIsos { vms, text } => {
+                dialog_window(ctx, "Eject ISOs").show(ctx, |ui| {
+                    ui.set_max_width(420.0);
+                    ui.label(text.as_str());
+                    ui.add_space(12.0);
+                    dialog_buttons(ui, |ui| {
+                        if dialog_button(ui, &pal, "close", "Cancel", Look::Plain, true) || ui.input(|i| i.key_pressed(Key::Escape)) {
+                            close = true;
+                        }
+                        if dialog_button(ui, &pal, "close", "Eject all", Look::Danger, true) {
+                            eject_all = Some(vms.clone());
+                        }
+                    });
+                });
             }
             Dialog::ConfirmDeleteIso { sid, sr, vdi, name, text } => {
                 dialog_window(ctx, "Delete ISO File").show(ctx, |ui| {
@@ -10320,19 +10679,26 @@ impl App {
                 });
             }
             Dialog::Update(d) => {
-                let current = env!("CARGO_PKG_VERSION");
+                let current = update::Version::this_copy();
+                // an older stable version, for a beta that's to go back (Include beta versions is off)
+                let back = d.release.parsed() < current;
                 dialog_window(ctx, "Update").show(ctx, |ui| {
                     ui.set_width(420.0);
-                    ui.label(egui::RichText::new(format!("xcp-manager {} is out", d.release.version)).font(FontId::new(15.0, FontFamily::Name("bold".into()))).color(pal.ink));
+                    let title = if back { format!("xcp-manager {} is the stable version", update::words(&d.release.version)) } else { format!("xcp-manager {} is out", update::words(&d.release.version)) };
+                    ui.label(egui::RichText::new(title).font(FontId::new(15.0, FontFamily::Name("bold".into()))).color(pal.ink));
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(format!("You have {}.", current)).color(pal.ink_soft));
+                        ui.label(egui::RichText::new(format!("You have {}.", current.words())).color(pal.ink_soft));
                         if !d.release.page.is_empty() {
                             ui.hyperlink_to("What's new", &d.release.page);
                         }
                     });
                     ui.add_space(10.0);
-                    let can = d.exe.is_some() && d.release.download.is_some() && d.release.signature.is_some();
+                    let can = d.how.is_ok() && d.release.installable();
+                    if back && d.transfer.is_none() {
+                        ui.add_space(6.0);
+                        ui.add(egui::Label::new(egui::RichText::new("Include beta versions is off in Settings, so a beta goes back to the last stable version.").size(12.5).color(pal.ink_soft)).wrap());
+                    }
                     if let Some(t) = &d.transfer {
                         // downloading: the bar, then "starting"
                         let (sent, total) = (t.sent.load(Ordering::Relaxed), t.total.load(Ordering::Relaxed).max(1));
@@ -10340,20 +10706,29 @@ impl App {
                         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
                         progress_bar(ui.painter(), r, (sent as f32 / total as f32).min(1.0), if done { pal.green } else { pal.blue }, &pal);
                         ui.add_space(4.0);
-                        let what = if done { "Starting the new version…".to_string() } else { format!("Downloading…  {} of {}", fmt_bytes(sent as i64), fmt_bytes(total as i64)) };
+                        let what = if done {
+                            "Starting the new version…".to_string()
+                        } else if t.installing.load(Ordering::Relaxed) {
+                            "Installing… a window asks for your password. This waits until it's answered.".to_string()
+                        } else {
+                            format!("Downloading…  {} of {}", fmt_bytes(sent as i64), fmt_bytes(total as i64))
+                        };
                         ui.label(egui::RichText::new(what).size(12.5).color(pal.ink_soft));
                         crate::shown::repaint_after(ctx, Duration::from_millis(100));
                     } else if !can {
-                        let why = if d.release.download.is_none() {
-                            "There's no ready-made copy for this kind of computer: get it from the release page."
-                        } else if d.release.signature.is_none() {
-                            "This version isn't signed yet (that comes a few minutes after it's out): try again in a little while."
-                        } else {
-                            "This copy can't update itself: it was installed by the system's package manager, or runs from a build of the source. Update it the way you installed it, e.g. in your copy of the source: git pull && makepkg -si (or ./install.sh)."
+                        let why = match &d.how {
+                            Err(why) => why.clone(),
+                            Ok(_) if d.release.download.is_none() => "This version has no file for this kind of computer yet: get it from the release page.".to_string(),
+                            Ok(_) => "This version isn't signed yet (that comes a few minutes after it's out): try again in a little while.".to_string(),
                         };
                         ui.add(egui::Label::new(egui::RichText::new(why).color(pal.ink_soft)).wrap());
                     } else {
-                        ui.add(egui::Label::new(egui::RichText::new("Update downloads it from GitHub, puts it in this one's place and opens it again. Your servers and settings stay as they are.").color(pal.ink_soft)).wrap());
+                        let how = match &d.how {
+                            Ok(update::How::Package(kind, _)) => format!("Update downloads the package from GitHub, checks its signature, and has {} install it: a window asks for your password. If that's cancelled, nothing changes. Then it opens the new version.", kind.manager().1),
+                            Ok(update::How::Windows(_)) => "Update downloads it from GitHub, checks its signature, replaces this program and its files in its folder and opens it again.".to_string(),
+                            _ => "Update downloads it from GitHub, checks its signature, puts it in this one's place and opens it again.".to_string(),
+                        };
+                        ui.add(egui::Label::new(egui::RichText::new(format!("{} Your servers and settings stay as they are.", how)).color(pal.ink_soft)).wrap());
                     }
                     if let Some(e) = &d.error {
                         ui.add_space(6.0);
@@ -10366,7 +10741,7 @@ impl App {
                     ui.add_space(14.0);
                     dialog_buttons(ui, |ui| {
                         if let Some(t) = &d.transfer {
-                            if !t.finishing.load(Ordering::Relaxed) && dialog_button(ui, &pal, "close", "Cancel", Look::Plain, true) {
+                            if !t.finishing.load(Ordering::Relaxed) && !t.installing.load(Ordering::Relaxed) && dialog_button(ui, &pal, "close", "Cancel", Look::Plain, true) {
                                 t.cancel.store(true, Ordering::Relaxed);
                             }
                             return;
@@ -10394,6 +10769,7 @@ impl App {
             Dialog::Settings { startup } => {
                 dialog_window(ctx, "Settings").show(ctx, |ui| {
                     ui.set_width(440.0);
+                    dialog_body(ui, ctx, |ui| {
                     let label_w = 70.0;
                     let heading = |ui: &mut Ui, text: &str| {
                         ui.label(egui::RichText::new(text).font(FontId::new(14.0, FontFamily::Name("bold".into()))).color(pal.ink));
@@ -10438,7 +10814,7 @@ impl App {
                         Some(false) => note_left(ui, &pal, "This system has no keychain (Secret Service), so passwords can't be saved."),
                         Some(true) if rows.is_empty() => note_left(ui, &pal, "None yet. Tick Remember password when you connect to keep one."),
                         Some(true) => {
-                            egui::Frame::none().stroke(Stroke::new(1.0_f32, pal.border)).rounding(Rounding::same(8.0)).show(ui, |ui| {
+                            egui::Frame::new().corner_radius(CornerRadius::from(8.0)).line(Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.spacing_mut().item_spacing.y = 0.0;
                                 for (n, (h, u)) in rows.iter().map(|k| (&k.0, &k.1)).enumerate() {
@@ -10493,34 +10869,15 @@ impl App {
                     heading(ui, "Console");
                     tick(ui, &pal, &mut clipboard_on, "Put what's copied in a console on this computer's clipboard");
                     ui.add_space(2.0);
-                    ui.add(egui::Label::new(egui::RichText::new("Text copied in a console (a Windows VM with XenServer VM Tools, or text selected on a server's) comes onto this computer's clipboard. No key pastes this computer's clipboard into a console: Type the clipboard, in Actions, types it there.").size(12.0).color(pal.ink_soft)).wrap());
+                    ui.add(egui::Label::new(egui::RichText::new("Text copied in a console (a Windows VM with guest tools, or text selected on a server's) comes onto this computer's clipboard. No key pastes this computer's clipboard into a console: Type the clipboard, in Actions, types it there.").size(12.0).color(pal.ink_soft)).wrap());
                     ui.add_space(18.0);
-
-                    // each connected pool's license: a click looks into it
-                    if !licenses.is_empty() {
-                        heading(ui, "XenServer licenses");
-                        // its name and a way in on one line, how it stands under it
-                        for (sid, name, text, st) in &licenses {
-                            ui.horizontal(|ui| {
-                                let (r, _) = ui.allocate_exact_size(vec2(12.0, 18.0), Sense::hover());
-                                ui.painter().circle_filled(r.center(), 4.0, crate::pool_update::tone(&pal, *st));
-                                ui.label(egui::RichText::new(name.as_str()).color(pal.ink));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.add(egui::Label::new(egui::RichText::new("Look into it  ›").size(13.0).color(pal.link)).sense(Sense::click())).on_hover_text("What each server has, its license server, why it stands so, and what to do; and changing the license server").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                        look_license = Some(*sid);
-                                    }
-                                });
-                            });
-                            ui.horizontal(|ui| {
-                                ui.add_space(12.0 + ui.spacing().item_spacing.x);
-                                ui.add(egui::Label::new(egui::RichText::new(text.as_str()).size(12.5).color(pal.ink_soft)).wrap());
-                            });
-                        }
-                        ui.add_space(18.0);
-                    }
 
                     heading(ui, "Updates");
                     tick(ui, &pal, &mut updates_on, "Look for a new version when the app starts");
+                    ui.add_space(2.0);
+                    tick(ui, &pal, &mut betas_on, "Include beta versions");
+                    ui.add_space(2.0);
+                    ui.add(egui::Label::new(egui::RichText::new("On: it goes to the next beta, or to the stable version once that's out. Off: it stays on stable versions, and a beta goes back to the last stable one.").size(12.0).color(pal.ink_soft)).wrap());
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         let label = if update_checking { "Looking…" } else { "Check now" };
@@ -10530,8 +10887,9 @@ impl App {
                         if let Some(n) = &update_note {
                             ui.add(egui::Label::new(egui::RichText::new(n.as_str()).size(12.5).color(pal.ink_soft)).wrap());
                         } else {
-                            ui.label(egui::RichText::new(format!("This is version {}.", env!("CARGO_PKG_VERSION"))).size(12.5).color(pal.ink_soft));
+                            ui.label(egui::RichText::new(format!("This is version {}.", update::this_copy_label())).size(12.5).color(pal.ink_soft));
                         }
+                    });
                     });
                     ui.add_space(14.0);
                     dialog_buttons(ui, |ui| {
@@ -10709,9 +11067,6 @@ impl App {
             }
             _ => {}
         }
-        if let Some(sid) = look_license {
-            self.open_license(sid, ctx);
-        }
         match reconnect_action {
             ReconnectAction::None => {}
             ReconnectAction::Close => close = true,
@@ -10741,40 +11096,12 @@ impl App {
             WholeAction::Look => {
                 if let Dialog::WholeDisk(d) = &self.dialog {
                     let (sid, vm, host) = (d.sid, d.vm.clone(), d.host.clone());
-                    self.look_for_disks(sid, vm, host, ctx);
+                    self.ask_look_for_disks(sid, vm, host, ctx);
                 }
             }
             WholeAction::Give(vdi, name) => {
                 if let Dialog::WholeDisk(d) = &self.dialog {
                     edit_now = Some((d.sid, d.vm.clone(), VmChange::AddWhole { vdi, name }));
-                }
-            }
-        }
-        match license_action {
-            LicenseAction::None => {}
-            LicenseAction::Close => close = true,
-            LicenseAction::Pick(sid) => self.open_license(sid, ctx),
-            LicenseAction::Test => {
-                if let Dialog::License(d) = &self.dialog {
-                    let sid = d.sid;
-                    self.refresh_soon(sid);
-                    // its alerts read again too
-                    if let Some(c) = self.messages.get_mut(&sid) {
-                        c.full_at = Instant::now().checked_sub(Duration::from_secs(3600)).unwrap_or(c.full_at);
-                    }
-                }
-                self.license_probe(ctx);
-            }
-            LicenseAction::Renew => {
-                if let Dialog::License(d) = &self.dialog {
-                    let sid = d.sid;
-                    self.license_renew(sid, None, ctx);
-                }
-            }
-            LicenseAction::Change(address, port) => {
-                if let Dialog::License(d) = &self.dialog {
-                    let sid = d.sid;
-                    self.license_renew(sid, Some((address, port)), ctx);
                 }
             }
         }
@@ -10794,6 +11121,7 @@ impl App {
                 if let Dialog::PoolUpdate(d) = &self.dialog {
                     let sid = d.sid;
                     self.pool_updates.remove(&sid);
+                    self.xcp_updates.remove(&sid);
                 }
             }
             PoolUpdateAction::Check => {
@@ -10813,12 +11141,42 @@ impl App {
                     self.update_pool(sid, plan, ctx);
                 }
             }
+            PoolUpdateAction::Beta(on) => {
+                if let Dialog::PoolUpdate(d) = &self.dialog {
+                    let sid = d.sid;
+                    // (read again: the list differs)
+                    if on && !crate::conn::view_only() {
+                        self.xcp_beta.insert(sid);
+                    } else {
+                        self.xcp_beta.remove(&sid);
+                    }
+                    self.xcp_updates.remove(&sid);
+                }
+            }
+            PoolUpdateAction::UpdateHost(host) => {
+                if let Dialog::PoolUpdate(d) = &self.dialog {
+                    let sid = d.sid;
+                    self.ask_xcp_update(sid, XcpAsk::Host(host));
+                }
+            }
+            PoolUpdateAction::UpdatePool { eject } => {
+                if let Dialog::PoolUpdate(d) = &self.dialog {
+                    let sid = d.sid;
+                    self.ask_xcp_update(sid, XcpAsk::Pool { eject });
+                }
+            }
             PoolUpdateAction::Schedule { at, restart, stuck, awake } => {
                 if let Dialog::PoolUpdate(d) = &self.dialog {
                     let sid = d.sid;
                     if let Some(host) = self.server(sid).map(|s| s.conn.hostname()) {
-                        self.schedule_update(sid, Scheduled { host, at, restart, stuck, awake, missed: None });
+                        self.schedule_update(sid, Scheduled { host, at, restart, stuck, awake, missed: None, xcp: None });
                     }
+                }
+            }
+            PoolUpdateAction::ScheduleXcp { at, awake, eject } => {
+                if let Dialog::PoolUpdate(d) = &self.dialog {
+                    let sid = d.sid;
+                    self.ask_xcp_update(sid, XcpAsk::Schedule { at, awake, eject });
                 }
             }
             PoolUpdateAction::Unschedule => {
@@ -10967,12 +11325,56 @@ impl App {
         for (sid, sr, host) in checks {
             self.check_sr(sid, sr, host, ctx);
         }
+        if let Some(yes) = xcp_confirmed {
+            if let Dialog::ConfirmXcpUpdate { .. } = &self.dialog {
+                if let Dialog::ConfirmXcpUpdate { back, sid, ask, .. } = std::mem::replace(&mut self.dialog, Dialog::None) {
+                    self.dialog = Dialog::PoolUpdate(back);
+                    if yes {
+                        if !matches!(ask, XcpAsk::Schedule { .. }) {
+                            self.unseen_runs.remove(&sid);
+                        }
+                        match ask {
+                            XcpAsk::Host(host) => self.update_xcp_host(sid, &host, ctx),
+                            XcpAsk::Pool { eject } => {
+                                // (done by hand: not again at its time)
+                                if let Some(host) = self.schedule_of(sid).map(|x| x.host.clone()) {
+                                    self.set_schedule(&host, None);
+                                }
+                                self.update_xcp_pool(sid, eject, ctx)
+                            }
+                            XcpAsk::Schedule { at, awake, eject } => {
+                                let beta = self.xcp_beta.contains(&sid);
+                                if let Some(host) = self.server(sid).map(|s| s.conn.hostname()) {
+                                    let xcp = Some(update_schedule::XcpChoices { eject, beta });
+                                    self.schedule_update(sid, Scheduled { host, at, restart: true, stuck: crate::pool_update::Stuck::Keep, awake, missed: None, xcp });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(yes) = stuck_answer {
+            if let Dialog::StuckVms(d) = &mut self.dialog {
+                d.answer(yes);
+                let sid = d.sid;
+                self.dialog = Dialog::PoolUpdate(Box::new(PoolUpdateDialog::new(sid, self.schedule_of(sid))));
+            }
+        }
+        if let Some(vms) = eject_all {
+            self.dialog = Dialog::None;
+            self.eject_isos(vms, ctx);
+        }
         if let Some((sid, sr, vdi, name)) = delete_iso {
             self.dialog = Dialog::None;
             self.delete_iso(sid, sr, vdi, name, ctx);
         }
         if updates_on != self.check_updates {
             self.check_updates = updates_on;
+            self.save_settings();
+        }
+        if betas_on != self.check_betas {
+            self.check_betas = betas_on;
             self.save_settings();
         }
         if repair_on != self.auto_repair {
@@ -11100,6 +11502,10 @@ impl App {
             self.dialog = Dialog::None;
             self.run_action(a, sid, vm);
         }
+        if let Some((sid, vm, host, switch)) = ssh_look {
+            self.dialog = Dialog::None;
+            self.look_for_disks(sid, vm, host, switch, ctx);
+        }
     }
 
     fn shortcuts(&self, ctx: &egui::Context, sel: &Node) -> Vec<Intent> {
@@ -11142,7 +11548,7 @@ impl App {
             && self.field_records.values().all(|e| !e.loading)
             && self.servers.iter().all(|s| (s.busy.is_empty() || matches!(self.shot_show.as_str(), "activities-moving" | "close-asked" | "exporting")) && !s.fetching && s.next_refresh > Instant::now());
         if !self.shot_requested && ((self.shot_ready && self.frames >= 120 && settled && self.started.elapsed() >= Duration::from_secs(wait)) || timed_out) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
             self.shot_requested = true;
         }
         let image = ctx.input(|i| {
@@ -11198,7 +11604,7 @@ impl eframe::App for App {
         // a newer version found: offered when nothing else is asked
         if matches!(self.dialog, Dialog::None) {
             if let Some(release) = self.pending_update.take() {
-                self.dialog = Dialog::Update(Box::new(UpdateDialog { release, exe: update::replaceable(), transfer: None, error: None }));
+                self.dialog = Dialog::Update(Box::new(UpdateDialog { release, how: update::how(), transfer: None, error: None }));
             }
         }
         // Ctrl + / Ctrl - change the size too: remembered like the choice in Settings
@@ -11207,6 +11613,7 @@ impl eframe::App for App {
             self.zoom = zoom;
             self.save_settings();
         }
+        self.keep_window_size(ctx);
         let pal = self.pal;
         // the window shows again: what was put off while it couldn't be seen is done now
         crate::shown::note_frame(ctx);
@@ -11218,6 +11625,7 @@ impl eframe::App for App {
         self.tick(ctx);
         self.run_schedules(ctx);
         self.poll_pool_updates(ctx);
+        self.poll_xcp_updates(ctx);
         self.poll_messages(ctx);
         self.note_app_alerts();
         self.reconnect_needs_you(ctx);
@@ -11321,7 +11729,7 @@ impl eframe::App for App {
                 // Database's Add disk open on demo-host-01's whole disks; finding them on its console;
                 // giving one
                 "whole-disk-add" => ctx.data_mut(|d| d.insert_temp(egui::Id::new(overview::SHOT_WHOLE_ADD), true)),
-                "whole-disk-look" => out.extend(sel.sid.map(|sid| Intent::AskWholeDisk(sid, "vm-web".into(), "host-a".into(), None))),
+                "whole-disk-look" | "whole-disk-ask" => out.extend(sel.sid.map(|sid| Intent::AskWholeDisk(sid, "vm-web".into(), "host-a".into(), None))),
                 "whole-disk-give" => out.extend(sel.sid.map(|sid| Intent::AskWholeDisk(sid, "vm-web".into(), "host-a".into(), Some("sr-whole-host-a-1".into())))),
                 "whole-disk-delete" => out.extend(sel.sid.map(|sid| Intent::AskDeleteVm(sid, "vm-db".into()))),
                 "vm-usb-add" => ctx.data_mut(|d| d.insert_temp(egui::Id::new(overview::SHOT_USB_ADD), true)),
@@ -11363,9 +11771,10 @@ impl eframe::App for App {
                 // a conversion under way (with SVM_SHOT_WAIT)
                 "convert" | "convert-wizard" | "convert-prepare" | "conversions" => {
                     out.push(Intent::Convert);
-                    self.conv.shot = Some(self.shot_show.clone());
+                    self.convert_open();
+                    self.convert_shot(&self.shot_show.clone(), ctx);
                 }
-                // the page before any source or file: what it's for
+                // the page before any file: what it's for
                 "convert-empty" => out.push(Intent::Convert),
                 // the Snapshots page, and snapshot schedules
                 "snapshots-page" => out.push(Intent::Snapshots),
@@ -11432,13 +11841,56 @@ impl eframe::App for App {
                     self.details_search = "memory".into();
                 }
                 "pool-updates" | "pool-updating" | "pool-update-stopped" => out.push(Intent::PoolUpdates(sel.sid)),
+                // the question about VMs that can't move
+                "pool-confirm" => {
+                    if let Some(sid) = sel.sid {
+                        self.dialog = Dialog::PoolUpdate(Box::new(PoolUpdateDialog::new(sid, None)));
+                        self.ask_xcp_update(sid, XcpAsk::Host("host-a".into()));
+                    }
+                }
+                // its time has just come
+                "pool-update-due" => {
+                    if let Some((sid, host)) = sel.sid.and_then(|sid| self.server(sid)).map(|s| (s.id, s.conn.hostname())) {
+                        self.keychain.get_or_insert(false);
+                        let xcp = Some(update_schedule::XcpChoices { eject: true, beta: false });
+                        self.set_schedule(&host, Some(Scheduled { host: host.clone(), at: unix_now() - 10, restart: true, stuck: crate::pool_update::Stuck::Keep, awake: false, missed: None, xcp }));
+                        out.push(Intent::PoolUpdates(Some(sid)));
+                    }
+                }
+                "pool-confirm-schedule" => {
+                    if let Some(sid) = sel.sid {
+                        self.dialog = Dialog::PoolUpdate(Box::new(PoolUpdateDialog::new(sid, None)));
+                        // (what the servers have waiting, as the Updates window would have read it)
+                        if let Some((conn, hosts)) = self.server(sid).map(|s| (s.conn.clone(), s.data.iter().flat_map(|d| d.hosts.iter().map(|h| h.rref.clone())).collect::<Vec<_>>())) {
+                            let found = hosts.into_iter().map(|h| HostPackages { result: conn.host_packages(&h).map_err(|e| e.message()), host: h, warn: None }).collect();
+                            self.xcp_updates.insert(sid, (Instant::now(), found));
+                        }
+                        self.ask_xcp_update(sid, XcpAsk::Schedule { at: unix_now() + 16 * 3600, awake: true, eject: true });
+                    }
+                }
+                "pool-stuck-vms" => {
+                    use crate::pool_update::StuckVm;
+                    let v = |vm: &str, name: &str, why: &str, carryable: bool, clean: bool| StuckVm { vm: vm.into(), name: name.into(), host: "host-b".into(), host_name: "demo-host-02".into(), why: why.into(), carryable, clean };
+                    let vms = vec![
+                        v("vm-mail", "Mail Relay", "its disks are on this server's own storage", true, true),
+                        v("vm-web", "Web Server", "it is set not to be migrated (the do-not-migrate flag)", false, true),
+                        v("vm-db", "Database", "it uses a device of this server (PCI passthrough)", false, false),
+                    ];
+                    let (answer, _) = std::sync::mpsc::channel();
+                    self.dialog = Dialog::StuckVms(Box::new(crate::pool_update::StuckDialog::new(sel.sid.unwrap_or_default(), vms, answer)));
+                }
+                // (the beta tick on, as after its warning)
+                "pool-updates-beta" => {
+                    self.xcp_beta.extend(sel.sid);
+                    out.push(Intent::PoolUpdates(sel.sid));
+                }
                 // its update being scheduled, scheduled, and one that didn't start
                 "pool-update-schedule" => self.dialog = Dialog::PoolUpdate(Box::new(PoolUpdateDialog::new(sel.sid.unwrap_or_default(), None).scheduling())),
                 "pool-update-scheduled" | "pool-update-missed" => {
                     if let Some((sid, host)) = sel.sid.and_then(|sid| self.server(sid)).map(|s| (s.id, s.conn.hostname())) {
                         let missed = (self.shot_show == "pool-update-missed").then(|| "the app was closed, or this computer was asleep".to_string());
                         let at = unix_now() + if missed.is_some() { -5 * 3600 } else { 16 * 3600 };
-                        self.set_schedule(&host, Some(Scheduled { host: host.clone(), at: at - at.rem_euclid(3600), restart: true, stuck: crate::pool_update::Stuck::Carry, awake: true, missed }));
+                        self.set_schedule(&host, Some(Scheduled { host: host.clone(), at: at - at.rem_euclid(3600), restart: true, stuck: crate::pool_update::Stuck::Carry, awake: true, missed, xcp: self.pool_view(sid).xcp.then_some(update_schedule::XcpChoices { eject: true, beta: false }) }));
                         out.push(Intent::PoolUpdates(Some(sid)));
                     }
                 }
@@ -11448,24 +11900,7 @@ impl eframe::App for App {
                     if let Some(sid) = sel.sid {
                         let how = if self.shot_show == "pool-upgrade-by-hand" { crate::pool_upgrade::How::ByHand } else { crate::pool_upgrade::How::ByItself };
                         let stuck = if self.shot_show == "pool-upgrade-blocked" { crate::pool_update::Stuck::Keep } else { crate::pool_update::Stuck::ShutDown };
-                        self.dialog = Dialog::PoolUpgrade(Box::new(UpgradeDialog::new(sid).shot(how, "http://files.demo.lan/xenserver9/", stuck)));
-                    }
-                }
-                // the License dialog (SVM_DEMO_LICENSE=grace|unreachable|soon|expired|trial says how it
-                // stands); with why and what to do shown, or the license server's fields; the
-                // servers asked again, or pointed at another license server
-                "license" | "license-renewed" | "license-changed" | "license-details" | "license-change" => {
-                    if let Some(sid) = sel.sid {
-                        self.open_license(sid, ctx);
-                        match self.shot_show.as_str() {
-                            "license-renewed" => self.license_renew(sid, None, ctx),
-                            "license-changed" => self.license_renew(sid, Some(("licenses2.demo.lan".into(), String::new())), ctx),
-                            _ => {}
-                        }
-                        if let Dialog::License(d) = &mut self.dialog {
-                            d.open = self.shot_show == "license-details";
-                            d.editing |= self.shot_show == "license-change";
-                        }
+                        self.dialog = Dialog::PoolUpgrade(Box::new(UpgradeDialog::new(sid).shot(how, "http://files.demo.lan/xcpng9/", stuck)));
                     }
                 }
                 "move-vm" => out.extend(sel.sid.map(|sid| Intent::MoveVm(sid, "vm-web".into(), Some("host-b".into())))),
@@ -11632,15 +12067,25 @@ impl eframe::App for App {
                 "sr-auto-repair" => out.push(Intent::Tab(Tab::Logs)),
                 // (and its Actions open over it)
                 "console" | "console-actions" | "console-actions-windows" => out.push(Intent::Tab(Tab::Console)),
-                "update" | "update-progress" => {
-                    let release = update::Release { version: "9.9.0".into(), page: "https://github.com/acebmxer/xcp-manager/releases".into(), download: Some(("https://example.invalid/a.tar.gz".into(), 9_540_306)), signature: Some("https://example.invalid/a.tar.gz.minisig".into()) };
-                    let transfer = (self.shot_show == "update-progress").then(|| {
+                "update" | "update-progress" | "update-installing" | "update-package" | "update-windows" | "update-source" | "update-unwritable" | "update-failed" => {
+                    let release = update::Release { version: "0.2.0-beta.1".into(), tag: "v0.2.0-beta.1".into(), page: "https://github.com/acebmxer/xcp-manager/releases".into(), asset: "xcp-manager-0.1.0-x86_64.AppImage".into(), download: Some(("https://example.invalid/a.AppImage".into(), 14_035_448)), sums: Some("https://example.invalid/SHA256SUMS".into()), signature: Some("https://example.invalid/SHA256SUMS.minisig".into()) };
+                    let transfer = matches!(self.shot_show.as_str(), "update-progress" | "update-installing").then(|| {
                         let t = Arc::new(Transfer::default());
                         t.total.store(9_540_306, Ordering::Relaxed);
-                        t.sent.store(4_100_000, Ordering::Relaxed);
+                        t.sent.store(if self.shot_show == "update-installing" { 9_540_306 } else { 4_100_000 }, Ordering::Relaxed);
+                        t.installing.store(self.shot_show == "update-installing", Ordering::Relaxed);
                         t
                     });
-                    self.dialog = Dialog::Update(Box::new(UpdateDialog { release, exe: Some(PathBuf::from("/tmp/xcp-manager")), transfer, error: None }));
+                    let how = match self.shot_show.as_str() {
+                        "update-package" | "update-installing" => Ok(update::How::Package(crate::update_pkg::Pkg::Rpm, PathBuf::from("/usr/bin/xcp-manager"))),
+                        "update-windows" => Ok(update::How::Windows(PathBuf::from("C:\\Program Files\\xcp-manager\\xcp-manager.exe"))),
+                        "update-source" => Err("This copy was built from the source (or isn't from a package): update it the way it was built.".to_string()),
+                        "update-unwritable" => Err("This copy can't replace itself where it is: its folder (C:\\Program Files\\xcp-manager) isn't one you can write to. Run it from a folder you can, or update it by hand.".to_string()),
+                        _ => Ok(update::How::AppImage(PathBuf::from("/tmp/xcp-manager"))),
+                    };
+                    let error = (self.shot_show == "update-failed").then(|| "The password prompt was cancelled, so nothing was installed.".to_string());
+                    let how = if self.shot_show == "update-failed" { Ok(update::How::Package(crate::update_pkg::Pkg::Deb, PathBuf::from("/usr/bin/xcp-manager"))) } else { how };
+                    self.dialog = Dialog::Update(Box::new(UpdateDialog { release, how, transfer, error }));
                 }
                 "settings" => {
                     // two made-up saved passwords, one connecting at startup
@@ -11824,12 +12269,12 @@ impl eframe::App for App {
             }
         }
 
-        let tools_frame = egui::Frame::none().fill(pal.toolbar).inner_margin(egui::Margin::symmetric(6.0, 4.0)).stroke(Stroke::new(1.0_f32, pal.border));
+        let tools_frame = egui::Frame::new().fill(pal.toolbar).inner_margin(egui::Margin::from(egui::vec2(5.0, 3.0))).stroke(Stroke::new(1.0_f32, pal.border));
         egui::TopBottomPanel::top("tools").frame(tools_frame).show(ctx, |ui| self.toolbar(ui, &sel, open_activities, &mut out));
 
         // The sidebar folds to a narrow strip of icons, with a short animation.
-        let rail = egui::SidePanel::left("rail").resizable(false).exact_width(RAIL_WIDTH).frame(egui::Frame::none().fill(pal.rail).stroke(Stroke::new(1.0_f32, pal.border)));
-        let full = egui::SidePanel::left("tree").resizable(true).default_width(290.0).width_range(200.0..=560.0).frame(egui::Frame::none().fill(pal.sidebar).stroke(Stroke::new(1.0_f32, pal.border)));
+        let rail = egui::SidePanel::left("rail").resizable(false).exact_width(RAIL_WIDTH).frame(egui::Frame::new().fill(pal.rail));
+        let full = egui::SidePanel::left("tree").resizable(true).default_width(290.0).width_range(200.0..=560.0).frame(egui::Frame::new().fill(pal.sidebar));
         let open = self.sidebar_open;
         egui::SidePanel::show_animated_between(ctx, open, rail, full, |ui, how_expanded| {
             if how_expanded < 0.5 {
@@ -11837,9 +12282,12 @@ impl eframe::App for App {
             } else {
                 self.sidebar(ui, &tree, &mut out);
             }
+            // (the line round the panel, over its edge and taking no room)
+            let edge = ui.clip_rect();
+            ui.painter().with_clip_rect(ctx.screen_rect()).rect_stroke(edge, 0, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
         });
 
-        egui::CentralPanel::default().frame(egui::Frame::none().fill(pal.window)).show(ctx, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(pal.window)).show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let tabs = self.tabs_for(&sel);
             let current = if tabs.contains(&self.tab) { self.tab } else { tabs[0] };
@@ -12015,7 +12463,7 @@ impl eframe::App for App {
             }
             ui.spacing_mut().item_spacing.y = 4.0;
             let margin = if current == Tab::General || current == Tab::Home { 0.0 } else { 10.0 };
-            egui::Frame::none().inner_margin(egui::Margin::symmetric(margin, 0.0)).show(ui, |ui| match current {
+            egui::Frame::new().inner_margin(egui::Margin::from(egui::vec2(margin, 0.0))).show(ui, |ui| match current {
                 Tab::Home => self.home(ui, &mut out),
                 Tab::Search => self.search_tab(ui, &mut out),
                 Tab::Details if matches!(sel.kind, Kind::Vm | Kind::Host | Kind::Pool) => self.details_tab(ui, &sel, &mut out),
@@ -12059,7 +12507,7 @@ impl eframe::App for App {
             let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop-files")));
             let r = ctx.screen_rect();
             p.rect_filled(r, 0.0, Color32::from_black_alpha(150));
-            p.rect_stroke(r.shrink(14.0), Rounding::same(12.0), Stroke::new(2.0_f32, pal.accent));
+            p.rect_stroke(r.shrink(14.0), CornerRadius::from(12.0), Stroke::new(2.0_f32, pal.accent), egui::StrokeKind::Middle);
             p.text(r.center(), Align2::CENTER_CENTER, text, FontId::proportional(18.0), Color32::WHITE);
         }
         // the console's thread follows its screen closely only while it's shown
@@ -12095,6 +12543,9 @@ impl eframe::App for App {
     /// Closing: each server's session is ended there (logged out), all at once and for three
     /// seconds at most, rather than left for the server to drop a day later.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.window_changed.take().is_some() {
+            self.save_settings();
+        }
         self.log_out_all(Duration::from_secs(3));
     }
 }
@@ -12124,13 +12575,57 @@ pub(crate) const FIELD_HEIGHT: f32 = 26.0;
 pub(crate) const LABEL_WIDTH: f32 = 80.0;
 pub(crate) const GROUP_INSET: f32 = 11.0; // a group box's margin plus its 1px border
 
-/// A dialog window: centred, fixed size, with room around its contents.
-pub(crate) fn dialog_window(ctx: &egui::Context, title: &str) -> egui::Window<'static> {
-    egui::Window::new(title.to_string())
-        .collapsible(false)
-        .resizable(false)
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .frame(egui::Frame::window(&ctx.style()).inner_margin(egui::Margin::same(14.0)))
+/// What a dialog needs round its body: its title bar, margins and one row of buttons.
+const DIALOG_CHROME: f32 = 150.0;
+
+/// What a dialog's title bar and margins take.
+const DIALOG_TITLE: f32 = 80.0;
+
+/// A dialog window: centred, fixed size, with room around its contents. Where the window is too
+/// short for the contents they scroll (the title stays in view). A dialog that can be that tall puts
+/// its body in `dialog_body` too, so its buttons stay in view.
+pub(crate) fn dialog_window(ctx: &egui::Context, title: &str) -> DialogWindow {
+    DialogWindow {
+        window: egui::Window::new(title.to_string())
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .frame(egui::Frame::window(&ctx.style()).inner_margin(egui::Margin::from(13.0))),
+        room: (ctx.screen_rect().height() - DIALOG_TITLE).max(100.0),
+    }
+}
+
+/// What `dialog_window` gives back: an egui window that scrolls its contents where they're taller
+/// than the room.
+pub(crate) struct DialogWindow {
+    window: egui::Window<'static>,
+    room: f32,
+}
+
+impl DialogWindow {
+    pub(crate) fn id(mut self, id: egui::Id) -> Self {
+        self.window = self.window.id(id);
+        self
+    }
+
+    pub(crate) fn show<R>(self, ctx: &egui::Context, add: impl FnOnce(&mut Ui) -> R) -> Option<egui::InnerResponse<Option<R>>> {
+        let room = self.room;
+        self.window.show(ctx, |ui| {
+            // (the window is centred, so the room egui offers it is only what is left below its
+            // first place: told it may be as tall as the screen, it is moved up to fit)
+            ui.set_max_height(ctx.screen_rect().height());
+            egui::ScrollArea::vertical().max_height(room).auto_shrink([true, true]).show(ui, add).inner
+        })
+    }
+}
+
+/// A dialog's body, which scrolls where the window is too short for it, so what comes after it (the
+/// buttons) stays in view. Put the buttons outside it.
+pub(crate) fn dialog_body<R>(ui: &mut Ui, ctx: &egui::Context, add: impl FnOnce(&mut Ui) -> R) -> R {
+    // (the window is centred, so the room egui offers it is only what is left below its first place:
+    // told it may be as tall as the screen, it is moved up to fit)
+    ui.set_max_height(ctx.screen_rect().height());
+    egui::ScrollArea::vertical().max_height((ctx.screen_rect().height() - DIALOG_CHROME).max(100.0)).auto_shrink([false, true]).show(ui, add).inner
 }
 
 /// A left-aligned field label of fixed width, so the boxes after it line up.
@@ -12146,11 +12641,10 @@ pub(crate) fn field_label(ui: &mut Ui, text: &str, width: f32) {
 pub(crate) fn text_field(ui: &mut Ui, pal: &Pal, text: &mut String, width: f32, password: bool) -> egui::Response {
     let bg = ui.painter().add(egui::Shape::Noop);
     let row = ui.text_style_height(&egui::TextStyle::Body);
-    let pad = egui::Margin::symmetric(7.0, ((FIELD_HEIGHT - row) / 2.0).max(0.0));
-    let mut edit = ui.add_sized([width, FIELD_HEIGHT], egui::TextEdit::singleline(text).password(password).frame(false).margin(pad));
-    edit.rect = edit.rect + pad; // egui reports the box without its margin
+    let pad = egui::Margin::from(egui::vec2(7.0, ((FIELD_HEIGHT - row) / 2.0).max(0.0)));
+    let edit = ui.add_sized([width, FIELD_HEIGHT], egui::TextEdit::singleline(text).password(password).frame(false).margin(pad));
     let stroke = Stroke::new(1.0_f32, if edit.has_focus() { pal.accent } else { pal.border_strong });
-    ui.painter().set(bg, egui::epaint::RectShape::new(edit.rect, Rounding::same(5.0), pal.input, stroke));
+    ui.painter().set(bg, egui::epaint::RectShape::new(edit.rect, CornerRadius::from(5.0), pal.input, stroke, egui::StrokeKind::Middle));
     edit
 }
 
@@ -12180,12 +12674,12 @@ pub(crate) fn tick(ui: &mut Ui, pal: &Pal, on: &mut bool, text: impl Into<egui::
         if *on {
             // a touch lighter under the mouse
             let fill = if hovered { pal.accent.lerp_to_gamma(Color32::WHITE, 0.15) } else { pal.accent };
-            p.rect(b, Rounding::same(4.0), fill, Stroke::NONE);
+            p.rect(b, CornerRadius::from(4.0), fill, Stroke::NONE, egui::StrokeKind::Middle);
             let at = |x: f32, y: f32| pos2(b.left() + x * SIZE, b.top() + y * SIZE);
             p.add(egui::Shape::line(vec![at(0.25, 0.52), at(0.43, 0.70), at(0.76, 0.31)], Stroke::new(2.0_f32, pal.on_accent)));
         } else {
             let line = if hovered { pal.accent } else { pal.grey };
-            p.rect(b.shrink(0.75), Rounding::same(4.0), pal.input, Stroke::new(1.5_f32, line));
+            p.rect(b.shrink(0.75), CornerRadius::from(4.0), pal.input, Stroke::new(1.5_f32, line), egui::StrokeKind::Middle);
         }
         if let Some(g) = galley {
             p.galley(pos2(b.right() + GAP, rect.center().y - g.size().y / 2.0), g, pal.ink);
@@ -12199,11 +12693,10 @@ pub(crate) fn tick(ui: &mut Ui, pal: &Pal, on: &mut bool, text: impl Into<egui::
 pub(crate) fn search_box(ui: &mut Ui, pal: &Pal, text: &mut String, hint: &str, width: f32) -> egui::Response {
     let bg = ui.painter().add(egui::Shape::Noop);
     let row = ui.text_style_height(&egui::TextStyle::Body);
-    let pad = egui::Margin::symmetric(8.0, 6.0);
-    let mut edit = ui.add_sized([width, row + 12.0], egui::TextEdit::singleline(text).hint_text(hint).frame(false).margin(pad));
-    edit.rect = edit.rect + pad; // egui reports the box without its margin
+    let pad = egui::Margin::from(egui::vec2(8.0, 6.0));
+    let edit = ui.add_sized([width, row + 12.0], egui::TextEdit::singleline(text).hint_text(hint).frame(false).margin(pad));
     let stroke = Stroke::new(1.0_f32, if edit.has_focus() { pal.accent } else { pal.border_strong });
-    ui.painter().set(bg, egui::epaint::RectShape::new(edit.rect, Rounding::same(6.0), pal.input, stroke));
+    ui.painter().set(bg, egui::epaint::RectShape::new(edit.rect, CornerRadius::from(6.0), pal.input, stroke, egui::StrokeKind::Middle));
     edit
 }
 
@@ -12235,7 +12728,7 @@ pub(crate) fn dialog_button(ui: &mut Ui, pal: &Pal, glyph: &str, label: &str, lo
         Look::Danger => egui::Button::new("").fill(pal.red),
         _ => egui::Button::new("").fill(pal.accent),
     };
-    let resp = ui.add_enabled(enabled, b.min_size(vec2((content + 28.0).max(80.0), FIELD_HEIGHT)).rounding(Rounding::same(5.0)));
+    let resp = ui.add_enabled(enabled, b.min_size(vec2((content + 28.0).max(80.0), FIELD_HEIGHT)).corner_radius(CornerRadius::from(5.0)));
     let (text, icon) = if filled {
         (pal.on_accent, pal.on_accent)
     } else if enabled {
@@ -12261,7 +12754,7 @@ fn tool_width(ui: &Ui, label: &str) -> f32 {
 
 /// A thin rounded progress bar filled to `frac` in `col` (blue under way, green when done).
 fn progress_bar(p: &egui::Painter, r: Rect, frac: f32, col: Color32, pal: &Pal) {
-    let round = Rounding::same(r.height() / 2.0);
+    let round = CornerRadius::from(r.height() / 2.0);
     p.rect_filled(r, round, pal.border);
     if frac > 0.0 {
         p.rect_filled(Rect::from_min_size(r.min, vec2((r.width() * frac.clamp(0.0, 1.0)).max(r.height()), r.height())), round, col);
@@ -12328,19 +12821,6 @@ fn leaving(d: &PoolData, host: &str) -> (Vec<String>, Vec<String>) {
 /// Whether pool `sid` has another server, on and taking VMs, for server `host`'s VMs to go to.
 fn leaving_somewhere(servers: &[ServerEntry], sid: u32, host: &str) -> bool {
     servers.iter().find(|s| s.id == sid).and_then(|s| s.data.as_ref()).map_or(false, |d| d.hosts.iter().any(|o| o.rref != host && o.enabled && o.is_up()))
-}
-
-/// Why a server got no license, in words.
-fn license_problem(e: &ApiError) -> String {
-    let details = e.details.iter().map(|d| d.trim()).filter(|d| !d.is_empty()).collect::<Vec<_>>().join(", ");
-    match e.code.as_str() {
-        "LICENSE_CHECKOUT_ERROR" if details.is_empty() => "the license server gave no license".into(),
-        "LICENSE_CHECKOUT_ERROR" => format!("the license server gave no license ({})", details),
-        "LICENSE_PROCESSING_ERROR" => "it couldn't make sense of the license it got".into(),
-        "MISSING_CONNECTION_DETAILS" => "it has no license server set".into(),
-        "INVALID_EDITION" => format!("it doesn't take that edition ({})", details),
-        _ => e.message(),
-    }
 }
 
 fn host_problem(e: &ApiError) -> String {
@@ -12556,10 +13036,10 @@ fn sr_status(d: &PoolData, x: &SrInfo) -> String {
 /// one, then the server's own words.
 fn mount_problem(e: &ApiError, nfs: bool) -> String {
     let plain = match mount_trouble(e) {
-        Some(MountTrouble::Refused) if nfs => "The NFS server refused the XenServer hosts: check that its export still allows their addresses.",
+        Some(MountTrouble::Refused) if nfs => "The NFS server refused the XCP-ng hosts: check that its export still allows their addresses.",
         Some(MountTrouble::Refused) => "The share refused the user name and password the pool has for it. If they changed, disconnect the library and add it again with New ISO Library (on the ISO Library page).",
         Some(MountTrouble::NotFound) => "The share or its folder isn't there any more.",
-        Some(MountTrouble::Unreachable) => "The XenServer hosts couldn't reach the share's address. It answering this computer isn't enough: the hosts have to reach it themselves.",
+        Some(MountTrouble::Unreachable) => "The XCP-ng hosts couldn't reach the share's address. It answering this computer isn't enough: the hosts have to reach it themselves.",
         Some(MountTrouble::Unsupported) => "The share no longer speaks the protocol version set for it.",
         None => return e.message(),
     };
@@ -12720,7 +13200,7 @@ pub(crate) fn flat_button(ui: &mut Ui, glyph: &str, label: &str, tint: Option<Co
     let (r, mut resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
     let bg = if enabled && resp.hovered() { pal.hover } else { pal.window };
     if enabled && resp.hovered() {
-        ui.painter().rect_filled(r, Rounding::same(if compact { 6.0 } else { 5.0 }), pal.hover);
+        ui.painter().rect_filled(r, CornerRadius::from(if compact { 6.0 } else { 5.0 }), pal.hover);
     }
     let icon = if enabled { tint.unwrap_or(pal.ink_soft) } else { pal.ink_faint };
     let at = if compact { r.center() } else { pos2(r.min.x + 18.0, r.center().y) };
@@ -12762,14 +13242,14 @@ enum Ticked {
 fn paint_tick_box(p: &egui::Painter, b: Rect, state: Ticked, hot: bool, pal: &Pal) {
     match state {
         Ticked::None => {
-            p.rect_stroke(b, Rounding::same(4.0), Stroke::new(1.2_f32, if hot { pal.ink_soft } else { pal.border_strong }));
+            p.rect_stroke(b, CornerRadius::from(4.0), Stroke::new(1.2_f32, if hot { pal.ink_soft } else { pal.border_strong }), egui::StrokeKind::Middle);
         }
         Ticked::All => {
-            p.rect_filled(b, Rounding::same(4.0), pal.accent);
+            p.rect_filled(b, CornerRadius::from(4.0), pal.accent);
             paint_glyph(p, b.shrink(1.0), "check", pal.on_accent);
         }
         Ticked::Some => {
-            p.rect_filled(b, Rounding::same(4.0), pal.accent);
+            p.rect_filled(b, CornerRadius::from(4.0), pal.accent);
             p.line_segment([pos2(b.min.x + 4.0, b.center().y), pos2(b.max.x - 4.0, b.center().y)], Stroke::new(2.0_f32, pal.on_accent));
         }
     }
@@ -12797,7 +13277,7 @@ fn flat_button_width(ui: &Ui, label: &str) -> f32 {
 
 /// A thin rounded bar filled to `frac`: accent blue, orange past 80%, red past 90%.
 fn usage_bar(p: &egui::Painter, r: Rect, frac: f32, pal: &Pal) {
-    let round = Rounding::same(r.height() / 2.0);
+    let round = CornerRadius::from(r.height() / 2.0);
     p.rect_filled(r, round, pal.border);
     let col = if frac > 0.9 { pal.red } else if frac > 0.8 { pal.orange } else { pal.accent };
     if frac > 0.0 {
@@ -12857,7 +13337,16 @@ const SHUT_DOWN_FIRST: &str = "Shut it down first: a copy of a running VM is lik
 /// where people can improve them): Make Template shows the command that downloads and runs the
 /// one for the VM's system. Copies of the app out there use these paths: keep them.
 fn generalize_page() -> String {
-    format!("https://github.com/{}/tree/main/generalize", crate::update::UPSTREAM_REPO)
+    format!("https://github.com/{}/tree/main/generalize", crate::update::REPO)
+}
+
+/// This build's tag on GitHub: v0.1.0, or v0.1.0-beta.2 for a beta (XCPM_BETA_BUILD, built in by
+/// the release workflow).
+fn release_tag() -> String {
+    match option_env!("XCPM_BETA_BUILD") {
+        Some(n) if !n.is_empty() => format!("v{}-beta.{}", env!("CARGO_PKG_VERSION"), n),
+        _ => format!("v{}", env!("CARGO_PKG_VERSION")),
+    }
 }
 
 /// The command to paste in the VM: Windows' (for a Command Prompt or PowerShell as administrator;
@@ -12866,7 +13355,7 @@ fn generalize_page() -> String {
 fn generalize_command(windows: bool) -> String {
     // (from this version's tag, which doesn't move, not from main: what's run as root is what this
     // version was released with)
-    let raw = format!("https://raw.githubusercontent.com/{}/v{}/generalize", crate::update::UPSTREAM_REPO, env!("CARGO_PKG_VERSION"));
+    let raw = format!("https://raw.githubusercontent.com/{}/{}/generalize", crate::update::REPO, release_tag());
     if windows {
         format!("powershell -NoProfile -Command \"[Net.ServicePointManager]::SecurityProtocol='Tls12'; irm -UseBasicParsing {}/windows.ps1 | iex\"", raw)
     } else {
@@ -12923,11 +13412,11 @@ fn copy_command(ui: &mut Ui, pal: &Pal, command: &str) {
         // (room for "Copied" too, so the dialog doesn't widen when it shows)
         let button_w = 92.0;
         let w = (ui.available_width() - button_w - 6.0).max(120.0);
-        egui::Frame::none()
+        egui::Frame::new()
             .fill(if pal.dark { Color32::from_rgb(15, 16, 19) } else { Color32::from_rgb(250, 250, 251) })
-            .stroke(Stroke::new(1.0_f32, pal.border))
-            .rounding(Rounding::same(5.0))
-            .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+            .corner_radius(CornerRadius::from(5.0))
+            .inner_margin(egui::Margin::from(egui::vec2(8.0, 5.0)))
+            .line(Stroke::new(1.0_f32, pal.border))
             .show(ui, |ui| {
                 ui.set_width(w - 16.0);
                 let font = FontId::monospace(12.0);
@@ -12972,7 +13461,7 @@ fn copy_link_at(ui: &mut Ui, pal: &Pal, at: Rect, label: &str, command: &str, ti
     let hit = Rect::from_min_size(pos2(at.min.x - 2.0, y - 11.0), vec2(copy_link_width(ui, label) + 4.0, 22.0));
     let resp = ui.interact(hit, ui.id().with(("copy-link", command)), Sense::click()).on_hover_text(format!("{}.\n\n{}", tip, command)).on_hover_cursor(egui::CursorIcon::PointingHand);
     if resp.hovered() {
-        ui.painter().rect_filled(hit, Rounding::same(5.0), pal.hover);
+        ui.painter().rect_filled(hit, CornerRadius::from(5.0), pal.hover);
     }
     paint_glyph(ui.painter(), Rect::from_center_size(pos2(at.min.x + 7.0, y), vec2(14.0, 14.0)), glyph, col);
     ui.painter().galley(pos2(at.min.x + 20.0, y - g.size().y / 2.0), g, col);
@@ -13017,7 +13506,7 @@ fn power_row(ui: &mut Ui, pal: &Pal, i: usize, ok: bool, out: &mut Vec<Intent>) 
     let a = &ACTIONS[i];
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), if ok { Sense::click() } else { Sense::hover() });
     if ok && resp.hovered() {
-        ui.painter().rect_filled(r, Rounding::same(5.0), pal.hover);
+        ui.painter().rect_filled(r, CornerRadius::from(5.0), pal.hover);
     }
     paint_tool(ui.painter(), Rect::from_min_size(r.min + vec2(4.0, 5.0), vec2(20.0, 20.0)), a.op, ok, pal);
     let ink = if ok { pal.ink } else { pal.ink_faint };
@@ -13025,7 +13514,7 @@ fn power_row(ui: &mut Ui, pal: &Pal, i: usize, ok: bool, out: &mut Vec<Intent>) 
     ui.painter().text(pos2(r.max.x - 8.0, r.center().y), Align2::RIGHT_CENTER, a.shortcut.text(), FontId::proportional(12.0), pal.ink_faint);
     if ok && resp.clicked() {
         out.push(Intent::Action(i));
-        ui.close_menu();
+        close_menu(ui);
     }
 }
 
@@ -13043,12 +13532,12 @@ fn console_button(ui: &mut Ui, pal: &Pal, on: bool) -> egui::Response {
     let hot = resp.hovered();
     let fill = if hot { Color32::from_rgb(44, 48, 56) } else { Color32::from_rgb(16, 18, 22) };
     let ink = Color32::from_rgb(242, 244, 247);
-    p.rect_filled(pill, Rounding::same(7.0), fill);
+    p.rect_filled(pill, CornerRadius::from(7.0), fill);
     if on {
-        p.rect_stroke(pill.expand(1.0), Rounding::same(8.0), Stroke::new(2.0_f32, pal.accent));
+        p.rect_stroke(pill.expand(1.0), CornerRadius::from(8.0), Stroke::new(2.0_f32, pal.accent), egui::StrokeKind::Middle);
     } else if pal.dark {
         // (an edge, to stand out on a dark toolbar)
-        p.rect_stroke(pill, Rounding::same(7.0), Stroke::new(1.0_f32, Color32::from_white_alpha(28)));
+        p.rect_stroke(pill, CornerRadius::from(7.0), Stroke::new(1.0_f32, Color32::from_white_alpha(28)), egui::StrokeKind::Middle);
     }
     let font = FontId::new(13.0, FontFamily::Monospace);
     let text = p.layout_no_wrap("Console".into(), font, ink);
@@ -13093,6 +13582,7 @@ const ACTIONS_BTN: f32 = 116.0;
 
 /// The Actions button at the tab row's end: "Actions" and an arrow on a soft grey pill; a click
 /// opens what `add` puts in its menu. Where it is.
+#[allow(deprecated)]
 pub(super) fn actions_menu_tip(ui: &mut Ui, pal: &Pal, tip: &str, add: impl FnOnce(&mut Ui)) -> Rect {
     let slot = ui.painter().add(egui::Shape::Noop);
     let m = egui::menu::menu_custom_button(ui, egui::Button::new("").frame(false).min_size(vec2(ACTIONS_BTN, TOOL_BTN.y)), |ui| {
@@ -13108,7 +13598,7 @@ pub(super) fn actions_menu_tip(ui: &mut Ui, pal: &Pal, tip: &str, add: impl FnOn
         (false, false) => 0.12,
         (false, true) => 0.22,
     });
-    ui.painter().set(slot, egui::epaint::RectShape::filled(pill, Rounding::same(7.0), fill));
+    ui.painter().set(slot, egui::epaint::RectShape::filled(pill, CornerRadius::from(7.0), fill));
     let p = ui.painter();
     let font = FontId::new(13.0, FontFamily::Name("bold".into()));
     let text = p.layout_no_wrap("Actions".into(), font, pal.ink);
@@ -13129,7 +13619,7 @@ pub(super) fn actions_menu_tip(ui: &mut Ui, pal: &Pal, tip: &str, add: impl FnOn
 pub(super) fn glyph_button_small(ui: &mut Ui, pal: &Pal, glyph: &str, tip: &str) -> bool {
     let (r, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
     if resp.hovered() {
-        ui.painter().rect_filled(r, Rounding::same(6.0), pal.hover);
+        ui.painter().rect_filled(r, CornerRadius::from(6.0), pal.hover);
     }
     paint_glyph(ui.painter(), Rect::from_center_size(r.center(), vec2(13.0, 13.0)), glyph, pal.ink_soft);
     resp.on_hover_text(tip).clicked()
@@ -13164,9 +13654,9 @@ fn tool_button(ui: &mut Ui, op: &str, label: &str, enabled: bool, active: bool, 
     let (rect, mut resp) = ui.allocate_exact_size(vec2(w, SQUARE.y), sense);
     let p = ui.painter();
     if enabled && resp.hovered() {
-        p.rect_filled(rect, Rounding::same(6.0), pal.hover);
+        p.rect_filled(rect, CornerRadius::from(6.0), pal.hover);
     } else if active {
-        p.rect_filled(rect, Rounding::same(6.0), pal.nav_on);
+        p.rect_filled(rect, CornerRadius::from(6.0), pal.nav_on);
     }
     if compact {
         paint_tool(p, Rect::from_center_size(rect.center(), vec2(22.0, 22.0)), op, enabled, pal);
@@ -13183,9 +13673,9 @@ fn icon_button(ui: &mut Ui, op: &str, pal: &Pal, enabled: bool, active: bool) ->
     let (rect, resp) = ui.allocate_exact_size(vec2(32.0, 30.0), Sense::click());
     let p = ui.painter();
     if resp.hovered() {
-        p.rect_filled(rect, Rounding::same(6.0), pal.hover);
+        p.rect_filled(rect, CornerRadius::from(6.0), pal.hover);
     } else if active {
-        p.rect_filled(rect, Rounding::same(6.0), pal.nav_on);
+        p.rect_filled(rect, CornerRadius::from(6.0), pal.nav_on);
     }
     paint_tool(p, Rect::from_center_size(rect.center(), vec2(22.0, 22.0)), op, enabled, pal);
     resp
@@ -13196,7 +13686,7 @@ fn chevron_button(ui: &mut Ui, pal: &Pal, left: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(24.0, 26.0), Sense::click());
     let p = ui.painter();
     if resp.hovered() {
-        p.rect_filled(rect, Rounding::same(5.0), pal.hover);
+        p.rect_filled(rect, CornerRadius::from(5.0), pal.hover);
     }
     let c = rect.center();
     let s = Stroke::new(1.6_f32, pal.ink_soft);
@@ -13214,7 +13704,7 @@ fn unfold_button(ui: &mut Ui, pal: &Pal, more: bool, enabled: bool) -> egui::Res
     let (rect, resp) = ui.allocate_exact_size(vec2(24.0, 28.0), if enabled { Sense::click() } else { Sense::hover() });
     let p = ui.painter();
     if enabled && resp.hovered() {
-        p.rect_filled(rect, Rounding::same(5.0), pal.hover);
+        p.rect_filled(rect, CornerRadius::from(5.0), pal.hover);
     }
     let c = rect.center();
     let s = Stroke::new(1.6_f32, if enabled { pal.ink_soft } else { pal.ink_faint });
@@ -13244,10 +13734,10 @@ fn rail_icon(ui: &mut Ui, pal: &Pal, icon: RailIcon, active: bool) -> egui::Resp
         pal.rail
     };
     if active || resp.hovered() {
-        p.rect_filled(rect, Rounding::same(7.0), bg);
+        p.rect_filled(rect, CornerRadius::from(7.0), bg);
     }
     if active {
-        p.rect_filled(Rect::from_min_size(pos2(rect.min.x - 5.0, rect.min.y + 8.0), vec2(3.0, 18.0)), Rounding::same(1.5), pal.accent);
+        p.rect_filled(Rect::from_min_size(pos2(rect.min.x - 5.0, rect.min.y + 8.0), vec2(3.0, 18.0)), CornerRadius::from(1.5), pal.accent);
     }
     match icon {
         RailIcon::Icon(k) => paint_icon(p, Rect::from_center_size(rect.center(), vec2(16.0, 16.0)), k, pal, bg),
@@ -13324,7 +13814,7 @@ fn export_problem(e: &ApiError) -> String {
     match e.code.as_str() {
         "VM_BAD_POWER_STATE" => "The VM's state changed meanwhile: try again.".into(),
         "SR_FULL" | "SR_BACKEND_FAILURE_44" => "There isn't room for its disks on that storage.".into(),
-        "IMPORT_INCOMPATIBLE_VERSION" => "It was exported from a newer XenServer than this pool's.".into(),
+        "IMPORT_INCOMPATIBLE_VERSION" => "It was exported from a newer XCP-ng than this pool's.".into(),
         "IMPORT_ERROR" => format!("The server couldn't read the file ({}). Is it whole?", e.details.join(" ").trim()),
         "OTHER_OPERATION_IN_PROGRESS" => "Something else is being done with it right now: try again when it's finished.".into(),
         LOST_CONTACT => "The server stopped answering.".into(),
@@ -13374,18 +13864,22 @@ struct Settings {
     zoom: f32,
     /// Look on GitHub for a newer version as the app starts.
     updates: bool,
+    /// Updates may be to a beta; a beta goes back to the stable version when it's off.
+    betas: bool,
     /// Mount storage again on finding it unmounted.
     repair: bool,
     /// The consoles share the clipboard with this computer (copies come here; a Windows VM gets
     /// this computer's).
     clipboard: bool,
+    /// The window's size when it was last closed or resized (not maximized), in logical pixels.
+    window: Option<(f32, f32)>,
     /// Nothing that changes a server or a VM is sent.
     view_only: bool,
 }
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { theme: ThemeMode::System, sidebar_open: true, zoom: 1.0, updates: true, repair: true, clipboard: true, view_only: true }
+        Settings { theme: ThemeMode::System, sidebar_open: true, zoom: 1.0, updates: false, betas: false, repair: true, clipboard: true, view_only: true, window: None }
     }
 }
 
@@ -13395,17 +13889,27 @@ pub(crate) fn saved_view_only() -> bool {
 }
 
 fn load_settings() -> Settings {
+    let Some(dir) = config_dir() else { return Settings::default() };
+    settings_from(&std::fs::read_to_string(dir.join("settings.txt")).unwrap_or_default())
+}
+
+/// The settings a saved file holds; what it doesn't say is as by default (looking for new versions
+/// and betas off). A copy that saved its choice keeps it.
+fn settings_from(text: &str) -> Settings {
     let mut s = Settings::default();
-    let Some(dir) = config_dir() else { return s };
-    for line in std::fs::read_to_string(dir.join("settings.txt")).unwrap_or_default().lines() {
+    for line in text.lines() {
         if let Some((k, v)) = line.split_once('=') {
             match k.trim() {
                 "theme" => s.theme = ThemeMode::parse(v).unwrap_or(s.theme),
                 "sidebar" => s.sidebar_open = v.trim() != "folded",
-                "updates" => s.updates = v.trim() != "off",
+                "updates" => s.updates = v.trim() == "on",
+                "betas" => s.betas = v.trim() == "on",
                 "repair" => s.repair = v.trim() != "off",
                 "clipboard" => s.clipboard = v.trim() != "off",
                 "view_only" => s.view_only = v.trim() != "off",
+                "window" => {
+                    s.window = v.trim().split_once('x').and_then(|(w, h)| Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?))).filter(|(w, h)| (WINDOW_LEAST.0..=10_000.0).contains(w) && (WINDOW_LEAST.1..=10_000.0).contains(h))
+                }
                 "zoom" => s.zoom = v.trim().parse::<f32>().ok().filter(|z| (0.5..=3.0).contains(z)).unwrap_or(1.0),
                 _ => {}
             }
@@ -13418,8 +13922,27 @@ fn save_settings(s: &Settings) {
     let Some(dir) = config_dir() else { return };
     let _ = std::fs::create_dir_all(&dir);
     let on = |b: bool| if b { "on" } else { "off" };
-    let text = format!("theme={}\nsidebar={}\nzoom={:.2}\nupdates={}\nrepair={}\nclipboard={}\nview_only={}\n", s.theme.as_str(), if s.sidebar_open { "open" } else { "folded" }, s.zoom, on(s.updates), on(s.repair), on(s.clipboard), on(s.view_only));
-    let _ = std::fs::write(dir.join("settings.txt"), text);
+    let text = format!("theme={}\nsidebar={}\nzoom={:.2}\nupdates={}\nbetas={}\nrepair={}\nclipboard={}\nview_only={}\n", s.theme.as_str(), if s.sidebar_open { "open" } else { "folded" }, s.zoom, on(s.updates), on(s.betas), on(s.repair), on(s.clipboard), on(s.view_only));
+    let window = s.window.map(|(w, h)| format!("window={}x{}\n", w.round(), h.round())).unwrap_or_default();
+    let _ = std::fs::write(dir.join("settings.txt"), text + &window);
+}
+
+/// The least the window can be, in logical pixels (main.rs sets it as the window's minimum).
+pub(crate) const WINDOW_LEAST: (f32, f32) = (760.0, 480.0);
+
+/// How tall the Settings dialog is, in points (egui's pixels at zoom 1.0), as drawn in the demo:
+/// the window opens tall enough to show it whole.
+const SETTINGS_TALL: f32 = 940.0;
+
+/// The size the window opens at, in logical pixels: the last one used, else wide enough for the
+/// tree and a page and tall enough for all of Settings (at the saved zoom). Never bigger than the
+/// screen: that is seen to once the window is open (`keep_window_size`).
+pub(crate) fn opening_size() -> [f32; 2] {
+    let saved = load_settings();
+    match saved.window {
+        Some((w, h)) => [w, h],
+        None => [1180.0, (SETTINGS_TALL * saved.zoom).max(740.0)],
+    }
 }
 
 /// Earlier servers and the account used on each, newest first.
@@ -13562,12 +14085,82 @@ fn remember_host(host: &str, user: &str) {
     let _ = std::fs::write(f, lines.join("\n"));
 }
 
+/// A frame whose line is drawn over its edge and takes no room, as egui drew it before 0.32 (now the
+/// stroke is part of the frame's margin, which moves everything inside by its width). `.line(stroke)`
+/// goes last in the chain, before `.show`.
+pub(crate) struct Lined {
+    frame: egui::Frame,
+    stroke: Stroke,
+}
+
+pub(crate) trait FrameLine {
+    fn line(self, stroke: Stroke) -> Lined;
+}
+
+impl FrameLine for egui::Frame {
+    fn line(self, stroke: Stroke) -> Lined {
+        Lined { frame: self, stroke }
+    }
+}
+
+impl Lined {
+    pub(crate) fn show<R>(self, ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+        let Lined { frame, stroke } = self;
+        let m = frame.outer_margin;
+        let radius = frame.corner_radius;
+        let mut prep = frame.begin(ui);
+        let slot = prep.content_ui.painter().add(egui::Shape::Noop);
+        let inner = add(&mut prep.content_ui);
+        let response = prep.end(ui);
+        let rect = Rect::from_min_max(response.rect.min + vec2(m.left as f32, m.top as f32), response.rect.max - vec2(m.right as f32, m.bottom as f32));
+        ui.painter().set(slot, egui::epaint::RectShape::stroke(rect, radius, stroke, egui::StrokeKind::Middle));
+        egui::InnerResponse::new(inner, response)
+    }
+}
+
+/// Closes the menu the cursor is in. egui 0.32 moved menus to a new API and marks this one
+/// deprecated, but the menus here are still built on the old one (same behavior), so the
+/// one call lives here.
+#[allow(deprecated)]
+pub(crate) fn close_menu(ui: &mut Ui) {
+    ui.close_menu();
+}
+
+/// A drop-down under a widget (`above`: over it), as wide as it, open while its `popup_id` is (see
+/// `egui::Popup::toggle_id`); None when it isn't.
+pub(crate) fn drop_down<R>(popup_id: egui::Id, anchor: &egui::Response, above: bool, close: egui::PopupCloseBehavior, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    egui::Popup::from_response(anchor)
+        .layout(egui::Layout::top_down_justified(egui::Align::LEFT))
+        .open_memory(None)
+        .close_behavior(close)
+        .id(popup_id)
+        .align(if above { egui::RectAlign::TOP_START } else { egui::RectAlign::BOTTOM_START })
+        .width(anchor.rect.width())
+        .show(|ui| {
+            ui.set_min_width(ui.available_width());
+            add(ui)
+        })
+        .map(|r| r.inner)
+}
+
 /// Inter for all text, bundled so the app looks the same on every system (assets/fonts, SIL Open
 /// Font License); its SemiBold for titles. egui's own fonts stay behind it for symbols Inter lacks.
+/// Two things egui 0.32 changed in how frames look, set back: it snaps every rectangle's edge to
+/// whole pixels (before, a one-pixel line between two pixels was drawn soft over both), and it
+/// counts a frame's line as part of its margin (menus and windows: one pixel less margin, so
+/// they keep their size).
+fn keep_soft_edges(ctx: &egui::Context) {
+    ctx.tessellation_options_mut(|o| o.round_rects_to_pixels = false);
+    ctx.style_mut(|s| {
+        s.spacing.menu_margin = egui::Margin::from(5.0);
+        s.spacing.window_margin = egui::Margin::from(5.0);
+    });
+}
+
 fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert("inter".into(), egui::FontData::from_static(include_bytes!("../assets/fonts/Inter-Regular.ttf")));
-    fonts.font_data.insert("inter-semibold".into(), egui::FontData::from_static(include_bytes!("../assets/fonts/Inter-SemiBold.ttf")));
+    fonts.font_data.insert("inter".into(), std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../assets/fonts/Inter-Regular.ttf"))));
+    fonts.font_data.insert("inter-semibold".into(), std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../assets/fonts/Inter-SemiBold.ttf"))));
     let regular = fonts.families.entry(FontFamily::Proportional).or_default();
     regular.insert(0, "inter".into());
     let mut bold = regular.clone();
@@ -13585,6 +14178,28 @@ fn setup_fonts(ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
+    /// Looking for new versions and betas are off unless a saved file says on: a copy that saved
+    /// its choice keeps it.
+    #[test]
+    fn the_windows_size_is_kept_and_a_wrong_one_is_not() {
+        assert_eq!(settings_from("").window, None);
+        assert_eq!(settings_from("window=1180x900\n").window, Some((1180.0, 900.0)));
+        assert_eq!(settings_from("window=1180.5x900\n").window, Some((1180.5, 900.0)));
+        // too small to be the window's, too big to be a screen, or not a size
+        for bad in ["window=100x100", "window=1180x20000", "window=wide", "window=1180", "window=1180xhigh"] {
+            assert_eq!(settings_from(bad).window, None, "{}", bad);
+        }
+    }
+
+    #[test]
+    fn updates_and_betas_are_off_unless_saved_on() {
+        let (new, saved_on, saved_off, betas) = (settings_from(""), settings_from("theme=dark\nupdates=on\n"), settings_from("updates=off\nbetas=off\n"), settings_from("updates=on\nbetas=on\n"));
+        assert_eq!((new.updates, new.betas), (false, false));
+        assert_eq!((saved_on.updates, saved_on.betas), (true, false));
+        assert_eq!((saved_off.updates, saved_off.betas), (false, false));
+        assert_eq!((betas.updates, betas.betas), (true, true));
+    }
+
     use super::*;
 
     #[test]
@@ -13620,7 +14235,7 @@ mod tests {
     #[test]
     fn generalize_commands_run_the_scripts_in_the_repository() {
         let (win, linux) = (generalize_command(true), generalize_command(false));
-        let at = format!("/v{}/generalize/", env!("CARGO_PKG_VERSION"));
+        let at = format!("{}/{}/generalize/", crate::update::REPO, release_tag());
         assert!(win.ends_with(&format!("{}windows.ps1 | iex\"", at)), "{}", win);
         assert!(linux.contains(&format!("{}linux.sh;", at)) && linux.ends_with("| sudo bash"), "{}", linux);
         // the scripts are there, at those paths (copies of the app out there use them)

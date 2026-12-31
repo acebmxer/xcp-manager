@@ -1,0 +1,9 @@
+# svm-helper: an update the app asked for (its "Update it" button).
+[Unit]
+Description=svm-helper: an update asked for
+
+[Path]
+PathExists=/var/lib/svm-helper/update.request
+
+[Install]
+WantedBy=multi-user.target

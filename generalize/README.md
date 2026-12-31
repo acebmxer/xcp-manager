@@ -6,7 +6,7 @@ way on the network, in DHCP, in SSH and in a Windows domain. These scripts give 
 from the template its own, then shut the VM down. Make the template from it then, without
 starting it again first.
 
-Simple VM Manager's **Make Template** shows these commands, each with a **Copy** button: paste the
+xcp-manager's **Make Template** shows these commands, each with a **Copy** button: paste the
 one for the VM's system in the VM (in its console, or over SSH or Remote Desktop).
 
 ## Windows
@@ -14,7 +14,7 @@ one for the VM's system in the VM (in its console, or over SSH or Remote Desktop
 In a Command Prompt or PowerShell opened **as administrator**:
 
 ```
-powershell -NoProfile -Command "[Net.ServicePointManager]::SecurityProtocol='Tls12'; irm -UseBasicParsing https://raw.githubusercontent.com/jpaferreira-git/simple-vm-manager/main/generalize/windows.ps1 | iex"
+powershell -NoProfile -Command "[Net.ServicePointManager]::SecurityProtocol='Tls12'; irm -UseBasicParsing https://raw.githubusercontent.com/acebmxer/xcp-manager/main/generalize/windows.ps1 | iex"
 ```
 
 [windows.ps1](windows.ps1) runs Windows' own **Sysprep** (`/generalize /oobe /shutdown`): each VM
@@ -30,27 +30,31 @@ again.
 In a terminal, or the VM's console:
 
 ```
-u=https://raw.githubusercontent.com/jpaferreira-git/simple-vm-manager/main/generalize/linux.sh; (curl -fsSL $u || wget -qO- $u) | sudo bash
+u=https://raw.githubusercontent.com/acebmxer/xcp-manager/main/generalize/linux.sh; (curl -fsSL $u || wget -qO- $u) | sudo bash
 ```
 
 As root, leave out `sudo`. [linux.sh](linux.sh), for Debian, Ubuntu, Rocky/Alma/RHEL, Fedora,
 openSUSE and Arch (with systemd):
 
-- installs or updates **XenServer's guest agent** (xe-guest-utilities, what tells XenServer the
-  VM's IP addresses, memory in use and system) to the newest XenServer offers, so every VM made
-  from the template has it. XenServer publishes it only as a download, not in a package
-  repository, so `apt upgrade` doesn't update it (Ubuntu's own package is an old version). The
-  script reads the newest one's link off [XenServer's downloads page](https://www.xenserver.com/downloads)
-  (there's no fixed "latest" address), or uses the one known when it was written (10.0.0-1,
-  checked against its SHA-256) when the page can't be read, and installs it only when what's
-  there is older or missing: the .deb (with a systemd unit for it, as its init script no longer
-  runs on newer systemd) or the .rpm. Files of it that the system already has from another
-  package (the xenstore commands, in Debian's and Ubuntu's `xenstore-utils` or openSUSE's
-  `xen-tools-domU`) are left out, so the system's own stay: dpkg and rpm won't install over them.
-  Only on a XenServer VM with an Intel/AMD processor, and a system with dpkg or rpm (not Arch).
-  Downloading it means accepting XenServer's download terms.
-  The drivers themselves (disks, network) are in the kernel, which the system's updates keep up
-  to date;
+- installs **XCP-ng's guest agent** (xe-guest-utilities, what tells XCP-ng the VM's IP addresses,
+  memory in use and system), the way XCP-ng's docs
+  (<https://docs.xcp-ng.org/vms/#linux-guest-tools>) and the author's other tools
+  (linux_util, install_xen_orchestra) do, in this order:
+  1. the **guest tools ISO** in the VM's DVD drive: its `Linux/install.sh`, told the system
+     (`-d`, `-m`) where it doesn't know it itself (Ubuntu's relatives, Fedora, Rocky/Alma/RHEL);
+  2. else the `xe-guest-utilities_*.tgz` on that ISO, unpacked into `/etc` and `/usr` (what
+     Arch and openSUSE need);
+  3. else the system's own **package**: `xe-guest-utilities` with apt, `xe-guest-utilities-latest`
+     with dnf/yum (on Rocky, Alma and RHEL after installing `epel-release`, where it lives),
+     pacman's and zypper's own name where their repositories have one.
+
+  Each step counts only when `xe-daemon` is on the disk afterwards. The ISO has to be put in the
+  VM's DVD drive from outside the VM, in XCP-ng or Xen Orchestra (it is `guest-tools.iso` in the
+  ISO storage). With no ISO and no package, the script says so and carries on with the rest
+  (run it again later with `--agent-only`). An agent already on the VM, from whichever source, is
+  left as it is. The service is turned on, at every start, and checked running. Only on an
+  XCP-ng VM. Nothing is downloaded from xenserver.com. The drivers themselves (disks, network)
+  are in the kernel, which the system's updates keep up to date;
 - clears the **machine ID** (`/etc/machine-id`, and D-Bus's copy): each VM makes its own when it
   first starts, and its DHCP client ID with it;
 - removes the **SSH host keys**: each VM makes its own. Debian's and Ubuntu's SSH doesn't do that
@@ -63,12 +67,12 @@ openSUSE and Arch (with systemd):
 - shuts the VM down.
 
 It waits 5 seconds first (Ctrl+C stops it). Options, after `sudo bash -s --`: `--dry-run` only
-says what it would do, `--no-poweroff` leaves the VM on, `--no-agent` leaves XenServer's agent
-as it is, and `--agent-only` only installs or updates the agent, on any VM (no generalizing, and
+says what it would do, `--no-poweroff` leaves the VM on, `--no-agent` leaves the guest agent
+as it is, and `--agent-only` only installs the agent, on any VM (no generalizing, and
 it stays on):
 
 ```
-u=https://raw.githubusercontent.com/jpaferreira-git/simple-vm-manager/main/generalize/linux.sh; (curl -fsSL $u || wget -qO- $u) | sudo bash -s -- --agent-only
+u=https://raw.githubusercontent.com/acebmxer/xcp-manager/main/generalize/linux.sh; (curl -fsSL $u || wget -qO- $u) | sudo bash -s -- --agent-only
 ```
 
 If something doesn't go through (the agent included) it says what, and leaves the VM on.

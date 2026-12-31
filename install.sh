@@ -13,20 +13,20 @@ APPS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 ICONS="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps"
 
 if [[ "${1:-}" == "--uninstall" ]]; then
-  rm -f "$BIN/xcp-manager" "$APPS/xcp-manager.desktop" "$ICONS/xcp-manager.svg"
-  echo "Removed xcp-manager."
-  exit 0
+    rm -f "$BIN/xcp-manager" "$APPS/xcp-manager.desktop" "$ICONS/xcp-manager.svg"
+    echo "Removed xcp-manager."
+    exit 0
 fi
 
 if [[ -x ./xcp-manager && ! -f Cargo.toml ]]; then
-  SRC=./xcp-manager            # prebuilt release archive: nothing to build
+    SRC=./xcp-manager # prebuilt release archive: nothing to build
 else
-  if ! command -v cargo >/dev/null 2>&1; then
-    echo "Rust isn't installed. On Arch / Omarchy:  sudo pacman -S --needed rust pkgconf openssl"
-    exit 1
-  fi
-  cargo build --release --locked
-  SRC=target/release/xcp-manager
+    if ! command -v cargo >/dev/null 2>&1; then
+        echo "Rust isn't installed. On Arch / Omarchy:  sudo pacman -S --needed rust pkgconf openssl"
+        exit 1
+    fi
+    cargo build --release --locked
+    SRC=target/release/xcp-manager
 fi
 
 install -Dm755 "$SRC" "$BIN/xcp-manager"

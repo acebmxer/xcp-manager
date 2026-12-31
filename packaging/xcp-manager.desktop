@@ -2,7 +2,7 @@
 Type=Application
 Name=xcp-manager
 GenericName=Virtual Machine Manager
-Comment=Manage XenServer / XCP-ng pools: servers, VMs, storage and networks
+Comment=Manage XCP-ng pools: servers, VMs, storage and networks
 Exec=xcp-manager
 Icon=xcp-manager
 Terminal=false

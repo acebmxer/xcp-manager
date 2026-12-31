@@ -1,99 +1,26 @@
-//! VM Conversion: VMs from VMware ESXi or vCenter, Proxmox, and other hypervisors' disk files
-//! (.ova, .ovf, .vmx, .vmdk, .vhd, .vhdx, .qcow2, .vdi), made into VMs of a pool.
+//! VM Conversion: VMs from other hypervisors' disk files (.ova, .ovf, .vmx, .vmdk, .vhd, .vhdx,
+//! .qcow2, .vdi, .img), made into VMs of a pool.
 //!
-//! A source (`Source`) lists its VMs as `SourceVm`s: their CPUs, memory, boot mode, disks and
-//! network cards, whether they run, and why one can't be brought over. `run` makes each one on
-//! the pool (the networks it needs first), copies its disks into it (through this computer, or
-//! through the pool's Helper VM when it has one and the source lets it read the disk itself),
-//! and starts it. `prep` holds what's run in a VM before it leaves, so it starts on XenServer.
+//! `files` reads a file as `SourceVm`s: their CPUs, memory, boot mode, disks and network cards,
+//! and why one can't be brought over. `run` makes each one on the pool, copies its disks into it
+//! through this computer, and starts it. `prep` holds what's run in a VM before it's exported, so
+//! it starts on XCP-ng.
 
 pub mod demo;
 pub mod disk;
 pub mod files;
 pub mod prep;
-pub mod proxmox;
 pub mod run;
-pub mod vmware;
 
 use crate::model::TemplateInfo;
-use std::io::Read;
 use std::path::PathBuf;
 
-/// Where VMs come from.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Kind {
-    Vmware,
-    Proxmox,
-    /// Disk files on this computer (.ova, .vmx, .vmdk…).
-    Files,
-    /// The demo's pretend sources.
-    Demo,
-}
+/// Where the VMs come from, as a converted VM's description and the prepared marks name it.
+pub const FROM: &str = "Disk files";
+pub const FILES_KEY: &str = "files:disk files";
 
-impl Kind {
-    pub fn word(self) -> &'static str {
-        match self {
-            Kind::Vmware => "vmware",
-            Kind::Proxmox => "proxmox",
-            Kind::Files => "files",
-            Kind::Demo => "demo",
-        }
-    }
-    pub fn parse(w: &str) -> Option<Kind> {
-        match w {
-            "vmware" => Some(Kind::Vmware),
-            "proxmox" => Some(Kind::Proxmox),
-            _ => None,
-        }
-    }
-    pub fn name(self) -> &'static str {
-        match self {
-            Kind::Vmware => "VMware",
-            Kind::Proxmox => "Proxmox",
-            Kind::Files => "Disk files",
-            Kind::Demo => "Demo",
-        }
-    }
-}
-
-/// A source the app connects to, as it's remembered (its password is in the keychain).
-#[derive(Clone, Debug, PartialEq)]
-pub struct SourceConf {
-    pub kind: Kind,
-    pub address: String,
-    pub user: String,
-}
-
-impl SourceConf {
-    /// What it's known by: in the remembered list, the prepared marks, the keychain.
-    pub fn key(&self) -> String {
-        format!("{}:{}", self.kind.word(), self.address.trim().to_lowercase())
-    }
-    /// The keychain's "host" for its password (never the same as a XenServer's).
-    pub fn keychain_host(&self) -> String {
-        format!("convert-{}", self.key())
-    }
-}
-
-/// Remembered sources, one a line: kind, address, user.
-pub fn parse_sources(text: &str) -> Vec<SourceConf> {
-    text.lines()
-        .filter_map(|l| {
-            let mut p = l.split('\t');
-            let kind = Kind::parse(p.next()?)?;
-            let address = p.next()?.trim().to_string();
-            let user = p.next().unwrap_or("").trim().to_string();
-            (!address.is_empty()).then_some(SourceConf { kind, address, user })
-        })
-        .collect()
-}
-
-pub fn sources_text(list: &[SourceConf]) -> String {
-    list.iter().filter(|c| matches!(c.kind, Kind::Vmware | Kind::Proxmox)).map(|c| format!("{}\t{}\t{}\n", c.kind.word(), c.address, c.user)).collect()
-}
-
-/// VMs marked as prepared (their system made ready for XenServer), one a line: the source's key,
-/// the VM's id, when (seconds since 1970).
+/// VMs marked as prepared (their system made ready for XCP-ng), one a line: where it's
+/// from, the VM's id, when (seconds since 1970).
 pub fn parse_prepared(text: &str) -> Vec<(String, String, i64)> {
     text.lines()
         .filter_map(|l| {
@@ -105,15 +32,6 @@ pub fn parse_prepared(text: &str) -> Vec<(String, String, i64)> {
 
 pub fn prepared_text(list: &[(String, String, i64)]) -> String {
     list.iter().map(|(s, v, t)| format!("{}\t{}\t{}\n", s, v, t)).collect()
-}
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Power {
-    On,
-    Off,
-    /// Suspended or paused: its memory is saved, its disks aren't finished.
-    Paused,
-    Unknown,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -142,12 +60,8 @@ pub enum DiskAt {
     File(PathBuf),
     /// A file inside an .ova (a tar): from `offset`, `len` bytes.
     InTar { tar: PathBuf, offset: u64, len: u64 },
-    /// An ESXi datastore's flat file, over HTTPS (raw bytes, the disk's whole size).
-    Http { url: String },
-    /// A Proxmox disk: a raw device or file, or an image (qcow2, vmdk), read over SSH.
-    Ssh { path: String, format: String },
-    /// A pretend disk (the demo).
-    Demo,
+    /// A pretend disk (the demo): its size, and how much of it is written.
+    Demo { size: u64, used: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -162,17 +76,16 @@ pub struct SourceDisk {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SourceNic {
-    /// The source's network it's on ("VM Network", "vmbr0").
+    /// The network it was on ("VM Network").
     pub network: String,
-    pub vlan: Option<i64>,
     /// Its hardware address, "aa:bb:cc:dd:ee:ff" (empty: not known).
     pub mac: String,
 }
 
-/// A VM at a source.
+/// A VM in a file.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SourceVm {
-    /// What the source knows it by (VMware's moref, Proxmox's "node/vmid", a file's path).
+    /// Its file's path (with "#1" and on, for the VMs of a file that holds several).
     pub id: String,
     pub name: String,
     /// Its system, in words ("Microsoft Windows Server 2022 (64-bit)").
@@ -186,15 +99,10 @@ pub struct SourceVm {
     pub vtpm: bool,
     pub disks: Vec<SourceDisk>,
     pub nics: Vec<SourceNic>,
-    pub power: Power,
-    /// Its guest tools (VMware Tools, the QEMU guest agent) answer: things can be run in it.
-    pub agent: bool,
     /// Why it can't be brought over, if it can't.
     pub blocked: Option<String>,
     /// Something to know first.
     pub note: Option<String>,
-    /// The ESXi host or Proxmox node it's on.
-    pub node: String,
 }
 
 impl SourceVm {
@@ -204,38 +112,6 @@ impl SourceVm {
     /// What's written on its disks (their size where not known).
     pub fn written(&self) -> u64 {
         self.disks.iter().map(|d| if d.used > 0 { d.used.min(d.size) } else { d.size }).sum()
-    }
-}
-
-/// A disk's bytes, ready to send: an image whose written parts are known (sent as a VHD with
-/// only those), or a stream of the whole disk (sent raw).
-pub enum DiskData {
-    Image(Box<dyn disk::Disk>),
-    Stream { reader: Box<dyn Read + Send>, len: u64 },
-}
-
-/// How the pool's Helper VM can read a disk itself: what it's told (JSON), and the password it
-/// needs (handed over as a XenAPI secret, never in the job).
-pub struct HelperRead {
-    pub job: serde_json::Value,
-    pub password: String,
-}
-
-/// A connection to a source.
-pub trait Source: Send + Sync {
-    /// What it is, in words ("VMware ESXi 8.0.2", "Proxmox VE 8.2.4").
-    fn describe(&self) -> String;
-    fn list(&self) -> Result<Vec<SourceVm>, String>;
-    /// Shuts the VM down cleanly, and waits till it's off (`say`: what's happening, for the job).
-    fn shutdown(&self, vm: &SourceVm, say: &dyn Fn(String)) -> Result<(), String>;
-    /// Runs the preparation in the VM through its guest tools (`login`: the guest's account, for
-    /// VMware); what it printed.
-    fn prepare(&self, vm: &SourceVm, login: Option<(&str, &str)>) -> Result<String, String>;
-    /// A disk's bytes.
-    fn open_disk(&self, vm: &SourceVm, d: &SourceDisk) -> Result<DiskData, String>;
-    /// How the Helper VM can read this disk itself, when it can (a whole raw disk).
-    fn helper_read(&self, _vm: &SourceVm, _d: &SourceDisk) -> Option<HelperRead> {
-        None
     }
 }
 
@@ -272,50 +148,6 @@ pub struct Made {
     pub vdis: Vec<String>,
 }
 
-/// How a disk copy handed to the Helper VM is going (its task on the pool): the task's status
-/// ("pending", "success", "failure", "cancelled"), how far (0 to 1), the helper that took it
-/// (empty: none yet), and why it failed.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct HelperPoll {
-    pub status: String,
-    pub progress: f64,
-    pub claimed: String,
-    pub error: String,
-}
-
-/// The pool's other_config key of the Helper VM's heartbeat, and the task's keys for a copy it's
-/// given (see helper-vm's copy service).
-pub const HELPER_VM_KEY: &str = "svm-helper-vm";
-pub const COPY_JOB: &str = "svm-copy";
-/// The copy's secret's other_config key naming its task (with COPY_JOB there too: the proof that
-/// this app asked for it, see `helper_copy_start`).
-pub const COPY_FOR_TASK: &str = "svm-copy-task";
-pub const COPY_CLAIMED: &str = "svm-copy-claimed";
-pub const COPY_ERROR: &str = "svm-copy-error";
-
-/// The Helper VM, from its heartbeat: its machine's name, its version, whether it copies disks,
-/// and whether it was heard from lately (its heartbeat comes every five minutes).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct HelperVm {
-    pub machine: String,
-    pub version: String,
-    pub copies: bool,
-    pub fresh: bool,
-}
-
-impl HelperVm {
-    pub fn parse(text: &str, now: i64) -> Option<HelperVm> {
-        let j: serde_json::Value = serde_json::from_str(text).ok()?;
-        let last = j.get("last_look").and_then(|v| v.as_i64()).unwrap_or(0);
-        Some(HelperVm {
-            machine: j.get("machine").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            version: j.get("version").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            copies: j.get("copy").and_then(|v| v.as_i64()).unwrap_or(0) >= 1,
-            fresh: now - last < 15 * 60,
-        })
-    }
-}
-
 // ---------------------------------------------------------------- which template
 
 /// The pool's template that fits a VM's system best: by its name and version, else the newest of
@@ -350,7 +182,7 @@ pub fn pick_template<'a>(vm: &SourceVm, templates: &'a [TemplateInfo]) -> Option
         .max_by_key(|t| number(t.name.split('(').next().unwrap_or("")))
 }
 
-/// A system's name to show: what the source says in words (its id dropped), else its id's
+/// A system's name to show: what the file says in words (its id dropped), else its id's
 /// meaning ("win10" → "Windows 10"), without "Microsoft" and "(64-bit)".
 pub fn os_name(os: &str) -> String {
     let mut words = os.split_whitespace();
@@ -427,7 +259,7 @@ pub fn os_words(os: &str) -> String {
 
 // ---------------------------------------------------------------- small things
 
-/// Base64, for the commands pasted into Linux VMs and HTTP basic auth.
+/// Base64, for the commands pasted into Linux VMs.
 pub fn base64(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
@@ -441,6 +273,7 @@ pub fn base64(data: &[u8]) -> String {
     out
 }
 
+#[cfg(test)]
 pub fn base64_decode(text: &str) -> Vec<u8> {
     let val = |c: u8| -> Option<u32> {
         Some(match c {
@@ -465,61 +298,7 @@ pub fn base64_decode(text: &str) -> Vec<u8> {
     out
 }
 
-/// An HTTP agent for a source's own server: its certificate is usually its own (self-signed),
-/// pinned as first seen, as with the pool's servers (pins.rs).
-pub fn agent(read_secs: u64) -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .tls_connector(crate::pins::PinnedTls::new())
-        .timeout_connect(std::time::Duration::from_secs(15))
-        .timeout_read(std::time::Duration::from_secs(read_secs))
-        .timeout_write(std::time::Duration::from_secs(60))
-        .redirects(0)
-        .user_agent(concat!("xcp-manager/", env!("CARGO_PKG_VERSION")))
-        .build()
-}
-
-/// A request's failure, in words.
-pub fn http_error(e: ureq::Error, what: &str) -> String {
-    match e {
-        ureq::Error::Status(401 | 403, _) => format!("{}: the user name or password isn't right (or that user may not do this).", what),
-        ureq::Error::Status(404, _) => format!("{}: not found there (HTTP 404).", what),
-        ureq::Error::Status(code, r) => {
-            let body = r.into_string().unwrap_or_default();
-            let fault = body.split("<faultstring>").nth(1).and_then(|s| s.split("</faultstring>").next()).map(str::trim).filter(|s| !s.is_empty());
-            let msg = fault.map(str::to_string).or_else(|| serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|j| j.get("message").and_then(|m| m.as_str()).map(|s| s.trim().to_string())));
-            match msg {
-                Some(m) => format!("{}: {} (HTTP {})", what, m, code),
-                None => format!("{}: HTTP {}", what, code),
-            }
-        }
-        ureq::Error::Transport(t) => match t.kind() {
-            ureq::ErrorKind::Dns => format!("{}: that address isn't known (check its name).", what),
-            ureq::ErrorKind::ConnectionFailed => format!("{}: couldn't connect (is it on, and is the address right?).", what),
-            _ => format!("{}: {}", what, t),
-        },
-    }
-}
-
-/// "https://host" for an address typed as "host", "host:port" or a whole URL.
-pub fn base_url(address: &str, default_port: u16) -> String {
-    let a = address.trim().trim_end_matches('/');
-    let a = a.strip_prefix("https://").or_else(|| a.strip_prefix("http://")).unwrap_or(a);
-    let host = a.split('/').next().unwrap_or(a);
-    let has_port = if host.contains("]:") {
-        true
-    } else if host.starts_with('[') {
-        false
-    } else {
-        host.matches(':').count() == 1 && host.rsplit(':').next().map_or(false, |p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
-    };
-    if has_port || default_port == 443 {
-        format!("https://{}", host)
-    } else {
-        format!("https://{}:{}", host, default_port)
-    }
-}
-
-/// A MAC as XenServer writes it: lower case, colons.
+/// A MAC as XCP-ng writes it: lower case, colons.
 pub fn norm_mac(mac: &str) -> String {
     let hex: String = mac.chars().filter(|c| c.is_ascii_hexdigit()).collect::<String>().to_lowercase();
     if hex.len() != 12 {
@@ -550,11 +329,8 @@ mod tests {
             vtpm: false,
             disks: vec![],
             nics: vec![],
-            power: Power::Off,
-            agent: false,
             blocked: None,
             note: None,
-            node: String::new(),
         }
     }
 
@@ -607,22 +383,15 @@ mod tests {
     }
 
     #[test]
-    fn addresses_and_macs() {
-        assert_eq!(base_url("pve.lan", 8006), "https://pve.lan:8006");
-        assert_eq!(base_url("https://pve.lan:8006/", 8006), "https://pve.lan:8006");
-        assert_eq!(base_url("esxi-01.lan", 443), "https://esxi-01.lan");
-        assert_eq!(base_url("10.0.0.5:9443", 443), "https://10.0.0.5:9443");
+    fn macs() {
         assert_eq!(norm_mac("00:50:56:AA:bb:0C"), "00:50:56:aa:bb:0c");
         assert_eq!(norm_mac("BC-24-11-01-02-03"), "bc:24:11:01:02:03");
         assert_eq!(norm_mac("junk"), "");
     }
 
     #[test]
-    fn remembered_sources_round_trip() {
-        let list = vec![SourceConf { kind: Kind::Vmware, address: "esxi-01.lan".into(), user: "root".into() }, SourceConf { kind: Kind::Proxmox, address: "pve.lan".into(), user: "root@pam".into() }];
-        assert_eq!(parse_sources(&sources_text(&list)), list);
-        assert_eq!(list[1].key(), "proxmox:pve.lan");
-        let p = vec![("vmware:esxi".to_string(), "vm-12".to_string(), 1_700_000_000i64)];
+    fn prepared_marks_round_trip() {
+        let p = vec![(FILES_KEY.to_string(), "/x/dc01.ova".to_string(), 1_700_000_000i64)];
         assert_eq!(parse_prepared(&prepared_text(&p)), p);
     }
 }

@@ -79,8 +79,7 @@ pub const LATEST: &str = include_str!("../helper-vm/VERSION").trim_ascii();
 
 /// Whether version `a` ("2.0.3") is older than `b`.
 pub fn older(a: &str, b: &str) -> bool {
-    let parts = |v: &str| v.split('.').map(|p| p.trim().parse::<u32>().unwrap_or(0)).collect::<Vec<_>>();
-    parts(a) < parts(b)
+    crate::pool_upgrade::cmp_version(a, b) == std::cmp::Ordering::Less
 }
 
 /// Where to read about it, and how it's set up.
@@ -94,11 +93,11 @@ const SIGNERS: &str = include_str!("../helper-vm/release-signers");
 /// The commands that set it up, in a Linux VM's terminal (Debian, Ubuntu, Fedora, Rocky, Arch):
 /// download the newest release, then check its signature, unpack it and run its setup.
 pub fn setup_commands() -> [String; 2] {
-    let files = format!("https://github.com/{}/releases/latest/download/svm-vmhelper.tar.gz", crate::update::REPO);
-    let signer = SIGNERS.lines().find(|l| l.starts_with("svm-vmhelper-release ")).unwrap_or_default();
+    let files = format!("https://github.com/{}/releases/latest/download/svm-helper.tar.gz", crate::update::REPO);
+    let signer = SIGNERS.lines().find(|l| l.starts_with("svm-helper-release ")).unwrap_or_default();
     [
         format!("wget -N {files} {files}.sig"),
-        format!("echo '{signer}' > signers && ssh-keygen -Y verify -f signers -I svm-vmhelper-release -n svm-vmhelper-release -s svm-vmhelper.tar.gz.sig < svm-vmhelper.tar.gz && tar -xzf svm-vmhelper.tar.gz && sudo bash svm-vmhelper/setup.sh"),
+        format!("echo '{signer}' > signers && ssh-keygen -Y verify -f signers -I svm-helper-release -n svm-helper-release -s svm-helper.tar.gz.sig < svm-helper.tar.gz && tar -xzf svm-helper.tar.gz && sudo bash svm-helper/setup.sh"),
     ]
 }
 
@@ -518,13 +517,18 @@ impl Notes {
     }
 }
 
-/// The request to leave in the pool: what was there, with `what` asked at `now`.
-pub fn request(before: &str, what: &str, now: i64) -> String {
+/// The request to leave in the pool: what was there, with `what` asked at `now`. An update also
+/// says whether it may take a beta release (`betas`: "Include beta versions" in Settings, Updates);
+/// the Helper VM takes only full releases unless it's there and true.
+pub fn request(before: &str, what: &str, now: i64, betas: bool) -> String {
     let mut m = match serde_json::from_str::<Value>(before) {
         Ok(Value::Object(m)) => m,
         _ => Map::new(),
     };
     m.insert(what.to_string(), json!(now));
+    if what == "update" {
+        m.insert("update_betas".to_string(), json!(betas));
+    }
     Value::Object(m).to_string()
 }
 
@@ -626,8 +630,11 @@ mod tests {
         let a = Advice::parse(r#"{"at": 950, "request": 940, "by": "claude", "checks": [{"id": "clocks", "topic": "servers", "status": "bad", "title": "Relógio errado", "note": "Ligue o NTP.", "objects": ["godofredo"]}, {"id": "x", "topic": "vms", "status": "odd", "title": "skipped"}, {"id": "claude_1", "topic": "vms", "status": "warn", "title": "dc01", "by": "claude"}]}"#).unwrap();
         assert_eq!((a.at, a.request, a.by_claude, a.checks.len(), a.counts()), (950, 940, true, 2, (1, 1)));
         assert_eq!((a.checks[0].status, a.checks[0].objects.clone(), a.checks[1].by_claude), (Status::Bad, vec!["godofredo".to_string()], true));
-        assert_eq!(request(r#"{"test": 5}"#, "advice", 9), r#"{"advice":9,"test":5}"#);
-        assert_eq!(request("", "update", 4), r#"{"update":4}"#);
+        assert_eq!(request(r#"{"test": 5}"#, "advice", 9, true), r#"{"advice":9,"test":5}"#);
+        // an update says whether it may take a beta; the answer of the time before is replaced
+        assert_eq!(request("", "update", 4, false), r#"{"update":4,"update_betas":false}"#);
+        assert_eq!(request(r#"{"update":3,"update_betas":true}"#, "update", 4, false), r#"{"update":4,"update_betas":false}"#);
+        assert_eq!(request("", "update", 4, true), r#"{"update":4,"update_betas":true}"#);
         // a check the app can fix, and an update as the VM tells it
         let a = Advice::parse(r#"{"at": 1, "checks": [{"id": "autostart", "topic": "vms", "status": "warn", "title": "x", "fix": {"action": "autostart", "uuids": ["u-1"], "names": ["Plex"]}}]}"#).unwrap();
         assert_eq!(a.checks[0].fix, Some(Fix { action: "autostart".into(), uuids: vec!["u-1".into()], names: vec!["Plex".into()] }));
@@ -662,7 +669,7 @@ mod tests {
         let st = |text: &str| VmStatus::parse(text).unwrap();
         assert!(st(r#"{"release": "0.1.1"}"#).old());
         assert!(!st(&format!(r#"{{"release": "{}"}}"#, LATEST)).old() && !st(r#"{"version": "2.0.3"}"#).old());
-        let helper = include_str!("../helper-vm/svm-vmhelper.py");
+        let helper = include_str!("../helper-vm/svm-helper.py");
         let told = helper.lines().find_map(|l| l.strip_prefix("APP_VERSION = \"")?.strip_suffix('"')).expect("APP_VERSION");
         assert!(older("2.5.0", told), "{}", told);
         assert!(older("2.2.10", "2.3") && !older(LATEST, LATEST) && !older("2.10.0", "2.9.9"));
@@ -671,7 +678,7 @@ mod tests {
     #[test]
     fn setup_checks_the_signature_first() {
         let [get, run] = setup_commands();
-        assert!(get.contains("acebmxer/xcp-manager/releases/latest/download/svm-vmhelper.tar.gz.sig"), "{}", get);
-        assert!(run.starts_with("echo 'svm-vmhelper-release ssh-ed25519 ") && run.find("ssh-keygen -Y verify").unwrap() < run.find("setup.sh").unwrap(), "{}", run);
+        assert!(get.contains("acebmxer/xcp-manager/releases/latest/download/svm-helper.tar.gz.sig"), "{}", get);
+        assert!(run.starts_with("echo 'svm-helper-release ssh-ed25519 ") && run.find("ssh-keygen -Y verify").unwrap() < run.find("setup.sh").unwrap(), "{}", run);
     }
 }
