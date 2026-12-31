@@ -321,8 +321,9 @@ mod tests {
         assert_eq!(runs[0].0, "/usr/bin/apt-get");
         assert_eq!(&runs[0].1[..3], ["install", "-y", "--allow-downgrades"]);
         // it's the full path of a file in a folder of its own that holds the checked bytes
-        assert!(runs[0].1[3].starts_with(&format!("{}/xcp-manager-update-", std::env::temp_dir().display())) || runs[0].1[3].contains("xcp-manager-update-"));
-        assert!(runs[0].1[3].ends_with("/xcp-manager_0.1.0_amd64.deb"));
+        let file = Path::new(&runs[0].1[3]);
+        assert_eq!(file.file_name().and_then(|n| n.to_str()), Some("xcp-manager_0.1.0_amd64.deb"));
+        assert!(file.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str()).map_or(false, |n| n.starts_with("xcp-manager-update-")), "{:?}", file);
         assert_eq!(runs[0].2, PKG_DEB);
         // and the folder is gone after
         assert!(left.is_empty(), "{:?}", left);

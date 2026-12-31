@@ -1967,6 +1967,10 @@ impl App {
     fn poll_xcp_updates(&mut self, ctx: &egui::Context) {
         let Dialog::PoolUpdate(d) = &self.dialog else { return };
         let sid = d.sid;
+        // (not while a server updates: its plugin is busy then, and answers so)
+        if self.pool_runs.get(&sid).map_or(false, |r| r.ended().is_none()) {
+            return;
+        }
         if self.xcp_updates_busy.contains_key(&sid) || self.xcp_updates.get(&sid).map_or(false, |(t, _)| t.elapsed() < POOL_UPDATES_EVERY) {
             return;
         }
@@ -2048,6 +2052,7 @@ impl App {
             xcp,
             status: if xcp { Some(self.xcp_status(sid)) } else { self.pool_update_status(sid) },
             xcp_found: self.xcp_updates.get(&sid).map(|(_, f)| f.clone()),
+            in_maintenance: d.map(|d| d.hosts.iter().filter(|h| h.maintenance).map(|h| h.rref.clone()).collect()).unwrap_or_default(),
             xcp_reading: self.xcp_updates_busy.get(&sid).map(|t| t.elapsed()),
             found: self.pool_updates.get(&sid).map(|(_, r)| r.clone()),
             never_checked: d.map_or(false, |d| d.last_update_sync.is_none()),
@@ -2248,6 +2253,41 @@ impl App {
                 let _ = say.send(Msg::UpdateRestarting { host: host.to_string(), back });
             };
             let result = crate::pool_update::run(conn.as_ref(), &plan, &run, &restarting);
+            let _ = tx.send(Msg::PoolUpdated { sid, log, result });
+            ctx.request_repaint();
+        });
+    }
+
+    /// Updates one XCP-ng server in the background (maintenance mode, install, restart, back): its
+    /// steps in the Updates dialog, the calls in Activities.
+    fn update_xcp_host(&mut self, sid: u32, host: &str, ctx: &egui::Context) {
+        if crate::conn::view_only() || self.pool_runs.get(&sid).map_or(false, |r| r.ended().is_none()) {
+            return;
+        }
+        let view = self.pool_view(sid);
+        let Some(name) = view.hosts.iter().find(|h| h.0 == host).map(|h| h.1.clone()) else { return };
+        if view.master_first(host).is_some() {
+            return;
+        }
+        let updates = view.xcp_found.as_ref().and_then(|f| f.iter().find(|h| h.host == host)).and_then(|h| h.result.as_ref().ok()).map_or(0, |p| p.len());
+        if updates == 0 {
+            return;
+        }
+        let Some(conn) = self.server(sid).map(|s| s.conn.clone()) else { return };
+        let plan = crate::pool_update::HostPlan { rref: host.to_string(), name: name.clone(), updates, vm_names: view.vm_names.clone() };
+        let log = self.add_log(sid, &name, None, &name, &format!("Updating {}", name), "In progress");
+        self.if_closed(log, "It stops after the step under way: the server may be left in maintenance mode, with its VMs on the other servers (Exit Maintenance Mode, on its page, brings them back).".into());
+        let prog = self.progress(log);
+        let run = Arc::new(UpdateRun::new(prog.trace.clone()));
+        self.pool_runs.insert(sid, run.clone());
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            crate::conn::watch(&prog);
+            let say = tx.clone();
+            let restarting = move |host: &str, back: bool| {
+                let _ = say.send(Msg::UpdateRestarting { host: host.to_string(), back });
+            };
+            let result = crate::pool_update::run_host(conn.as_ref(), &plan, &run, &restarting);
             let _ = tx.send(Msg::PoolUpdated { sid, log, result });
             ctx.request_repaint();
         });
@@ -4267,6 +4307,8 @@ impl App {
                 }
                 Msg::PoolUpdated { sid, log, result } => {
                     self.pool_updates.remove(&sid);
+                    // (an XCP-ng pool's lists are read again, to show what's left)
+                    self.xcp_updates.remove(&sid);
                     self.refresh_soon(sid);
                     let server = self.server(sid).map(|s| s.name()).unwrap_or_default();
                     match &result {
@@ -10668,6 +10710,13 @@ impl App {
                     }
                     self.unseen_runs.remove(&sid);
                     self.update_pool(sid, plan, ctx);
+                }
+            }
+            PoolUpdateAction::UpdateHost(host) => {
+                if let Dialog::PoolUpdate(d) = &self.dialog {
+                    let sid = d.sid;
+                    self.unseen_runs.remove(&sid);
+                    self.update_xcp_host(sid, &host, ctx);
                 }
             }
             PoolUpdateAction::Schedule { at, restart, stuck, awake } => {

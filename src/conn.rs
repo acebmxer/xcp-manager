@@ -371,6 +371,32 @@ fn lists_updates(method: &str, extra: &[Value]) -> bool {
     method == "host.call_plugin" && extra.get(1).and_then(Value::as_str) == Some("updater.py") && extra.get(2).and_then(Value::as_str) == Some("check_update")
 }
 
+/// What the updater plugin printed last: its answer is JSON (a string, or an object with the
+/// output in it), maybe long; the last line of it that says something.
+fn last_line(answer: &str) -> String {
+    let text = match serde_json::from_str::<Value>(answer) {
+        Ok(Value::String(t)) => t,
+        Ok(v) => ["stdout", "output", "out"].iter().find_map(|k| v.get(*k).and_then(Value::as_str)).unwrap_or_default().to_string(),
+        Err(_) => answer.to_string(),
+    };
+    text.lines().map(str::trim).filter(|l| !l.is_empty()).last().unwrap_or_default().chars().take(200).collect()
+}
+
+/// Why a server's updates couldn't be installed, in words.
+pub fn install_error(e: &ApiError) -> String {
+    match e.code.as_str() {
+        "XENAPI_MISSING_PLUGIN" => "It has no update plugin, so its updates can't be installed from here.".into(),
+        "XENAPI_UNKNOWN_PLUGIN_FUNCTION" => "Its update plugin is too old to install updates.".into(),
+        "RBAC_PERMISSION_DENIED" => "This account isn't allowed to run the update plugin: installing a server's updates takes a pool administrator.".into(),
+        "XENAPI_PLUGIN_FAILURE" => {
+            let said: Vec<&str> = e.details.iter().map(|d| d.trim()).filter(|d| !d.is_empty()).collect();
+            let said: String = said.join(", ").chars().take(300).collect();
+            if said.is_empty() { "Its update plugin failed.".into() } else { format!("Its update plugin failed: {}", said) }
+        }
+        _ => e.message(),
+    }
+}
+
 /// Why a server's packages couldn't be listed, in words.
 pub fn packages_error(e: &ApiError) -> String {
     match e.code.as_str() {
@@ -626,6 +652,11 @@ pub trait Connection: Send + Sync {
     /// The packages an XCP-ng server has updates for, from its updater plugin (`check_update`).
     /// Only looks: nothing is installed.
     fn host_packages(&self, host_ref: &str) -> Result<Vec<PackageUpdate>, ApiError>;
+    /// Installs everything an XCP-ng server has waiting, through its updater plugin (`update`, which
+    /// is `yum update` there). It doesn't restart it. What it printed last, in a line (maybe none).
+    fn install_host_packages(&self, host_ref: &str) -> Result<String, ApiError>;
+    /// Whether a server is marked as in maintenance mode (see `enter_maintenance`).
+    fn host_in_maintenance(&self, host_ref: &str) -> Result<bool, ApiError>;
     /// Fetches the latest updates from the pool's update channel (pool.sync_updates): the hash to
     /// install them by.
     fn sync_updates(&self) -> Result<String, ApiError>;
@@ -3865,6 +3896,21 @@ impl Connection for RealConnection {
         r
     }
 
+    fn install_host_packages(&self, host: &str) -> Result<String, ApiError> {
+        let args = vec![json!(host), json!("updater.py"), json!("update"), json!({})];
+        said("host.call_plugin", &args);
+        let began = Instant::now();
+        // (yum downloads and installs them: it can take many minutes)
+        let r = self.call_raw("host.call_plugin", args, 3_600_000).map(|v| last_line(&val_str(&v)));
+        answered(&r.as_ref().map(|t| json!(t)).map_err(|e| e.clone()), began.elapsed());
+        r
+    }
+
+    fn host_in_maintenance(&self, host: &str) -> Result<bool, ApiError> {
+        let other = self.call("host.get_other_config", vec![json!(host)], 30_000)?;
+        Ok(s(&other, MAINT).eq_ignore_ascii_case("true"))
+    }
+
     fn sync_updates(&self) -> Result<String, ApiError> {
         let pool = self.pool_ref()?;
         let t = 3_600_000;
@@ -5399,6 +5445,10 @@ pub struct DemoConnection {
     upgrade_ready: Mutex<Vec<String>>,
     /// The servers that take longer than they may to restart (for the checks).
     pub late: Mutex<Vec<String>>,
+    /// The servers whose waiting packages were installed (they list none after).
+    installed: Mutex<Vec<String>>,
+    /// The servers whose package install fails (for the checks).
+    pub fail_install: Mutex<Vec<String>>,
 }
 
 /// What was run on the demo's pretend server consoles: (the console's VM, the line), so a server
@@ -5894,7 +5944,7 @@ impl DemoConnection {
         let advice = if helped { demo_advice(&d, 0, "") } else { String::new() };
         let version = if std::env::var("SVM_DEMO_HELPER_OLD").is_ok() { "2.2.0".to_string() } else { crate::helper::LATEST.to_string() };
         let helper = DemoHelper { vm: helped, version, settings: helper_settings, advice, test: None, notes: String::new(), checking: None };
-        DemoConnection { data: Mutex::new(d), helper: Mutex::new(helper), updates: Mutex::new(found), alerts: Mutex::new(alerts), upgrade_ready: Mutex::new(vec![]), late: Mutex::new(vec![]) }
+        DemoConnection { data: Mutex::new(d), helper: Mutex::new(helper), updates: Mutex::new(found), alerts: Mutex::new(alerts), upgrade_ready: Mutex::new(vec![]), late: Mutex::new(vec![]), installed: Mutex::new(vec![]), fail_install: Mutex::new(vec![]) }
     }
 
     /// New VM from one of the user's templates: the calls a real server gets, with made-up answers.
@@ -7477,6 +7527,9 @@ impl Connection for DemoConnection {
         std::thread::sleep(Duration::from_millis(if second { 900 } else { 500 }));
         let how = std::env::var("SVM_DEMO_XCP").unwrap_or_default();
         let fail = |code: &str, details: &[&str]| Err(ApiError { code: code.into(), details: details.iter().map(|d| d.to_string()).collect() });
+        if self.installed.lock().unwrap().iter().any(|h| h == host) {
+            return Ok(vec![]);
+        }
         match (how.as_str(), second) {
             ("none", _) | ("mixed", true) => Ok(vec![]),
             ("missing", true) => fail("XENAPI_MISSING_PLUGIN", &["updater.py"]),
@@ -7508,6 +7561,22 @@ impl Connection for DemoConnection {
         }
     }
     /// A few seconds, as if fetching from the channel.
+    /// A few seconds, then its packages are installed (with SVM_DEMO_XCP=installfail, host-b's
+    /// plugin fails instead).
+    fn install_host_packages(&self, host: &str) -> Result<String, ApiError> {
+        said("host.call_plugin", &[json!(host), json!("updater.py"), json!("update"), json!({})]);
+        std::thread::sleep(Duration::from_millis(1500));
+        if self.fail_install.lock().unwrap().iter().any(|h| h == host) || (host == "host-b" && std::env::var("SVM_DEMO_XCP").as_deref() == Ok("installfail")) {
+            return Err(ApiError { code: "XENAPI_PLUGIN_FAILURE".into(), details: vec!["update".into(), "1".into(), "Error: Transaction check error: file /boot/vmlinuz conflicts".into()] });
+        }
+        self.installed.lock().unwrap().push(host.to_string());
+        Ok("Complete!".into())
+    }
+
+    fn host_in_maintenance(&self, host: &str) -> Result<bool, ApiError> {
+        Ok(self.data.lock().unwrap().hosts.iter().find(|h| h.rref == host).map_or(false, |h| h.maintenance))
+    }
+
     fn sync_updates(&self) -> Result<String, ApiError> {
         said("pool.sync_updates", &[json!("OpaqueRef:demo-pool"), json!(false)]);
         demo_work(3000);
@@ -8327,6 +8396,34 @@ mod tests {
         assert_eq!(packages_error(&c.host_packages("host-busy").unwrap_err()), "Its update plugin failed: check_update, -1, The updater plugin is busy (current operation: update)");
         assert_eq!(packages_error(&c.host_packages("host-down").unwrap_err()), "connection timed out");
         assert_eq!(packages_error(&ApiError { code: "HOST_OFFLINE".into(), details: vec![] }), "It isn't answering.");
+    }
+
+    /// Installing goes through the updater plugin's `update` only, with nothing else asked of it;
+    /// what it printed is cut to its last line; View only refuses it.
+    #[test]
+    fn a_servers_updates_are_installed_through_its_plugin() {
+        let c = RealConnection::new("127.0.0.1", "root", "x");
+        let asked: Arc<Mutex<Vec<(String, Vec<Value>)>>> = Default::default();
+        let a = asked.clone();
+        *c.fake.lock().unwrap() = Some(Arc::new(move |method: &str, args: &[Value]| -> Result<Value, ApiError> {
+            a.lock().unwrap().push((method.to_string(), args.to_vec()));
+            match (method, val_str(&args[0]).as_str()) {
+                ("host.call_plugin", "host-ok") => Ok(json!("\"Installed:\\n  kernel\\n\\nComplete!\\n\"")),
+                ("host.call_plugin", "host-busy") => Err(ApiError { code: "XENAPI_PLUGIN_FAILURE".into(), details: vec!["update".into(), "-1".into(), "The updater plugin is busy (current operation: update)".into()] }),
+                ("host.get_other_config", "host-in") => Ok(json!({ "MAINTENANCE_MODE": "true" })),
+                ("host.get_other_config", _) => Ok(json!({})),
+                _ => Err(ApiError::other("connection timed out")),
+            }
+        }));
+        assert_eq!(c.install_host_packages("host-ok").unwrap(), "Complete!");
+        let calls = asked.lock().unwrap().clone();
+        assert_eq!(calls[0].1, vec![json!("host-ok"), json!("updater.py"), json!("update"), json!({})]);
+        assert!(install_error(&c.install_host_packages("host-busy").unwrap_err()).starts_with("Its update plugin failed: update, -1, The updater plugin is busy"));
+        assert!(install_error(&ApiError { code: "RBAC_PERMISSION_DENIED".into(), details: vec![] }).contains("pool administrator"));
+        assert_eq!(install_error(&c.install_host_packages("host-down").unwrap_err()), "connection timed out");
+        assert_eq!((c.host_in_maintenance("host-in").unwrap(), c.host_in_maintenance("host-out").unwrap()), (true, false));
+        assert_eq!(last_line("not json\nlast one \n"), "last one");
+        assert_eq!(last_line(r#"{"stdout": "a\nb\n"}"#), "b");
     }
 
     #[test]

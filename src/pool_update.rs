@@ -523,6 +523,161 @@ pub fn run(conn: &dyn Connection, plan: &Plan, r: &UpdateRun, restarting: &dyn F
     Ok(said)
 }
 
+/// One XCP-ng server to update: its reference and name, how many updates it has waiting, and the
+/// VMs' names (to say who can't move).
+#[derive(Clone)]
+pub struct HostPlan {
+    pub rref: String,
+    pub name: String,
+    pub updates: usize,
+    pub vm_names: Vec<(String, String)>,
+}
+
+/// Updates one XCP-ng server, step by step into `r`: it goes into maintenance mode (marked as
+/// XenCenter marks it, its VMs moved to the other servers), its waiting updates are installed
+/// through its updater plugin, it restarts (always), and once back it leaves maintenance mode (if
+/// it's still in it) and its VMs come back. Nothing is shut down: a VM that can't move stops it
+/// before it changes anything. `restarting` is told when it's about to restart (false) and back
+/// (true). In words, what was done, or why it stopped.
+pub fn run_host(conn: &dyn Connection, p: &HostPlan, r: &UpdateRun, restarting: &dyn Fn(&str, bool)) -> Result<String, String> {
+    let named = |text: &str| {
+        let mut out = text.to_string();
+        for (vm, name) in &p.vm_names {
+            out = out.replace(vm.as_str(), name);
+        }
+        out.replace(p.rref.as_str(), &p.name)
+    };
+    let fail = |i: usize, e: String| -> Result<String, String> {
+        let e = named(&e);
+        r.end(i, StepState::Failed, e.clone());
+        Err(format!("{}: {}", p.name, e))
+    };
+    // before anything changes: high availability would start VMs again behind its back, and a
+    // server already in maintenance mode has VMs recorded that entering it again would lose
+    let i = r.begin(format!("Checking {} can be updated", p.name));
+    match conn.ha_enabled() {
+        Ok(false) => {}
+        Ok(true) => return fail(i, "High availability is on: turn it off while it updates".into()),
+        Err(e) => return fail(i, e.message()),
+    }
+    match conn.host_in_maintenance(&p.rref) {
+        Ok(false) => r.end(i, StepState::Done, ""),
+        Ok(true) => return fail(i, "it is already in maintenance mode: take it out first (Exit Maintenance Mode, on its page), so the VMs it moved come back".into()),
+        Err(e) => return fail(i, e.message()),
+    }
+    // maintenance mode, as the app's own does it (see Connection::enter_maintenance)
+    let i = r.begin(format!("{}: entering maintenance mode (its VMs move to the other servers)", p.name));
+    match conn.enter_maintenance(&p.rref, false) {
+        Ok((stopped, moved)) if stopped.is_empty() => r.end(
+            i,
+            StepState::Done,
+            match moved {
+                0 => "No VM was running there".to_string(),
+                1 => "1 VM moved to another server, running all along".to_string(),
+                n => format!("{} VMs moved to the other servers, running all along", n),
+            },
+        ),
+        Ok(_) => return fail(i, "a VM was shut down, which isn't asked for".into()),
+        Err(e) if e.code == "VMS_CANT_MOVE" => {
+            let stuck = conn.vms_blocking_evacuation(&p.rref).unwrap_or_default();
+            let names = if stuck.is_empty() {
+                e.details.iter().map(|v| named(v)).collect::<Vec<_>>().join(", ")
+            } else {
+                stuck.iter().map(|(vm, why)| format!("{} ({})", named(vm), why_stuck(why))).collect::<Vec<_>>().join(", ")
+            };
+            return fail(i, format!("nothing was changed, nothing shut down: {} can't move", names));
+        }
+        Err(e) => return fail(i, e.message()),
+    }
+    // back out of maintenance mode, VMs back, after a failure that leaves the server as it was
+    let undo = |why: &str| {
+        let i = r.begin(format!("{}: leaving maintenance mode again (its VMs come back)", p.name));
+        match conn.exit_maintenance(&p.rref, true) {
+            Ok(failed) if failed.is_empty() => r.end(i, StepState::Done, ""),
+            Ok(failed) => {
+                r.end(i, StepState::Failed, named(&failed.join("; ")));
+                r.leave(format!("move the VMs back to {} ({})", p.name, why));
+            }
+            Err(e) => {
+                r.end(i, StepState::Failed, named(&e.message()));
+                r.leave(format!("take {} out of maintenance mode (Exit Maintenance Mode, on its page): its VMs come back with that", p.name));
+            }
+        }
+    };
+    let i = r.begin(format!("{}: installing {} update{}", p.name, p.updates, if p.updates == 1 { "" } else { "s" }));
+    let said = match conn.install_host_packages(&p.rref) {
+        Ok(said) => {
+            r.end(i, StepState::Done, said.clone());
+            said
+        }
+        Err(e) => {
+            let out = fail(i, crate::conn::install_error(&e));
+            undo("they were moved off for the update");
+            return out;
+        }
+    };
+    let _ = said;
+    // always restarted (the new kernel and libraries only run after it)
+    restarting(&p.rref, false);
+    let i = r.begin(format!("{}: restarting (back in a few minutes)", p.name));
+    let late = std::cell::Cell::new(false);
+    let since = Instant::now();
+    let wait_on = || {
+        if !late.replace(true) {
+            r.rename(i, format!("{}: restarting (not back after {} minutes: look at its screen; still waiting)", p.name, BACK_WITHIN.as_secs() / 60));
+        }
+        since.elapsed() < GIVE_UP_AFTER
+    };
+    if let Err(e) = conn.restart_host_and_wait(&p.rref, BACK_WITHIN, &wait_on) {
+        r.leave(format!("once {} is back, take it out of maintenance mode (Exit Maintenance Mode, on its page): its VMs come back with that", p.name));
+        return fail(i, e.message());
+    }
+    restarting(&p.rref, true);
+    if late.get() {
+        r.rename(i, format!("{}: restarting", p.name));
+        r.end(i, StepState::Done, format!("Back after {} minutes, longer than it should take", since.elapsed().as_secs() / 60));
+    } else {
+        r.end(i, StepState::Done, "");
+    }
+    // (a server just back may not answer for a moment)
+    let mut still = conn.host_in_maintenance(&p.rref);
+    for _ in 0..6 {
+        if still.is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(10));
+        still = conn.host_in_maintenance(&p.rref);
+    }
+    match still {
+        Ok(true) => {
+            let i = r.begin(format!("{}: leaving maintenance mode (its VMs come back)", p.name));
+            match conn.exit_maintenance(&p.rref, true) {
+                Ok(failed) if failed.is_empty() => r.end(i, StepState::Done, ""),
+                Ok(failed) => {
+                    r.end(i, StepState::Failed, named(&failed.join("; ")));
+                    r.leave(format!("move the VMs that didn't come back to {} (Move, on their pages)", p.name));
+                }
+                Err(e) => {
+                    r.end(i, StepState::Failed, named(&e.message()));
+                    r.leave(format!("take {} out of maintenance mode (Exit Maintenance Mode, on its page): its VMs come back with that", p.name));
+                    return Err(format!("{} is updated and back, but is still in maintenance mode: {}", p.name, named(&e.message())));
+                }
+            }
+        }
+        Ok(false) => {
+            let i = r.begin(format!("{}: maintenance mode", p.name));
+            r.end(i, StepState::Done, "It was already out of it");
+        }
+        Err(e) => {
+            let i = r.begin(format!("{}: leaving maintenance mode", p.name));
+            r.end(i, StepState::Failed, named(&e.message()));
+            r.leave(format!("take {} out of maintenance mode if it still is (Exit Maintenance Mode, on its page)", p.name));
+            return Err(format!("{} is updated and back, but whether it is still in maintenance mode couldn't be read: {}", p.name, named(&e.message())));
+        }
+    }
+    Ok(format!("Installed {} update{} on {}, restarted it and brought it back", p.updates, if p.updates == 1 { "" } else { "s" }, p.name))
+}
+
 /// Starts again the VMs shut down for a server's restart, on that server.
 fn start_again(conn: &dyn Connection, r: &UpdateRun, plan: &Plan, h: &PlanHost, vms: &[String]) {
     if vms.is_empty() {
@@ -566,6 +721,7 @@ fn start_again(conn: &dyn Connection, r: &UpdateRun, plan: &Plan, h: &PlanHost, 
 }
 
 /// What the dialog shows of a pool, taken by the app each frame.
+#[derive(Default)]
 pub struct PoolView {
     /// The pools to choose from (when there's more than one), and the one shown.
     pub pools: Vec<(u32, String)>,
@@ -577,6 +733,8 @@ pub struct PoolView {
     /// An XCP-ng pool's servers' packages with updates, as last read (by server reference), and
     /// for how long it's being read again.
     pub xcp_found: Option<Vec<HostPackages>>,
+    /// The servers that are in maintenance mode (references).
+    pub in_maintenance: Vec<String>,
     pub xcp_reading: Option<Duration>,
     pub status: Option<(String, Standing)>,
     pub found: Option<Result<PoolUpdates, String>>,
@@ -607,6 +765,23 @@ pub struct PoolView {
 }
 
 impl PoolView {
+    /// Why server `host` can't be updated yet, when the pool's coordinator (always the first of
+    /// `hosts`) still has updates waiting or still has to restart for ones installed: it comes
+    /// first, as a member running newer software than its coordinator loses its connection to the pool.
+    /// None for the coordinator itself, and when nothing is waiting there.
+    pub fn master_first(&self, host: &str) -> Option<String> {
+        let (master, name, _, pending_restart) = self.hosts.first()?;
+        if master == host {
+            return None;
+        }
+        let waiting = self.xcp_found.as_ref().and_then(|f| f.iter().find(|h| h.host == *master)).and_then(|h| h.result.as_ref().ok()).map_or(0, |p| p.len());
+        match (waiting, *pending_restart) {
+            (0, false) => None,
+            (0, true) => Some(format!("{} is the pool's coordinator and has to restart first, for updates already installed: restart it, then update this server.", name)),
+            (_, _) => Some(format!("{} is the pool's coordinator and has updates waiting: update it first, then this server.", name)),
+        }
+    }
+
     /// Whether its update is to come at a time of its own (one that didn't start then isn't).
     pub fn to_come(&self) -> bool {
         self.schedule.as_ref().map_or(false, |x| x.missed.is_none())
@@ -647,6 +822,8 @@ pub enum PoolUpdateAction {
     /// Read its list again (after it failed).
     Reread,
     Install(Plan),
+    /// Update one XCP-ng server (its reference): maintenance mode, install, restart, back.
+    UpdateHost(String),
     /// Install them at a time of its own (instead of the one it had): when, whether servers restart,
     /// what becomes of the VMs that can't move, whether this computer is kept awake.
     Schedule { at: i64, restart: bool, stuck: Stuck, awake: bool },
@@ -708,7 +885,7 @@ impl PoolUpdateDialog {
                 }
             });
             if v.xcp {
-                ui.label(egui::RichText::new("This lists what each server has waiting. Installing is still done with XCP-ng's own tools (yum on each server, or Xen Orchestra); nothing is changed from here.").color(pal.ink_soft));
+                ui.label(egui::RichText::new("This lists what each server has waiting. Update on a server puts it in maintenance mode (its VMs move to the other servers), installs its updates with XCP-ng's own updater, restarts it, then takes it out of maintenance mode and brings its VMs back. One server at a time.").color(pal.ink_soft));
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if v.xcp_reading.is_some() {
@@ -878,7 +1055,7 @@ impl PoolUpdateDialog {
     /// The updates waiting, then each server's, then whether to restart them.
     fn lists(&mut self, ui: &mut Ui, pal: &Pal, v: &PoolView, action: &mut PoolUpdateAction) {
         if v.xcp {
-            xcp_lists(ui, pal, v);
+            xcp_lists(ui, pal, v, action);
             return;
         }
         if v.channel.is_none() {
@@ -988,7 +1165,7 @@ impl PoolUpdateDialog {
 /// A list's title: small, soft, in capitals.
 /// An XCP-ng pool's servers, each with the packages it has updates for (the updater plugin's
 /// answer), or why that couldn't be read. Look only.
-fn xcp_lists(ui: &mut Ui, pal: &Pal, v: &PoolView) {
+fn xcp_lists(ui: &mut Ui, pal: &Pal, v: &PoolView, action: &mut PoolUpdateAction) {
     let Some(found) = &v.xcp_found else {
         let secs = v.xcp_reading.map_or(0, |t| t.as_secs());
         ui.horizontal(|ui| {
@@ -1014,9 +1191,29 @@ fn xcp_lists(ui: &mut Ui, pal: &Pal, v: &PoolView) {
                     (true, Some(Ok(p))) if p.is_empty() => ("Up to date".to_string(), pal.green),
                     (true, Some(Ok(p))) => (format!("{} update{} · {}", p.len(), if p.len() == 1 { "" } else { "s" }, fmt_bytes(p.iter().map(|x| x.size).sum())), pal.ink_soft),
                 };
+                let waiting = matches!((up, got), (true, Some(Ok(p))) if !p.is_empty());
+                // (room at the right for the button)
                 let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
                 ui.painter().text(pos2(row.min.x + 6.0, row.center().y), Align2::LEFT_CENTER, name, FontId::proportional(13.5), pal.ink);
-                ui.painter().text(pos2(row.max.x - 8.0, row.center().y), Align2::RIGHT_CENTER, text, FontId::proportional(13.0), col);
+                let right = if waiting { row.max.x - 96.0 } else { row.max.x - 8.0 };
+                ui.painter().text(pos2(right, row.center().y), Align2::RIGHT_CENTER, text, FontId::proportional(13.0), col);
+                if waiting {
+                    let (why, ok): (String, bool) = if crate::conn::view_only() {
+                        ("View only is on (Settings): turn it off to install updates.".into(), false)
+                    } else if let Some(why) = v.master_first(r) {
+                        (why, false)
+                    } else if v.in_maintenance.contains(r) {
+                        ("It is in maintenance mode: take it out first (Exit Maintenance Mode, on its page), so the VMs it moved come back.".into(), false)
+                    } else {
+                        ("Puts it in maintenance mode (its VMs move to the other servers), installs its updates, restarts it, then takes it out of maintenance mode and brings its VMs back.".into(), true)
+                    };
+                    let button = Rect::from_min_size(pos2(row.max.x - 88.0, row.center().y - 11.0), vec2(80.0, 22.0));
+                    let resp = ui.add_enabled_ui(ok, |ui| ui.put(button, egui::Button::new(egui::RichText::new("Update").size(12.5)).rounding(Rounding::same(6.0)))).inner;
+                    let resp = resp.on_hover_text(why.clone()).on_disabled_hover_text(why);
+                    if ok && resp.clicked() {
+                        *action = PoolUpdateAction::UpdateHost(r.clone());
+                    }
+                }
                 match (up, got) {
                     (true, Some(Err(why))) => {
                         ui.horizontal_wrapped(|ui| {
@@ -1316,5 +1513,120 @@ mod tests {
         assert_eq!(no_mirror.place("a", &vm, &[("b".into(), 60 * GB)]), Some(("c".to_string(), vec![("0".to_string(), "nfs".to_string())])));
         // nowhere with the memory
         assert_eq!(plan.place("a", &PlanVm { mem: 100 * GB, ..vm }, &[]), None);
+    }
+
+    fn host_plan(conn: &crate::conn::DemoConnection, host: &str) -> HostPlan {
+        let d = conn.fetch(0).unwrap();
+        let h = d.hosts.iter().find(|h| h.rref == host).unwrap();
+        HostPlan { rref: h.rref.clone(), name: h.name.clone(), updates: 5, vm_names: d.vms.iter().map(|v| (v.rref.clone(), v.name.clone())).collect() }
+    }
+
+    fn step_names(r: &UpdateRun) -> Vec<String> {
+        r.steps().iter().map(|s| s.0.clone()).collect()
+    }
+
+    /// One server's update, start to end: marked as in maintenance while its VMs are off it, its
+    /// packages installed, restarted, then out of maintenance mode with its VMs back.
+    #[test]
+    fn one_server_updates_and_its_vms_come_back() {
+        let conn = crate::conn::DemoConnection::new();
+        let before = conn.fetch(0).unwrap();
+        let on_a: Vec<String> = before.vms.iter().filter(|v| v.host.as_deref() == Some("host-a") && v.power == PowerState::Running).map(|v| v.rref.clone()).collect();
+        assert!(!on_a.is_empty());
+        assert!(!conn.host_packages("host-a").unwrap().is_empty());
+        let plan = host_plan(&conn, "host-a");
+        let r = UpdateRun::new(Arc::new(Trace::default()));
+        let told = Mutex::new(vec![]);
+        let said = run_host(&conn, &plan, &r, &|h, back| told.lock().unwrap().push((h.to_string(), back))).unwrap();
+        assert!(said.starts_with("Installed 5 updates on "), "{}", said);
+        // restarted, once: going and back
+        assert_eq!(*told.lock().unwrap(), vec![("host-a".to_string(), false), ("host-a".to_string(), true)]);
+        let steps = step_names(&r);
+        let at = |what: &str| steps.iter().position(|s| s.contains(what)).unwrap_or_else(|| panic!("no step '{}' in {:?}", what, steps));
+        assert!(at("entering maintenance mode") < at("installing 5 updates") && at("installing 5 updates") < at("restarting") && at("restarting") < at("leaving maintenance mode"), "{:?}", steps);
+        assert!(r.steps().iter().all(|s| s.1 == StepState::Done), "{:?}", r.steps());
+        assert!(r.left().is_empty(), "{:?}", r.left());
+        // out of maintenance mode, taking VMs, its VMs back where they were, nothing left to install
+        assert!(!conn.host_in_maintenance("host-a").unwrap());
+        assert!(conn.host_enabled("host-a").unwrap());
+        let after = conn.fetch(0).unwrap();
+        for vm in &on_a {
+            assert_eq!(after.vm(vm).and_then(|v| v.host.clone()), Some("host-a".to_string()), "{} isn't back", vm);
+        }
+        assert!(conn.host_packages("host-a").unwrap().is_empty());
+        assert!(!conn.host_packages("host-b").unwrap().is_empty(), "the other server was touched");
+    }
+
+    /// A VM that can't move stops it before anything is changed: nothing shut down, not in maintenance mode.
+    #[test]
+    fn a_vm_that_cant_move_stops_it_before_anything_changes() {
+        let conn = crate::conn::DemoConnection::new();
+        let plan = host_plan(&conn, "host-b");
+        let r = UpdateRun::new(Arc::new(Trace::default()));
+        let why = run_host(&conn, &plan, &r, &|_, _| panic!("it must not restart")).unwrap_err();
+        assert!(why.contains("nothing was changed, nothing shut down") && why.contains("Mail Relay") && why.contains("can't move"), "{}", why);
+        assert!(!conn.host_in_maintenance("host-b").unwrap());
+        assert!(conn.host_enabled("host-b").unwrap());
+        assert!(!step_names(&r).iter().any(|s| s.contains("installing")));
+        assert!(!conn.host_packages("host-b").unwrap().is_empty());
+    }
+
+    /// An install that fails puts the server back out of maintenance mode with its VMs.
+    #[test]
+    fn a_failed_install_puts_the_server_back() {
+        let conn = crate::conn::DemoConnection::new();
+        conn.fail_install.lock().unwrap().push("host-a".into());
+        let before = conn.fetch(0).unwrap();
+        let on_a: Vec<String> = before.vms.iter().filter(|v| v.host.as_deref() == Some("host-a") && v.power == PowerState::Running).map(|v| v.rref.clone()).collect();
+        let plan = host_plan(&conn, "host-a");
+        let r = UpdateRun::new(Arc::new(Trace::default()));
+        let why = run_host(&conn, &plan, &r, &|_, _| panic!("it must not restart")).unwrap_err();
+        assert!(why.contains("update plugin failed"), "{}", why);
+        assert!(!conn.host_in_maintenance("host-a").unwrap() && conn.host_enabled("host-a").unwrap());
+        let after = conn.fetch(0).unwrap();
+        for vm in &on_a {
+            assert_eq!(after.vm(vm).and_then(|v| v.host.clone()), Some("host-a".to_string()));
+        }
+        assert!(!conn.host_packages("host-a").unwrap().is_empty());
+        assert!(r.steps().iter().any(|s| s.0.contains("leaving maintenance mode again") && s.1 == StepState::Done), "{:?}", step_names(&r));
+    }
+
+    /// A server already in maintenance mode isn't touched (entering it again would lose the VMs recorded).
+    #[test]
+    fn a_server_already_in_maintenance_is_left_alone() {
+        let conn = crate::conn::DemoConnection::new();
+        conn.enter_maintenance("host-a", false).unwrap();
+        let plan = host_plan(&conn, "host-a");
+        let r = UpdateRun::new(Arc::new(Trace::default()));
+        let why = run_host(&conn, &plan, &r, &|_, _| panic!("it must not restart")).unwrap_err();
+        assert!(why.contains("already in maintenance mode"), "{}", why);
+        assert!(conn.host_in_maintenance("host-a").unwrap());
+        assert!(!conn.host_packages("host-a").unwrap().is_empty());
+    }
+
+    /// The coordinator comes first: while it has updates waiting, or must still restart for ones
+    /// installed, no other server can be updated; once it's done they can.
+    #[test]
+    fn the_coordinator_is_updated_first() {
+        let pk = |n: &str| PackageUpdate { name: n.into(), ..Default::default() };
+        let found = |m: usize, b: usize| vec![HostPackages { host: "host-a".into(), result: Ok((0..m).map(|i| pk(&format!("p{}", i))).collect()) }, HostPackages { host: "host-b".into(), result: Ok((0..b).map(|i| pk(&format!("q{}", i))).collect()) }];
+        let view = |found: Vec<HostPackages>, master_restart: bool| {
+            let mut v = PoolView { hosts: vec![("host-a".into(), "tico".into(), true, master_restart), ("host-b".into(), "pico".into(), true, false)], xcp_found: Some(found), ..PoolView::default() };
+            v.xcp = true;
+            v
+        };
+        // the coordinator has updates: the other is held, the coordinator isn't
+        let v = view(found(2, 3), false);
+        assert!(v.master_first("host-b").unwrap().contains("tico is the pool's coordinator and has updates waiting"));
+        assert_eq!(v.master_first("host-a"), None);
+        // it has none but must restart for updates installed before
+        let v = view(found(0, 3), true);
+        assert!(v.master_first("host-b").unwrap().contains("has to restart first"));
+        // it's done: the others can go
+        assert_eq!(view(found(0, 3), false).master_first("host-b"), None);
+        // not read yet: nothing is held back on a guess
+        let mut v = view(found(2, 3), false);
+        v.xcp_found = None;
+        assert_eq!(v.master_first("host-b"), None);
     }
 }

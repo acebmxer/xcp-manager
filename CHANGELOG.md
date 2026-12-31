@@ -22,7 +22,14 @@ All notable changes to xcp-manager are listed here. The format follows
   0.1.0 beta 4.
 - The Updates window of an XCP-ng pool lists what each server has waiting: package,
   version, size and its newest change log entry, read through the server's own update
-  plugin. It only looks: nothing is installed, and it also works with View only on.
+  plugin. Listing only looks, and works with View only on.
+- An Update button next to each XCP-ng server with updates waiting. It puts the server in
+  maintenance mode (marked as XenCenter does, its VMs moved to the other servers), installs
+  its updates through the server's updater plugin, always restarts it, then takes it out of
+  maintenance mode if it still is in it and brings its VMs back. It stops before changing
+  anything if a VM can't move, if high availability is on, or if the server is already in
+  maintenance mode. The pool's coordinator always goes first: while it has updates waiting or has
+  to restart for ones installed, the other servers' Update buttons are off and say so; a failed install puts the server back as it was. It is off while View only is on.
 - View only: nothing that changes a server or a VM is sent, and consoles take no
   keys or clicks. It is on until turned off in Settings.
 - A Linux AppImage, packages for Fedora (`.rpm`), Debian and Ubuntu (`.deb`) and Arch
