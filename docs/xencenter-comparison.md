@@ -173,7 +173,7 @@ Spotted a mistake? [Open an issue](https://github.com/acebmxer/xcp-manager/issue
    shows it, and how to set it up.
 3. While the app is open; always, with the Helper VM.
 4. Built, but not tried on a real pool yet. Other rows come from the original app and haven't all
-   been tried on XCP-ng yet (for example cloud-init, Secure Boot and the virtual TPM).
+   been tried on XCP-ng yet.
 5. The app switches SSH on by itself where it needs it (to look at a server's disks for *Whole
    disk*, and for beta updates), after asking, and off again. There's no switch for it to use by hand.
 6. The app doesn't install them. The generalize script (Make Template shows its command) installs

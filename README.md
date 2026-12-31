@@ -10,6 +10,17 @@ with or endorsed by the makers of XCP-ng or XenServer.
 
 **In development: only beta versions are out.**
 
+## Manual
+
+- [Installing and updating](docs/installing.md)
+- [Connecting to a pool, and View only](docs/connecting.md)
+- [VMs and their consoles](docs/vms.md)
+- [Snapshots and schedules](docs/snapshots.md)
+- [Updating servers and pools](docs/updating-servers.md)
+- [Give a VM a whole disk](docs/whole-disks.md)
+- [The Helper VM](docs/helper-vm.md)
+- [Make a template](docs/templates.md)
+
 ## Downloads
 
 On the [releases page](https://github.com/acebmxer/xcp-manager/releases):
