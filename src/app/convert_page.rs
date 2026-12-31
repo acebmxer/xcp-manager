@@ -413,16 +413,16 @@ impl App {
                 if col == 0 {
                     let b = Rect::from_center_size(pos2(r.min.x + 9.0, r.center().y), vec2(16.0, 16.0));
                     if v.blocked.is_some() {
-                        p.rect_stroke(b, Rounding::same(4.0), Stroke::new(1.2_f32, pal.border));
+                        p.rect_stroke(b, CornerRadius::from(4.0), Stroke::new(1.2_f32, pal.border), egui::StrokeKind::Middle);
                         return;
                     }
                     let on = ticks.contains(&v.id);
                     let resp = ui.interact(b.expand(4.0), ui.id().with(("conv-tick", &v.id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
                     if on {
-                        p.rect_filled(b, Rounding::same(4.0), pal.accent);
+                        p.rect_filled(b, CornerRadius::from(4.0), pal.accent);
                         paint_glyph(&p, b.shrink(1.0), "check", pal.on_accent);
                     } else {
-                        p.rect_stroke(b, Rounding::same(4.0), Stroke::new(1.2_f32, if resp.hovered() || hot { pal.ink_soft } else { pal.border_strong }));
+                        p.rect_stroke(b, CornerRadius::from(4.0), Stroke::new(1.2_f32, if resp.hovered() || hot { pal.ink_soft } else { pal.border_strong }), egui::StrokeKind::Middle);
                     }
                     if resp.clicked() {
                         toggled = Some(v.id.clone());
@@ -739,11 +739,11 @@ impl App {
                     });
                     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width() - 8.0, 6.0), Sense::hover());
                     let p = ui.painter();
-                    p.rect_filled(r, Rounding::same(3.0), pal.border);
+                    p.rect_filled(r, CornerRadius::from(3.0), pal.border);
                     let a = (used / size).min(1.0) as f32;
                     let b = ((used + need as f64) / size).min(1.0) as f32;
-                    p.rect_filled(Rect::from_min_size(r.min, vec2(r.width() * a, r.height())), Rounding::same(3.0), pal.blue);
-                    p.rect_filled(Rect::from_min_max(pos2(r.min.x + r.width() * a, r.min.y), pos2(r.min.x + r.width() * b, r.max.y)), Rounding::same(0.0), if fits { Color32::from_rgb(227, 179, 65) } else { pal.red });
+                    p.rect_filled(Rect::from_min_size(r.min, vec2(r.width() * a, r.height())), CornerRadius::from(3.0), pal.blue);
+                    p.rect_filled(Rect::from_min_max(pos2(r.min.x + r.width() * a, r.min.y), pos2(r.min.x + r.width() * b, r.max.y)), CornerRadius::from(0.0), if fits { Color32::from_rgb(227, 179, 65) } else { pal.red });
                 });
             });
         }
@@ -751,7 +751,7 @@ impl App {
         if !w.nets.is_empty() {
             ui.add_space(6.0);
             ui.label(egui::RichText::new("NETWORKS  ·  WHERE EACH NETWORK CARD GOES IN THE POOL").size(11.0).color(pal.ink_faint));
-            egui::Frame::none().stroke(Stroke::new(1.0_f32, pal.border)).rounding(Rounding::same(8.0)).inner_margin(egui::Margin::symmetric(10.0, 6.0)).show(ui, |ui| {
+            egui::Frame::new().corner_radius(CornerRadius::from(8.0)).inner_margin(egui::Margin::from(egui::vec2(10.0, 6.0))).line(Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 for (k, x) in w.nets.iter_mut().enumerate() {
                     if k > 0 {
@@ -959,7 +959,7 @@ impl App {
                     Some(Err(_)) if job.cancel.load(std::sync::atomic::Ordering::Relaxed) => (pal.border, pal.sidebar),
                     Some(Err(_)) => (pal.red.gamma_multiply(0.6), pal.sidebar),
                 };
-                egui::Frame::none().fill(fill).stroke(Stroke::new(1.0_f32, border)).rounding(Rounding::same(10.0)).inner_margin(egui::Margin::symmetric(14.0, 10.0)).show(ui, |ui| {
+                egui::Frame::new().fill(fill).corner_radius(CornerRadius::from(10.0)).inner_margin(egui::Margin::from(egui::vec2(14.0, 10.0))).line(Stroke::new(1.0_f32, border)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 6.0;
                     // its name, where from and to, and its buttons
@@ -1089,7 +1089,7 @@ fn wizard_prepare(ui: &mut Ui, pal: &Pal, w: &mut Wizard, conv: &ConvView, mark:
     let ctx = ui.ctx().clone();
     for v in &w.vms {
         let prepared = conv.is_prepared(&v.vm.id);
-        egui::Frame::none().stroke(Stroke::new(1.0_f32, pal.border)).rounding(Rounding::same(8.0)).inner_margin(egui::Margin::symmetric(10.0, 8.0)).show(ui, |ui| {
+        egui::Frame::new().corner_radius(CornerRadius::from(8.0)).inner_margin(egui::Margin::from(egui::vec2(10.0, 8.0))).line(Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(v.name.as_str()).strong().color(pal.ink));
@@ -1107,7 +1107,7 @@ fn wizard_prepare(ui: &mut Ui, pal: &Pal, w: &mut Wizard, conv: &ConvView, mark:
                 return;
             }
             let cmd = if v.vm.family == Family::Windows { convert::prep::windows_command() } else { convert::prep::linux_command() };
-            egui::Frame::none().fill(pal.rail).stroke(Stroke::new(1.0_f32, pal.border)).rounding(Rounding::same(6.0)).inner_margin(egui::Margin::symmetric(8.0, 5.0)).show(ui, |ui| {
+            egui::Frame::new().fill(pal.rail).corner_radius(CornerRadius::from(6.0)).inner_margin(egui::Margin::from(egui::vec2(8.0, 5.0))).line(Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     let copied = w.copied.contains(&v.vm.id);
@@ -1150,7 +1150,7 @@ fn wizard_prepare(ui: &mut Ui, pal: &Pal, w: &mut Wizard, conv: &ConvView, mark:
         _ => format!("{:.1} hours", mins as f64 / 60.0),
     };
     let text = format!("{} to copy: about {} at 1 Gbit/s. The disks pass through this computer.", fmt_bytes(written as i64), about);
-    egui::Frame::none().fill(pal.hover).rounding(Rounding::same(8.0)).inner_margin(egui::Margin::symmetric(10.0, 8.0)).show(ui, |ui| {
+    egui::Frame::new().fill(pal.hover).corner_radius(CornerRadius::from(8.0)).inner_margin(egui::Margin::from(egui::vec2(10.0, 8.0))).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.add(egui::Label::new(egui::RichText::new(text).size(12.5).color(pal.ink)).wrap());
     });

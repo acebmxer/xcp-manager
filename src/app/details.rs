@@ -178,9 +178,9 @@ impl App {
         let up = flat_button(&mut right, "download", "Export", None, !first_read, w < 420.0, &pal).on_hover_text(tip).on_disabled_hover_text(tip);
         let menu = right.id().with("details-export");
         if up.clicked() {
-            right.memory_mut(|m| m.toggle_popup(menu));
+            egui::Popup::toggle_id(right.ctx(), menu);
         }
-        egui::popup::popup_below_widget(&right, menu, &up, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+        crate::app::drop_down(menu, &up, false, egui::PopupCloseBehavior::CloseOnClick, |ui| {
             ui.set_min_width(230.0);
             ui.label(egui::RichText::new("Export as").size(12.0).color(pal.ink_soft));
             if ui.button("CSV  ·  for a spreadsheet…").clicked() {

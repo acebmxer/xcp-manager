@@ -145,7 +145,7 @@ pub fn visuals(p: &Pal) -> egui::Visuals {
     v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, p.border);
     v.widgets.hovered.weak_bg_fill = p.hover;
     v.widgets.hovered.bg_fill = p.hover;
-    v.window_rounding = egui::Rounding::same(8.0);
-    v.menu_rounding = egui::Rounding::same(6.0);
+    v.window_corner_radius = egui::CornerRadius::from(8.0);
+    v.menu_corner_radius = egui::CornerRadius::from(6.0);
     v
 }

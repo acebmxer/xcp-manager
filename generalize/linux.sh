@@ -101,7 +101,9 @@ guest_tools_present() {
 guest_service() {
     local s
     for s in xe-linux-distribution xe-daemon xen-guest-agent; do
-        systemctl cat "$s.service" >/dev/null 2>&1 && { echo "$s"; return; }
+        systemctl cat "$s.service" >/dev/null 2>&1 && {
+            echo "$s"; return
+        }
     done
 }
 
@@ -109,7 +111,7 @@ guest_service() {
 # running, as linux_util's _verify_xen_services does (a minute's patience at most)
 agent_running() {
     [[ -d /run/systemd/system ]] || return 0
-    local svc n
+    local svc
     systemctl daemon-reload 2>/dev/null
     svc=$(guest_service)
     if [[ -z $svc ]]; then
@@ -118,7 +120,7 @@ agent_running() {
     fi
     systemctl enable "$svc.service" >/dev/null 2>&1
     systemctl start "$svc.service" >/dev/null 2>&1
-    for n in 1 2 3 4 5 6; do
+    for _ in 1 2 3 4 5 6; do
         systemctl is-active --quiet "$svc.service" && return 0
         sleep 5
     done
@@ -134,7 +136,8 @@ agent_fail() {
 # The system's family, as linux_util's detect_distro names it: debian, fedora, rhel, arch, suse
 # (GDISTRO is its id in /etc/os-release, GMAJOR its major version)
 guest_family() {
-    local ID= ID_LIKE= VERSION_ID=
+    local ID='' ID_LIKE='' VERSION_ID=''
+    # shellcheck source=/dev/null
     [[ -f /etc/os-release ]] && . /etc/os-release
     GDISTRO=$ID
     GMAJOR=${VERSION_ID%%.*}
@@ -160,7 +163,7 @@ guest_family() {
 # own, and unmounted at the end. Returns 1 when there's no disc to mount, 2 when there is one that
 # installed nothing.
 agent_from_iso() {
-    local mnt flags= tgz
+    local mnt flags='' tgz
     mnt=$(mktemp -d) || return 1
     if ! mount -o ro /dev/cdrom "$mnt" 2>/dev/null; then
         rmdir "$mnt"
@@ -203,7 +206,10 @@ agent_from_iso() {
 agent_from_package() {
     export DEBIAN_FRONTEND=noninteractive
     case $GFAMILY in
-        debian) apt-get update -q >/dev/null 2>&1; apt-get install -y xe-guest-utilities >/dev/null 2>&1 ;;
+        debian)
+            apt-get update -q >/dev/null 2>&1
+            apt-get install -y xe-guest-utilities >/dev/null 2>&1
+            ;;
         rhel)
             yum install -y epel-release >/dev/null 2>&1
             yum install -y xe-guest-utilities-latest >/dev/null 2>&1 || yum install -y xe-guest-utilities >/dev/null 2>&1

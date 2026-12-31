@@ -147,6 +147,10 @@ All notable changes to xcp-manager are listed here. The format follows
   used next to the original.
 - Looking for a new version when the app starts is off until it's turned on in Settings.
 - Rolling Pool Upgrade's texts speak of XCP-ng as well as XenServer.
+- Newer window and password libraries (egui and eframe 0.29 to 0.32, keyring 3 to 4), which clears
+  the five security warnings the build had to skip. The app looks and works as before; the one
+  difference is that curves of a quarter or half a pixel (a few corner radii and margins) are now
+  whole pixels. Saved passwords stay in the keychain under the same names.
 
 ### Removed
 
