@@ -7,6 +7,10 @@
 - The app's "Update it" button installs the newest signed release on the VM. Install this version
   by hand once; the button works from then on.
 - Its releases are now attached to xcp-manager's releases.
+- "Update it" takes beta releases when "Include beta versions" is ticked in the app's Settings,
+  Updates, and full releases only when it isn't. `sudo svm-helper update --betas` does the same
+  by hand. The signature is checked as before.
+  This is version 0.3.1, so a helper already at 0.3.0 is offered it.
 
 ### Changed
 

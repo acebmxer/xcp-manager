@@ -67,7 +67,7 @@ finds that one.
 | `sudo svm-helper shell` | a Python shell on the pool's API |
 | `sudo svm-helper trust` | pin the servers' certificates again, after you renew one |
 | `sudo svm-helper setup` | the questions again |
-| `sudo svm-helper update` | install the newest signed release |
+| `sudo svm-helper update [--betas]` | install the newest signed release (`--betas`: a beta release too) |
 | `svm-helper version` | its version |
 
 `svm-helper`, the name the app's hints use, works too.
@@ -90,7 +90,10 @@ what you wrote to the Advisor.
 sudo svm-helper update
 ```
 
-Or press **Update it** on the app's Helper page, which does the same on the VM.
+Or press **Update it** on the app's Helper page, which does the same on the VM. It takes full
+releases only, unless **Include beta versions** is ticked in the app's Settings, Updates: then it
+takes the newest release, a beta too. On the VM, `sudo svm-helper update --betas` does the same.
+The VM must already be at version 0.3.1 for that: an older one only knows the newest full release.
 
 Nothing updates by itself. The release is refused if it is not signed with the release key or is
 older than the one installed. Your answers stay.

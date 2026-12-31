@@ -492,6 +492,66 @@ class Advisor(unittest.TestCase):
         beat = json.loads(fp.other_config[h.STATUS_KEY])
         self.assertEqual((beat["updates"], beat["version"]), (0, "1000.0.0"))
 
+    def test_a_request_to_update_lets_betas_through_only_when_the_app_says_so(self):
+        for asked, content in (({"update": 77}, ""), ({"update": 77, "update_betas": False}, ""), ({"update": 77, "update_betas": "yes"}, ""), ({"update": 77, "update_betas": True}, h.BETAS_ASKED)):
+            fp = advisor_pool()
+            fp.other_config[h.REQUEST_KEY] = json.dumps(asked)
+            record = fp.x.pool.get_record
+            fp.x.pool.get_record = lambda p, record=record, fp=fp: dict(record(p), other_config=fp.other_config)
+            helper = h.Helper(jobs=True)
+            helper.spawn = lambda name, fn: True
+            helper.pool = FakeConn(fp.x)
+            helper.look({}, time.time())
+            request = os.path.join(h.STATE_DIR, h.UPDATE_REQUEST)
+            with open(request) as f:
+                self.assertEqual(f.read(), content, asked)
+            os.unlink(request)
+
+    def test_root_takes_a_beta_only_when_the_request_says_betas(self):
+        saved = h.cmd_update, h.UPDATES_DIR, h.shutil.chown, h.APP_DIR
+        with tempfile.TemporaryDirectory() as folder:
+            h.UPDATES_DIR, h.shutil.chown, h.APP_DIR = folder, lambda *a, **k: None, folder
+            with open(os.path.join(folder, "VERSION"), "w") as f:
+                f.write(h.VERSION)
+            request = os.path.join(h.STATE_DIR, h.UPDATE_REQUEST)
+            seen = []
+            h.cmd_update = lambda args: seen.append(args)
+            try:
+                for content in ("", h.BETAS_ASKED, "betas; rm -rf /", "\n"):
+                    with open(request, "w") as f:
+                        f.write(content)
+                    h.asked_update()
+            finally:
+                h.cmd_update, h.UPDATES_DIR, h.shutil.chown, h.APP_DIR = saved
+        self.assertEqual(seen, [[], ["--betas"], [], []])
+
+    def test_the_newest_release_is_picked_with_or_without_betas(self):
+        r = lambda tag, **k: dict({"tag_name": tag, "draft": False, "prerelease": "beta" in tag}, **k)
+        two = [r("v0.1.0-beta.2"), r("v0.1.0-beta.10"), r("v0.1.0-beta.6"), r("v0.0.9"), r("junk"), r("v9.9.9-beta.1", draft=True)]
+        self.assertEqual(h.newest_tag(two, True), "v0.1.0-beta.10")
+        self.assertEqual(h.newest_tag(two, False), "v0.0.9")
+        # a full release is after the betas that led to it
+        self.assertEqual(h.newest_tag(two + [r("v0.1.0")], True), "v0.1.0")
+        self.assertEqual(h.newest_tag([r("v0.1.0-beta.1")], False), None)
+        # what GitHub gives back isn't trusted: a tag that isn't a version is never used in an address
+        self.assertEqual(h.newest_tag([r("v1.0.0/../../x"), "x", None], True), None)
+        self.assertEqual(h.newest_tag({"message": "rate limited"}, True), None)
+
+    def test_betas_download_from_the_newest_release_and_stable_from_latest(self):
+        saved = h.web_bytes
+        h.web_bytes = lambda url, most=0: json.dumps([{"tag_name": "v0.1.0-beta.6", "prerelease": True, "draft": False}]).encode()
+        try:
+            self.assertEqual(h.release_address(True), "https://github.com/acebmxer/xcp-manager/releases/download/v0.1.0-beta.6/")
+            self.assertEqual(h.release_address(False), h.RELEASES)
+            h.web_bytes = lambda url, most=0: b"[]"
+            with self.assertRaises(h.PoolError):
+                h.release_address(True)
+            h.web_bytes = lambda url, most=0: b"<html>"
+            with self.assertRaises(h.PoolError):
+                h.release_address(True)
+        finally:
+            h.web_bytes = saved
+
     def test_an_asked_update_says_how_it_went(self):
         saved = h.cmd_update, h.UPDATES_DIR, h.shutil.chown, h.APP_DIR
         with tempfile.TemporaryDirectory() as folder:

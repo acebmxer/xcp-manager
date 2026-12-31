@@ -518,13 +518,18 @@ impl Notes {
     }
 }
 
-/// The request to leave in the pool: what was there, with `what` asked at `now`.
-pub fn request(before: &str, what: &str, now: i64) -> String {
+/// The request to leave in the pool: what was there, with `what` asked at `now`. An update also
+/// says whether it may take a beta release (`betas`: "Include beta versions" in Settings, Updates);
+/// the Helper VM takes only full releases unless it's there and true.
+pub fn request(before: &str, what: &str, now: i64, betas: bool) -> String {
     let mut m = match serde_json::from_str::<Value>(before) {
         Ok(Value::Object(m)) => m,
         _ => Map::new(),
     };
     m.insert(what.to_string(), json!(now));
+    if what == "update" {
+        m.insert("update_betas".to_string(), json!(betas));
+    }
     Value::Object(m).to_string()
 }
 
@@ -626,8 +631,11 @@ mod tests {
         let a = Advice::parse(r#"{"at": 950, "request": 940, "by": "claude", "checks": [{"id": "clocks", "topic": "servers", "status": "bad", "title": "Relógio errado", "note": "Ligue o NTP.", "objects": ["godofredo"]}, {"id": "x", "topic": "vms", "status": "odd", "title": "skipped"}, {"id": "claude_1", "topic": "vms", "status": "warn", "title": "dc01", "by": "claude"}]}"#).unwrap();
         assert_eq!((a.at, a.request, a.by_claude, a.checks.len(), a.counts()), (950, 940, true, 2, (1, 1)));
         assert_eq!((a.checks[0].status, a.checks[0].objects.clone(), a.checks[1].by_claude), (Status::Bad, vec!["godofredo".to_string()], true));
-        assert_eq!(request(r#"{"test": 5}"#, "advice", 9), r#"{"advice":9,"test":5}"#);
-        assert_eq!(request("", "update", 4), r#"{"update":4}"#);
+        assert_eq!(request(r#"{"test": 5}"#, "advice", 9, true), r#"{"advice":9,"test":5}"#);
+        // an update says whether it may take a beta; the answer of the time before is replaced
+        assert_eq!(request("", "update", 4, false), r#"{"update":4,"update_betas":false}"#);
+        assert_eq!(request(r#"{"update":3,"update_betas":true}"#, "update", 4, false), r#"{"update":4,"update_betas":false}"#);
+        assert_eq!(request("", "update", 4, true), r#"{"update":4,"update_betas":true}"#);
         // a check the app can fix, and an update as the VM tells it
         let a = Advice::parse(r#"{"at": 1, "checks": [{"id": "autostart", "topic": "vms", "status": "warn", "title": "x", "fix": {"action": "autostart", "uuids": ["u-1"], "names": ["Plex"]}}]}"#).unwrap();
         assert_eq!(a.checks[0].fix, Some(Fix { action: "autostart".into(), uuids: vec!["u-1".into()], names: vec!["Plex".into()] }));

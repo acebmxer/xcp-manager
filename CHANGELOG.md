@@ -108,7 +108,8 @@ All notable changes to xcp-manager are listed here. The format follows
 - Releases are signed with xcp-manager's own update key (`SHA256SUMS.minisig`), and the
   app has the public half built in, ready for installing updates itself.
 - The Helper VM, in place of the original's, under its names (`svm-helper`). The app's "Update it" button
-  updates it, from signed releases only. The app's setup
+  updates it, from signed releases only, and takes beta releases too when "Include beta versions"
+  is ticked in Settings, Updates (a helper must already be at 0.3.1 for that). The app's setup
   commands install it, checking its signature first. Its setup signs in to Claude with a link
   and a code pasted into the terminal, with no QR code (#6).
 - The AppImage puts itself in the app menu, with its icon, the first time it is started,

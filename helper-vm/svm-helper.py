@@ -19,7 +19,8 @@
 # starts. Hourly: the servers' clocks. Daily: the Advisor's checklist. Weekly: a health review.
 # When the app asks: a check, a test alert.
 # It updates on "sudo svm-helper update" or the app's "Update it", and only to a newer release
-# signed with the release key.
+# signed with the release key. Beta releases are taken only when the app says so ("Include beta
+# versions" in its Settings) or on "sudo svm-helper update --betas".
 #
 # Its settings are in /etc/svm-helper: config.json, and secrets.cred (the pool's password and
 # Claude's token or key, encrypted by systemd-creds, with the VM's TPM when it has one). The pool's
@@ -2538,8 +2539,10 @@ class Helper:
                 answered["test"] = t
         if asked.get("update", 0) > answered.get("update", 0):
             answered["update"] = asked["update"]
-            # only the request is left here; root installs (svm-helper-update.path)
-            open(os.path.join(STATE_DIR, UPDATE_REQUEST), "w").close()
+            # only the request is left here; root installs (svm-helper-update.path). Whether betas
+            # may be taken goes in it as a word, nothing else.
+            with open(os.path.join(STATE_DIR, UPDATE_REQUEST), "w") as f:
+                f.write(BETAS_ASKED if request_record(look.pool_rec).get("update_betas") is True else "")
             log("an update, as the app asked")
         state["last_look"] = now
         heartbeat(look, self.started)
@@ -3459,6 +3462,11 @@ def cmd_setup(args):
 # ---------------------------------------------------------------- updates: signed releases only
 
 RELEASES = "https://github.com/acebmxer/xcp-manager/releases/latest/download/"
+# every release, betas included, newest first
+RELEASE_LIST = "https://api.github.com/repos/acebmxer/xcp-manager/releases?per_page=30"
+RELEASE_FILES = "https://github.com/acebmxer/xcp-manager/releases/download/%s/"
+# what the service leaves in the request for root when the app allows beta releases
+BETAS_ASKED = "betas"
 ARCHIVE = "svm-helper.tar.gz"
 SIGNER = "svm-helper-release"
 UPDATE_REQUEST = "update.request"
@@ -3472,15 +3480,19 @@ def can_update():
 
 
 def asked_update():
-    """The update the app asked for (root, from svm-helper-update.service). The request says
-    nothing about what to install: always the newest signed release."""
+    """The update the app asked for (root, from svm-helper-update.service). The request names no
+    release: the newest signed one, a beta too only if the request says "betas" (the app's
+    "Include beta versions" was on). Anything else in it is ignored."""
+    path = os.path.join(STATE_DIR, UPDATE_REQUEST)
     try:
-        os.unlink(os.path.join(STATE_DIR, UPDATE_REQUEST))
+        with open(path) as f:
+            betas = f.read(64).strip() == BETAS_ASKED
+        os.unlink(path)
     except FileNotFoundError:
         return
     error = ""
     try:
-        cmd_update([])
+        cmd_update(["--betas"] if betas else [])
     except SystemExit as e:
         if e.code:
             error = "see 'journalctl -u svm-helper-update' on the Helper VM"
@@ -3532,8 +3544,43 @@ def checked_release(archive, signature, signers, installed, folder):
     return inside, version
 
 
+def release_order(tag):
+    """What a release tag ("v0.1.0", "v0.1.0-beta.6") sorts by: its numbers, and a stable release
+    after the betas that lead to it. None for a tag that isn't one of those."""
+    m = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)(?:-beta\.(\d+))?", tag or "")
+    if not m:
+        return None
+    return tuple(int(m.group(i)) for i in (1, 2, 3)) + (int(m.group(4)) if m.group(4) else float("inf"),)
+
+
+def newest_tag(releases, betas):
+    """The tag of the newest published release in GitHub's list (a beta counts only when `betas`),
+    or None. Drafts are never taken."""
+    best = None
+    for r in releases if isinstance(releases, list) else []:
+        if not isinstance(r, dict) or r.get("draft") or (r.get("prerelease") and not betas):
+            continue
+        order = release_order(r.get("tag_name"))
+        if order and (best is None or order > best[0]):
+            best = (order, r["tag_name"])
+    return best[1] if best else None
+
+
+def release_address(betas):
+    """Where the release's files are: the latest full release, or with `betas` the newest of all."""
+    if not betas:
+        return RELEASES
+    try:
+        tag = newest_tag(json.loads(web_bytes(RELEASE_LIST, 4 << 20)), True)
+    except ValueError:
+        raise PoolError("GitHub's list of releases couldn't be read")
+    if not tag:
+        raise PoolError("GitHub has no release to take")
+    return RELEASE_FILES % tag
+
+
 def cmd_update(args):
-    """update  |  update --from svm-helper.tar.gz   (its .sig beside it)"""
+    """update [--betas]  |  update --from svm-helper.tar.gz   (its .sig beside it)"""
     if os.geteuid() != 0:
         die("Run it as root: sudo svm-helper update")
     if args == ["--asked"]:
@@ -3541,18 +3588,22 @@ def cmd_update(args):
     signers = os.path.join(APP_DIR, "release-signers")
     if not release_keys(signers):
         die("This install has no release key yet, so no update can be checked: install a release by hand (see the README).")
+    betas = args[:1] == ["--betas"]
+    if betas:
+        args = args[1:]
     with tempfile.TemporaryDirectory(prefix="svm-update-") as folder:
         try:
             if len(args) == 2 and args[0] == "--from":
                 archive, signature = args[1], args[1] + ".sig"
             elif not args:
                 archive, signature = os.path.join(folder, ARCHIVE), os.path.join(folder, ARCHIVE + ".sig")
+                address = release_address(betas)
                 for path, name, most in ((archive, ARCHIVE, 20 << 20), (signature, ARCHIVE + ".sig", 1 << 16)):
-                    data = ui.spin("Downloading " + name, lambda: web_bytes(RELEASES + name, most))
+                    data = ui.spin("Downloading " + name, lambda: web_bytes(address + name, most))
                     with open(path, "wb") as f:
                         f.write(data)
             else:
-                die("Usage: sudo svm-helper update [--from FILE]")
+                die("Usage: sudo svm-helper update [--betas] [--from FILE]")
             inside, version = checked_release(archive, signature, signers, VERSION, folder)
         except (PoolError, OSError, subprocess.SubprocessError) as e:
             die(short_error(e))
@@ -3578,7 +3629,7 @@ COMMANDS = {
     "shell": (cmd_shell, "a Python shell on the pool's API"),
     "trust": (cmd_trust, "read and pin the servers' certificates again"),
     "setup": (cmd_setup, "the questions"),
-    "update": (cmd_update, "install the newest signed release"),
+    "update": (cmd_update, "install the newest signed release (--betas: a beta too)"),
     "version": (lambda a: print(VERSION), "its version"),
     "fetch-claude": (lambda a: fetch_claude_code(a[0]), None),
 }

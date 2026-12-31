@@ -264,7 +264,8 @@ impl App {
                 v.test_log = Some(log);
             }
         }
-        self.helper_job(sid, Did::Asked(what), None, move |c| c.helper_ask(what, now).map(|_| String::new()), ctx);
+        let betas = self.check_betas;
+        self.helper_job(sid, Did::Asked(what), None, move |c| c.helper_ask(what, now, betas).map(|_| String::new()), ctx);
     }
 
     /// What the owner says about the Advisor's check `c` of pool `sid`: shown at once, then kept

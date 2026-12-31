@@ -850,7 +850,8 @@ pub trait Connection: Send + Sync {
     fn helper_note(&self, key: &str, title: &str, change: &crate::helper::NoteChange, now: i64) -> Result<String, ApiError>;
     /// Asks the Helper VM for `what` ("advice": the Advisor's check now; "test": a test alert),
     /// as asked at `now`: it answers within its next minute.
-    fn helper_ask(&self, what: &str, now: i64) -> Result<(), ApiError>;
+    /// An update also says whether it may take a beta release (`betas`).
+    fn helper_ask(&self, what: &str, now: i64, betas: bool) -> Result<(), ApiError>;
     /// One of the Advisor's fixes (see advisor_page.rs) on the objects with its uuids: "autostart"
     /// (VMs start with their server), "eject" (their DVD drive emptied), "delete_snapshots",
     /// "delete_disks" (disks no VM uses). Each object is checked again first, and left alone
@@ -5407,11 +5408,11 @@ impl Connection for RealConnection {
         Ok(format!("{} of {}", done, pairs.len()))
     }
 
-    fn helper_ask(&self, what: &str, now: i64) -> Result<(), ApiError> {
+    fn helper_ask(&self, what: &str, now: i64, betas: bool) -> Result<(), ApiError> {
         let t = 30_000;
         let pool = self.all("pool", t)?.keys().next().cloned().unwrap_or_default();
         let oc = self.call("pool.get_other_config", vec![json!(pool)], t)?;
-        let text = crate::helper::request(&s(&oc, crate::helper::REQUEST_KEY), what, now);
+        let text = crate::helper::request(&s(&oc, crate::helper::REQUEST_KEY), what, now, betas);
         let _ = self.call_raw("pool.remove_from_other_config", vec![json!(pool), json!(crate::helper::REQUEST_KEY)], t);
         self.call("pool.add_to_other_config", vec![json!(pool), json!(crate::helper::REQUEST_KEY), json!(text)], t)?;
         Ok(())
@@ -8450,8 +8451,8 @@ impl Connection for DemoConnection {
         h.notes = crate::helper::Notes::parse(&h.notes).with(key, title, change, now).to_json();
         Ok(h.notes.clone())
     }
-    fn helper_ask(&self, what: &str, now: i64) -> Result<(), ApiError> {
-        said("pool.add_to_other_config", &[json!(crate::helper::REQUEST_KEY), json!(crate::helper::request("", what, now))]);
+    fn helper_ask(&self, what: &str, now: i64, betas: bool) -> Result<(), ApiError> {
+        said("pool.add_to_other_config", &[json!(crate::helper::REQUEST_KEY), json!(crate::helper::request("", what, now, betas))]);
         demo_work(300);
         let mut h = self.helper.lock().unwrap();
         if !h.vm {
