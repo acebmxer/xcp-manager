@@ -1,18 +1,20 @@
-# Simple VM Manager and XenCenter
+# xcp-manager and XenCenter
 
-What Simple VM Manager does next to XenCenter, the official Windows console for XenServer, as of
-Simple VM Manager **1.29.0** (November 2026). Simple VM Manager covers what a small or home pool
-uses most, and adds a few things XenCenter doesn't do; the big-pool features (high availability,
-Workload Balancing, Active Directory…) are left to XenCenter. The XenCenter column follows the
-XenCenter 2026.6.0 manual.
+What xcp-manager does next to XenCenter, a Windows console for XenServer that also works with
+XCP-ng, as of xcp-manager **0.1.0 beta 7** (December 2026). xcp-manager works with XCP-ng pools
+only (tested on 8.3) and covers what a small or home pool uses most; the big-pool features (high
+availability, Workload Balancing, Active Directory…) are left to XenCenter. The xcp-manager column
+was checked against the code; the XenCenter column is kept from the XenCenter 2026.6.0 manual, as
+the original app's page had it, and wasn't read again. A tick means the feature is in the app, not
+that it has been tried on a real pool: [note 4](#notes) lists what hasn't.
 
-✅ it does · ❌ it doesn't · ¹ ² ³ see the [notes](#notes) at the end
+✅ it does · ❌ it doesn't · ¹ ² ³ ⁴ ⁵ ⁶ see the [notes](#notes) at the end
 
-Spotted a mistake? [Open an issue](https://github.com/jpaferreira-git/simple-vm-manager/issues).
+Spotted a mistake? [Open an issue](https://github.com/acebmxer/xcp-manager/issues).
 
 ## Where it runs
 
-| | Simple VMM | XenCenter |
+| | xcp-manager | XenCenter |
 |---|:---:|:---:|
 | Linux | ✅ | ❌ |
 | Windows | ✅¹ | ✅ |
@@ -23,11 +25,11 @@ Spotted a mistake? [Open an issue](https://github.com/jpaferreira-git/simple-vm-
 
 ## Pools
 
-| | Simple VMM | XenCenter |
+| | xcp-manager | XenCenter |
 |---|:---:|:---:|
 | Connect to a pool (its other servers lead to the coordinator) | ✅ | ✅ |
-| Overview: servers, VMs, load, capacity, license | ✅ | ✅ |
-| Install updates, server by server | ✅ | ✅ |
+| Overview: servers, VMs, load, capacity | ✅ | ✅ |
+| Install updates: one server, or the whole pool one server at a time, its VMs moved off first and its high availability turned off and back on | ✅ | ✅ |
 | Schedule them for a day and time | ✅ | ❌ |
 | Change every server's root password | ✅ | ✅ |
 | Server status report, for support | ✅ | ✅ |
@@ -36,16 +38,12 @@ Spotted a mistake? [Open an issue](https://github.com/jpaferreira-git/simple-vm-
 | High availability | ❌ | ✅ |
 | Workload Balancing | ❌ | ✅ |
 | Disaster recovery | ❌ | ✅ |
-| Rolling pool upgrade, to a new major version | ✅ | ✅ |
-| Look into a license: why it runs out, the license server tried | ✅ | ❌ |
-| Renew a license; point the servers at another license server | ✅ | ✅ |
-| Apply another edition | ❌ | ✅ |
+| Rolling pool upgrade, to a new major version | ✅⁴ | ✅ |
 | Active Directory and roles | ❌ | ✅ |
-| Citrix Virtual Apps and Desktops | ❌ | ✅ |
 
 ## Servers
 
-| | Simple VMM | XenCenter |
+| | xcp-manager | XenCenter |
 |---|:---:|:---:|
 | Restart, shut down | ✅ | ✅ |
 | Power on (Wake-on-LAN) | ✅ | ✅ |
@@ -53,7 +51,7 @@ Spotted a mistake? [Open an issue](https://github.com/jpaferreira-git/simple-vm-
 | Restart the toolstack | ✅ | ✅ |
 | Back up and restore | ✅ | ✅ |
 | Its text console | ✅ | ✅ |
-| Turn SSH access on or off | ❌ | ✅ |
+| Turn SSH access on or off | ❌⁵ | ✅ |
 | IP address, DNS and hostname | ✅ | ✅ |
 | Renew its certificate | ✅ | ✅ |
 | Its USB devices, and the VM each is passed to | ✅ | ✅ |
@@ -66,7 +64,7 @@ Spotted a mistake? [Open an issue](https://github.com/jpaferreira-git/simple-vm-
 
 ## Virtual machines
 
-| | Simple VMM | XenCenter |
+| | xcp-manager | XenCenter |
 |---|:---:|:---:|
 | New VM from an ISO | ✅ | ✅ |
 | New VM from a template | ✅ | ✅ |
@@ -79,7 +77,7 @@ Spotted a mistake? [Open an issue](https://github.com/jpaferreira-git/simple-vm-
 | Console in a window of its own | ❌ | ✅ |
 | Remote Desktop to Windows VMs | ❌ | ✅ |
 | CPUs, memory, boot order, start with its server | ✅ | ✅ |
-| Memory as a range (dynamic memory) | ❌ | ✅ |
+| Memory as a range (dynamic memory): shown, and set to one size | ❌ | ✅ |
 | Disks: add, grow, remove; the DVD drive | ✅ | ✅ |
 | Attach a disk that already exists | ❌ | ✅ |
 | Give a VM a server's whole internal disk, as a NAS wants (its links on the server made too) | ✅ | ❌ |
@@ -87,7 +85,8 @@ Spotted a mistake? [Open an issue](https://github.com/jpaferreira-git/simple-vm-
 | USB pass-through | ✅ | ✅ |
 | Virtual TPM and Secure Boot | ✅ | ✅ |
 | GPU and vGPU | ❌ | ✅ |
-| Install the VM Tools | ❌ | ✅ |
+| Install the VM Tools | ❌⁶ | ✅ |
+| Make it ready to become a template (a script run in the VM that gives each copy its own identity) | ✅ | ❌ |
 | Copy | ✅ | ✅ |
 | Move to another server or storage, live | ✅ | ✅ |
 | Migrate to Server in its menu (one click), and several VMs at once | ✅ | ✅ |
@@ -100,7 +99,7 @@ Spotted a mistake? [Open an issue](https://github.com/jpaferreira-git/simple-vm-
 
 ## Organizing
 
-| | Simple VMM | XenCenter |
+| | xcp-manager | XenCenter |
 |---|:---:|:---:|
 | A tree of pools, servers, VMs and storage, with a search | ✅ | ✅ |
 | Tags, folders and custom fields | ❌ | ✅ |
@@ -108,7 +107,7 @@ Spotted a mistake? [Open an issue](https://github.com/jpaferreira-git/simple-vm-
 
 ## Snapshots
 
-| | Simple VMM | XenCenter |
+| | xcp-manager | XenCenter |
 |---|:---:|:---:|
 | Take one (with its memory too), revert, delete | ✅ | ✅ |
 | A template or a file from a snapshot | ✅ | ✅ |
@@ -117,19 +116,16 @@ Spotted a mistake? [Open an issue](https://github.com/jpaferreira-git/simple-vm-
 
 ## Import and export
 
-| | Simple VMM | XenCenter |
+| | xcp-manager | XenCenter |
 |---|:---:|:---:|
 | .xva files | ✅ | ✅ |
 | OVF and OVA packages, disk images (VHD, VMDK) | ✅ | ✅ |
 | Disk images from Hyper-V, Proxmox, KVM and VirtualBox (VHDX, QCOW2, VDI), and VMware .vmx | ✅ | ❌ |
-| VMs from VMware ESXi or vCenter (XenCenter: through its Conversion Manager appliance, for Premium Edition) | ✅ | ✅ |
-| VMs from Proxmox | ✅ | ❌ |
-| The networks the converted VMs need, made first (a missing VLAN) | ✅ | ❌ |
-| Disks copied straight from the source into the pool, not through your computer | ✅⁴ | ✅ |
+| VMs made from those files (.ova, .ovf, .vmx, .vmdk, .vhd, .vhdx, .qcow2, .vdi, .img), their disks copied in through your computer (XenCenter: VMware VMs through its Conversion Manager appliance) | ✅ | ✅ |
 
 ## Storage
 
-| | Simple VMM | XenCenter |
+| | xcp-manager | XenCenter |
 |---|:---:|:---:|
 | How full each storage is; the pool's default | ✅ | ✅ |
 | New NFS storage | ✅ | ✅ |
@@ -147,7 +143,7 @@ Spotted a mistake? [Open an issue](https://github.com/jpaferreira-git/simple-vm-
 
 ## Networks
 
-| | Simple VMM | XenCenter |
+| | xcp-manager | XenCenter |
 |---|:---:|:---:|
 | Every network; a new one on a VLAN or private; MTU; edit (name, MTU, VLAN); delete | ✅ | ✅ |
 | Bonds | ❌ | ✅ |
@@ -155,7 +151,7 @@ Spotted a mistake? [Open an issue](https://github.com/jpaferreira-git/simple-vm-
 
 ## Watching
 
-| | Simple VMM | XenCenter |
+| | xcp-manager | XenCenter |
 |---|:---:|:---:|
 | Live load | ✅ | ✅ |
 | Performance history, up to a year | ✅ | ✅ |
@@ -170,10 +166,15 @@ Spotted a mistake? [Open an issue](https://github.com/jpaferreira-git/simple-vm-
 
 ## Notes
 
-1. Built from source (`cargo run --release`): only Linux has a ready-made download, and only
-   Linux is tested.
+1. Linux has ready-made downloads: an AppImage, an .rpm for Fedora, a .deb for Debian and Ubuntu, and
+   an Arch package. Windows has a portable .zip, not signed yet, so Windows shows a warning. macOS
+   isn't built or tested: from source only (`cargo run --release`).
 2. With the optional [Helper VM](../helper-vm/), a small VM in the pool; a pool's *Helper* tab
    shows it, and how to set it up.
 3. While the app is open; always, with the Helper VM.
-4. With the [Helper VM](../helper-vm/), for disks it can read itself (VMware's, and Proxmox's
-   raw ones); XenCenter's Conversion Manager appliance does it for VMware.
+4. Built, but not tried on a real pool yet. Other rows come from the original app and haven't all
+   been tried on XCP-ng yet (for example cloud-init, Secure Boot and the virtual TPM).
+5. The app switches SSH on by itself where it needs it (to look at a server's disks for *Whole
+   disk*, and for beta updates), after asking, and off again. There's no switch for it to use by hand.
+6. The app doesn't install them. The generalize script (Make Template shows its command) installs
+   the guest agent from the guest tools ISO in the DVD drive, or from the system's package.

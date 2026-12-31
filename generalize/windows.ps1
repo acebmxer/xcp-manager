@@ -2,10 +2,10 @@
 # runs Windows' own Sysprep (/generalize /oobe /shutdown), which gives each VM made from it its
 # own identity (SID, computer name) and its first-start setup, then shuts this one down.
 #
-# Simple VM Manager's Make Template shows the command that runs it, to paste in a Command Prompt
+# xcp-manager's Make Template shows the command that runs it, to paste in a Command Prompt
 # or PowerShell opened as administrator, in the VM:
 #
-#   powershell -NoProfile -Command "[Net.ServicePointManager]::SecurityProtocol='Tls12'; irm -UseBasicParsing https://raw.githubusercontent.com/jpaferreira-git/simple-vm-manager/main/generalize/windows.ps1 | iex"
+#   powershell -NoProfile -Command "[Net.ServicePointManager]::SecurityProtocol='Tls12'; irm -UseBasicParsing https://raw.githubusercontent.com/acebmxer/xcp-manager/main/generalize/windows.ps1 | iex"
 #
 # Before Sysprep it checks what makes it fail (not an administrator, a restart Windows Update is
 # waiting for, BitLocker on the system drive). If Sysprep fails anyway it shows why, and for the
@@ -32,7 +32,7 @@
         return , @()
     }
 
-    Say 'Generalizing this VM for a template (Simple VM Manager)' 'Cyan'
+    Say 'Generalizing this VM for a template (xcp-manager)' 'Cyan'
 
     $me = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
     if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -89,7 +89,7 @@
         }
         $errors = @($lines | Where-Object { $_ -match '^\S+ \S+, Error ' })
         if (($setup -and $setup.SystemSetupInProgress -eq 1) -or ($p.ExitCode -eq 0 -and $errors.Count -eq 0)) {
-            Say 'Done: Windows is shutting down. Then make the template in Simple VM Manager (do not start it again first).' 'Green'
+            Say 'Done: Windows is shutting down. Then make the template in xcp-manager (do not start it again first).' 'Green'
             return
         }
 

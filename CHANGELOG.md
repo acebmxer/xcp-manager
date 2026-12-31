@@ -151,11 +151,15 @@ All notable changes to xcp-manager are listed here. The format follows
   the five security warnings the build had to skip. The app looks and works as before; the one
   difference is that curves of a quarter or half a pixel (a few corner radii and margins) are now
   whole pixels. Saved passwords stay in the keychain under the same names.
+- The generalize scripts name xcp-manager and link to its repository, not the original app's, and
+  the command in their README fetches this project's script. The page comparing the app with
+  XenCenter describes xcp-manager and XCP-ng.
 
 ### Removed
 
 - The XenServer license pages: the License window, its rows and warnings in the pool's
-  pages, and its part of Settings. XCP-ng has no license.
+  pages, and its part of Settings. XCP-ng's features are free (Vates sells support), so there is
+  nothing to license.
 - Bringing VMs over from a VMware or Proxmox server. VM Conversion still reads disk
   files: .ova, .ovf, .vmx, .vmdk, .vhd, .vhdx, .qcow2, .vdi and .img.
 

@@ -6,7 +6,7 @@ way on the network, in DHCP, in SSH and in a Windows domain. These scripts give 
 from the template its own, then shut the VM down. Make the template from it then, without
 starting it again first.
 
-Simple VM Manager's **Make Template** shows these commands, each with a **Copy** button: paste the
+xcp-manager's **Make Template** shows these commands, each with a **Copy** button: paste the
 one for the VM's system in the VM (in its console, or over SSH or Remote Desktop).
 
 ## Windows
@@ -14,7 +14,7 @@ one for the VM's system in the VM (in its console, or over SSH or Remote Desktop
 In a Command Prompt or PowerShell opened **as administrator**:
 
 ```
-powershell -NoProfile -Command "[Net.ServicePointManager]::SecurityProtocol='Tls12'; irm -UseBasicParsing https://raw.githubusercontent.com/jpaferreira-git/simple-vm-manager/main/generalize/windows.ps1 | iex"
+powershell -NoProfile -Command "[Net.ServicePointManager]::SecurityProtocol='Tls12'; irm -UseBasicParsing https://raw.githubusercontent.com/acebmxer/xcp-manager/main/generalize/windows.ps1 | iex"
 ```
 
 [windows.ps1](windows.ps1) runs Windows' own **Sysprep** (`/generalize /oobe /shutdown`): each VM
@@ -30,7 +30,7 @@ again.
 In a terminal, or the VM's console:
 
 ```
-u=https://raw.githubusercontent.com/jpaferreira-git/simple-vm-manager/main/generalize/linux.sh; (curl -fsSL $u || wget -qO- $u) | sudo bash
+u=https://raw.githubusercontent.com/acebmxer/xcp-manager/main/generalize/linux.sh; (curl -fsSL $u || wget -qO- $u) | sudo bash
 ```
 
 As root, leave out `sudo`. [linux.sh](linux.sh), for Debian, Ubuntu, Rocky/Alma/RHEL, Fedora,
@@ -72,7 +72,7 @@ as it is, and `--agent-only` only installs the agent, on any VM (no generalizing
 it stays on):
 
 ```
-u=https://raw.githubusercontent.com/jpaferreira-git/simple-vm-manager/main/generalize/linux.sh; (curl -fsSL $u || wget -qO- $u) | sudo bash -s -- --agent-only
+u=https://raw.githubusercontent.com/acebmxer/xcp-manager/main/generalize/linux.sh; (curl -fsSL $u || wget -qO- $u) | sudo bash -s -- --agent-only
 ```
 
 If something doesn't go through (the agent included) it says what, and leaves the VM on.

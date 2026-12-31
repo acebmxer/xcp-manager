@@ -5,10 +5,10 @@
 # guest tools ISO or the system's own package, so they all have it. Then it shuts
 # the VM down.
 #
-# Simple VM Manager's Make Template shows the command that runs it, to paste in the VM's terminal
+# xcp-manager's Make Template shows the command that runs it, to paste in the VM's terminal
 # (or its console):
 #
-#   u=https://raw.githubusercontent.com/jpaferreira-git/simple-vm-manager/main/generalize/linux.sh; (curl -fsSL $u || wget -qO- $u) | sudo bash
+#   u=https://raw.githubusercontent.com/acebmxer/xcp-manager/main/generalize/linux.sh; (curl -fsSL $u || wget -qO- $u) | sudo bash
 #
 # Options, after "sudo bash -s --":  --dry-run  only says what it would do
 #                                    --no-poweroff  leaves the VM on at the end
@@ -30,7 +30,7 @@ ONLY_AGENT=
 FAILED=
 AGENT_FAILED=
 UNIT=svm-ssh-host-keys.service
-DOCS="https://github.com/jpaferreira-git/simple-vm-manager/tree/main/generalize"
+DOCS="https://github.com/acebmxer/xcp-manager/tree/main/generalize"
 
 # ASCII only: the Linux console's fonts (what a VM's console shows) lack most symbols
 done_() { printf '  + %s\n' "$*"; }
@@ -297,7 +297,7 @@ ssh_makes_own_keys() {
 # The service that makes the SSH host keys at startup, for systems whose SSH doesn't ($1: ssh-keygen)
 unit_text() {
     cat <<EOF
-# From Simple VM Manager's generalize script ($DOCS):
+# From xcp-manager's generalize script ($DOCS):
 # this system's SSH doesn't make its host keys when they're missing, so this does, at startup.
 [Unit]
 Description=Make this machine's own SSH host keys
@@ -419,7 +419,7 @@ main() {
     fi
 
     if [[ -n $ONLY_AGENT ]]; then
-        echo "XCP-ng's guest agent for this VM (Simple VM Manager)"
+        echo "XCP-ng's guest agent for this VM (xcp-manager)"
         [[ -n $DRY ]] && echo "Dry run: nothing is changed."
         AGENT=1
         agent
@@ -431,7 +431,7 @@ main() {
         return 0
     fi
 
-    echo "Generalizing this VM for a template (Simple VM Manager)"
+    echo "Generalizing this VM for a template (xcp-manager)"
     if [[ -n $DRY ]]; then
         echo "Dry run: nothing is changed."
     else
@@ -459,11 +459,11 @@ main() {
     if [[ -n $DRY ]]; then
         echo "(It would shut down now.)"
     elif [[ -n $POWEROFF ]]; then
-        echo "Shutting down now. Then make the template in Simple VM Manager."
+        echo "Shutting down now. Then make the template in xcp-manager."
         sync
         poweroff
     else
-        echo "Shut it down, then make the template in Simple VM Manager (don't start it again first)."
+        echo "Shut it down, then make the template in xcp-manager (don't start it again first)."
     fi
 }
 
