@@ -1210,7 +1210,7 @@ class Checked(unittest.TestCase):
     def test_setup_keeps_the_curl_that_is_there(self):
         # the full curl can't be installed beside Rocky and Alma 9's curl-minimal
         with open(os.path.join(HERE, "..", "setup.sh")) as f:
-            block = f.read().split("\n  dnf)\n", 1)[1].split("\n    ;;", 1)[0]
+            block = f.read().split("\n    dnf)\n", 1)[1].split("\n        ;;", 1)[0]
         bash = shutil.which("bash")
         for has, before in ((True, "curl() { :; }; "), (False, "")):
             script = before + 'run() { shift; echo "$*"; }; systemctl() { :; }; tpm=""; LOG=/dev/null; PATH=/nonexistent\n' + block

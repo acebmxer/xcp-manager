@@ -14,16 +14,22 @@
 # Uses podman, or docker when podman is not installed.
 set -euo pipefail
 
-usage() { echo "Usage: $0 <distro[:version]> <file>" >&2; exit 2; }
+usage() {
+    echo "Usage: $0 <distro[:version]> <file>" >&2; exit 2
+}
 [[ $# -eq 2 ]] || usage
 distro=$1
-[[ -f "$2" ]] || { echo "No such file: $2" >&2; exit 2; }
+[[ -f "$2" ]] || {
+    echo "No such file: $2" >&2; exit 2
+}
 folder=$(cd "$(dirname "$2")" && pwd)
 file=$(basename "$2")
 launch_seconds=${LAUNCH_SECONDS:-15}
 
 engine=$(command -v podman || command -v docker || true)
-[[ -n "$engine" ]] || { echo "Needs podman or docker" >&2; exit 2; }
+[[ -n "$engine" ]] || {
+    echo "Needs podman or docker" >&2; exit 2
+}
 
 case "$file" in
     *.AppImage) kind=appimage ;;

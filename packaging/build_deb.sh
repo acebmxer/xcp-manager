@@ -9,7 +9,9 @@
 # the glibc it needs. Needs dpkg-dev and desktop-file-utils.
 set -euo pipefail
 
-[[ $# -eq 2 ]] || { echo "Usage: $0 <version> <output folder>" >&2; exit 2; }
+[[ $# -eq 2 ]] || {
+    echo "Usage: $0 <version> <output folder>" >&2; exit 2
+}
 version=$1
 mkdir -p "$2"
 out=$(cd "$2" && pwd)
@@ -29,16 +31,18 @@ install -Dpm644 README.md "$root/usr/share/doc/$name/README.md"
     cat LICENSE
     printf '\n----\n\nThe Inter font built into the program:\n\n'
     cat assets/fonts/LICENSE-Inter.txt
-} > "$root/usr/share/doc/$name/copyright"
+} >"$root/usr/share/doc/$name/copyright"
 chmod 644 "$root/usr/share/doc/$name/copyright"
 desktop-file-validate "$root/usr/share/applications/$name.desktop"
 
 # The libraries it is linked with, found by dpkg-shlibdeps (which wants a
 # debian/control to read).
 mkdir -p "$work/debian"
-printf 'Source: %s\n\nPackage: %s\nArchitecture: any\n' "$name" "$name" > "$work/debian/control"
+printf 'Source: %s\n\nPackage: %s\nArchitecture: any\n' "$name" "$name" >"$work/debian/control"
 linked=$(cd "$work" && dpkg-shlibdeps -O --ignore-missing-info "root/usr/bin/$name" | sed -n 's/^shlibs:Depends=//p')
-[[ -n "$linked" ]] || { echo "dpkg-shlibdeps found no libraries" >&2; exit 1; }
+[[ -n "$linked" ]] || {
+    echo "dpkg-shlibdeps found no libraries" >&2; exit 1
+}
 
 # Loaded while the program runs, so dpkg-shlibdeps cannot see them.
 loaded="libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-cursor0, libwayland-egl1,
@@ -46,7 +50,7 @@ loaded="libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-cursor
  libgl1-mesa-dri, mesa-vulkan-drivers, hicolor-icon-theme"
 
 mkdir -p "$root/DEBIAN"
-cat > "$root/DEBIAN/control" <<CONTROL
+cat >"$root/DEBIAN/control" <<CONTROL
 Package: $name
 Version: ${version/-/\~}
 Architecture: $arch

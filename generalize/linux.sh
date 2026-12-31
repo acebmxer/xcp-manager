@@ -33,9 +33,12 @@ DOCS="https://github.com/jpaferreira-git/simple-vm-manager/tree/main/generalize"
 
 # ASCII only: the Linux console's fonts (what a VM's console shows) lack most symbols
 done_() { printf '  + %s\n' "$*"; }
-none()  { printf '  . %s\n' "$*"; }
-fail()  { printf '  x %s\n' "$*"; FAILED=1; }
-warn()  { printf '  ! %s\n' "$*"; }
+none() { printf '  . %s\n' "$*"; }
+fail() {
+    printf '  x %s\n' "$*"
+    FAILED=1
+}
+warn() { printf '  ! %s\n' "$*"; }
 would() { printf '      would run: %s\n' "$*"; }
 
 # Runs a command; with --dry-run only shows it
@@ -159,8 +162,8 @@ taken() {
 # $3 the package
 kept_note() {
     local more=
-    (( $2 == 2 )) && more=" and 1 more file"
-    (( $2 > 2 )) && more=" and $(($2 - 1)) more files"
+    (($2 == 2)) && more=" and 1 more file"
+    (($2 > 2)) && more=" and $(($2 - 1)) more files"
     echo "      (kept this system's own $1$more, from $3)"
 }
 
@@ -199,9 +202,11 @@ agent_install() {
         done < <(taken "$p" "$family")
     done
     if [[ $family == deb ]]; then
-        if (( ${#skip[@]} )); then
+        if ((${#skip[@]})); then
             deb_without "${pkg[0]}" "$dir/agent.deb" "$dir/agent" "${skip[@]}" >"$dir/dpkg.log" 2>&1 \
-                || { tail -n 5 "$dir/dpkg.log" | sed 's/^/      /'; return 1; }
+                || {
+                    tail -n 5 "$dir/dpkg.log" | sed 's/^/      /'; return 1
+                }
             pkg=("$dir/agent.deb")
         fi
         agent_unit >/etc/systemd/system/xe-linux-distribution.service || return 1
@@ -221,7 +226,7 @@ agent_install() {
         rpm -U --quiet "${skip[@]/#/--excludepath=}" "${pkg[@]}" 2>&1 | sed 's/^/      /'
         [[ ${PIPESTATUS[0]} == 0 ]] || return 1
     fi
-    (( ${#skip[@]} )) && kept_note "${skip[0]}" "${#skip[@]}" "${owners[0]}"
+    ((${#skip[@]})) && kept_note "${skip[0]}" "${#skip[@]}" "${owners[0]}"
     # as XenServer's install.sh does: the VM says where it is on the network as soon as it's
     # moved to another server
     if [[ $(cat /proc/sys/net/ipv4/conf/all/arp_notify 2>/dev/null) == 0 && ! -e /etc/sysctl.d/10-enable-arp-notify.conf ]]; then
@@ -252,7 +257,9 @@ agent() {
     case $(uname -m) in
         x86_64) arch=x86_64 ;;
         i?86) arch=i386 ;;
-        *) warn "XenServer's agent is for Intel/AMD processors only: left out"; return ;;
+        *)
+            warn "XenServer's agent is for Intel/AMD processors only: left out"; return
+            ;;
     esac
     if command -v dpkg >/dev/null && command -v apt-get >/dev/null; then
         family=deb
@@ -276,7 +283,9 @@ agent() {
         would "install XenServer's agent $latest (now: ${have:-none}) from $url"
         return
     fi
-    tmp=$(mktemp -d) || { agent_fail "Couldn't make a folder for XenServer's agent: left as it is"; return; }
+    tmp=$(mktemp -d) || {
+        agent_fail "Couldn't make a folder for XenServer's agent: left as it is"; return
+    }
     if ! fetch "$url" "$tmp/agent.tar.gz"; then
         agent_fail "Couldn't download XenServer's agent ($url): left as it is"
     elif [[ $url == "$AGENT_KNOWN" ]] && command -v sha256sum >/dev/null \
@@ -401,8 +410,8 @@ network() {
     shopt -s nullglob
     # (client leases only: /var/lib/dhcp/dhcpd.leases is a DHCP server's, if this VM is one)
     local leases=(/var/lib/dhcp/dhclient* /var/lib/dhclient/*.lease*
-                  /var/lib/NetworkManager/*.lease /var/lib/NetworkManager/dhclient-*
-                  /var/lib/wicked/lease-*)
+        /var/lib/NetworkManager/*.lease /var/lib/NetworkManager/dhclient-*
+        /var/lib/wicked/lease-*)
     if ((${#leases[@]})); then
         if run rm -f "${leases[@]}"; then
             done_ "DHCP leases removed (${#leases[@]})"
@@ -452,7 +461,9 @@ main() {
             --no-poweroff) POWEROFF= ;;
             --no-agent) AGENT= ;;
             --agent-only) ONLY_AGENT=1 ;;
-            *) printf 'Unknown option: %s (there are --dry-run, --no-poweroff, --no-agent and --agent-only)\n' "$a"; return 2 ;;
+            *)
+                printf 'Unknown option: %s (there are --dry-run, --no-poweroff, --no-agent and --agent-only)\n' "$a"; return 2
+                ;;
         esac
     done
     if [[ -z $DRY && $EUID -ne 0 ]]; then
