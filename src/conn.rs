@@ -383,6 +383,11 @@ fn last_line(answer: &str) -> String {
 }
 
 /// Why a server's updates couldn't be installed, in words.
+/// The install ended without yum's exit code: the connection stopped.
+fn lost_install() -> ApiError {
+    ApiError { code: "SSH_LOST".into(), details: vec!["The SSH connection stopped before yum was done. It may still be installing on the server: look at it (yum, on the server) before anything else is done to it.".into()] }
+}
+
 pub fn install_error(e: &ApiError) -> String {
     match e.code.as_str() {
         "XENAPI_MISSING_PLUGIN" => "It has no update plugin, so its updates can't be installed from here.".into(),
@@ -655,6 +660,20 @@ pub trait Connection: Send + Sync {
     /// Installs everything an XCP-ng server has waiting, through its updater plugin (`update`, which
     /// is `yum update` there). It doesn't restart it. What it printed last, in a line (maybe none).
     fn install_host_packages(&self, host_ref: &str) -> Result<String, ApiError>;
+    /// The beta (test) updates an XCP-ng server is offered, marked as beta (see beta.rs): read by
+    /// running `yum` on it over SSH as root.
+    fn beta_packages(&self, host_ref: &str) -> Result<Vec<PackageUpdate>, ApiError>;
+    /// Whether a server can be given beta updates: SSH answers, the password is right and it is
+    /// root that logs in. Why not, in words.
+    fn check_beta_access(&self, host_ref: &str) -> Result<(), String>;
+    /// Installs everything a server has waiting, the beta updates too, by running `yum` on it over
+    /// SSH as root, in place of its updater plugin. It doesn't restart it. An error with the code
+    /// `SSH_LOST` means the connection stopped before yum was known to be done: it may still be
+    /// running. What it printed last (maybe none).
+    fn install_host_beta(&self, host_ref: &str) -> Result<String, ApiError>;
+    /// Empties the DVD drives of a VM that have an ISO in them (nothing else is touched); how
+    /// many were emptied.
+    fn eject_dvds(&self, vm_ref: &str) -> Result<usize, ApiError>;
     /// Whether a server is marked as in maintenance mode (see `enter_maintenance`).
     fn host_in_maintenance(&self, host_ref: &str) -> Result<bool, ApiError>;
     /// Fetches the latest updates from the pool's update channel (pool.sync_updates): the hash to
@@ -1173,6 +1192,18 @@ type FakeServer = dyn Fn(&str, &[Value]) -> Result<Value, ApiError> + Send + Syn
 const SILENT_LOOKS: u32 = 2;
 
 impl RealConnection {
+    /// Runs a command on a server over SSH as root, with the login's password (never in the
+    /// command or in what's logged). What it printed.
+    fn beta_ssh(&self, host: &str, what: &str, command: &str, limit: Duration) -> Result<String, ApiError> {
+        if self.user != "root" {
+            return Err(ApiError::other(format!("Beta updates go through SSH as root, and you're logged in as {}.", self.user)));
+        }
+        let address = val_str(&self.call("host.get_address", vec![json!(host)], 30_000)?);
+        let password = self.password.lock().unwrap().clone();
+        said("ssh", &[json!(format!("root@{}", address)), json!(what)]);
+        crate::ssh::run_for(&address, "root", &password, command, SSH_KNOWN, &|| false, limit).map_err(ApiError::other)
+    }
+
     /// Gives a VM a server's whole disk (its VDI): a drive on it, plugged in now if the VM runs.
     fn give_whole(&self, vm: &str, vdi: &str) -> Result<(), ApiError> {
         let t = 60_000;
@@ -3906,6 +3937,53 @@ impl Connection for RealConnection {
         r
     }
 
+    fn beta_packages(&self, host: &str) -> Result<Vec<PackageUpdate>, ApiError> {
+        let began = Instant::now();
+        let r = self.beta_ssh(host, "reading the beta updates", &crate::beta::check_command(), Duration::from_secs(900)).and_then(|out| match crate::beta::exit_code(&out) {
+            Some(0) | Some(100) => Ok(crate::beta::parse_check(&out)),
+            Some(n) => Err(ApiError::other(format!("yum couldn't read the beta updates (exit code {}): {}", n, crate::beta::last_line(&out)))),
+            None => Err(ApiError::other("SSH gave no answer for the beta updates.")),
+        });
+        answered(&r.as_ref().map(|p| json!(format!("{} beta packages", p.len()))).map_err(|e| e.clone()), began.elapsed());
+        r
+    }
+
+    fn check_beta_access(&self, host: &str) -> Result<(), String> {
+        let out = self.beta_ssh(host, "checking it can log in as root", &crate::beta::who_command(), Duration::from_secs(60)).map_err(|e| e.message())?;
+        match (crate::beta::exit_code(&out), crate::beta::output(&out).trim()) {
+            (Some(0), "0") => Ok(()),
+            (Some(0), _) => Err("SSH logged in, but not as root: beta updates are installed as root.".into()),
+            _ => Err("SSH answered, but not with what was asked for.".into()),
+        }
+    }
+
+    fn install_host_beta(&self, host: &str) -> Result<String, ApiError> {
+        let began = Instant::now();
+        // (yum downloads and installs them: it can take many minutes)
+        let r = match self.beta_ssh(host, "installing the updates, beta ones included", &crate::beta::install_command(), Duration::from_secs(7200)) {
+            Ok(out) => match crate::beta::exit_code(&out) {
+                Some(0) => Ok(crate::beta::last_line(&out)),
+                Some(n) => Err(ApiError::other(format!("yum failed (exit code {}): {}", n, crate::beta::last_line(&out)))),
+                None => Err(lost_install()),
+            },
+            Err(e) => Err(ApiError { code: "SSH_LOST".into(), details: vec![format!("The SSH connection ended before yum was done ({}). It may still be installing on the server: look at it (yum, on the server) before anything else is done to it.", e.message())] }),
+        };
+        answered(&r.as_ref().map(|t| json!(t)).map_err(|e| e.clone()), began.elapsed());
+        r
+    }
+
+    fn eject_dvds(&self, vm: &str) -> Result<usize, ApiError> {
+        let t = 60_000;
+        let mut n = 0;
+        for vbd in self.call("VM.get_VBDs", vec![json!(vm)], t)?.as_array().cloned().unwrap_or_default() {
+            if val_str(&self.call("VBD.get_type", vec![vbd.clone()], t)?) == "CD" && !self.call("VBD.get_empty", vec![vbd.clone()], t)?.as_bool().unwrap_or(true) {
+                self.call("VBD.eject", vec![vbd], 120_000)?;
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
     fn host_in_maintenance(&self, host: &str) -> Result<bool, ApiError> {
         let other = self.call("host.get_other_config", vec![json!(host)], 30_000)?;
         Ok(s(&other, MAINT).eq_ignore_ascii_case("true"))
@@ -5449,6 +5527,13 @@ pub struct DemoConnection {
     installed: Mutex<Vec<String>>,
     /// The servers whose package install fails (for the checks).
     pub fail_install: Mutex<Vec<String>>,
+    /// The VMs whose DVD drive can't be emptied (for the checks).
+    pub fail_eject: Mutex<Vec<String>>,
+    /// Servers whose SSH doesn't work (demo and tests), and whose connection drops during an install.
+    pub fail_ssh: Mutex<Vec<String>>,
+    pub lose_ssh: Mutex<Vec<String>>,
+    /// Servers that had their updates installed through SSH, beta ones included.
+    pub beta_installed: Mutex<Vec<String>>,
 }
 
 /// What was run on the demo's pretend server consoles: (the console's VM, the line), so a server
@@ -5757,7 +5842,12 @@ impl DemoConnection {
                 disks: vec![
                     // on thin storage about a third of it written; on LVM not known
                     VmDisk { name: format!("{} disk 0", name), device: "0".into(), vbd: format!("{}-vbd-0", r), vdi: format!("{}-vdi-0", r), sr: srr.to_string(), sr_name, kind: "Disk".into(), size: disk * GB, used: if thin { disk * GB * 7 / 20 } else { 0 }, ..Default::default() },
-                    VmDisk { name: "(empty)".into(), device: "3".into(), vbd: format!("{}-vbd-3", r), kind: "DVD drive".into(), ..Default::default() },
+                    // the VMs named in SVM_DEMO_MOUNTED have an ISO in their drive
+                    if listed("SVM_DEMO_MOUNTED", r) {
+                        VmDisk { name: "debian-12.5-netinst.iso".into(), device: "3".into(), vbd: format!("{}-vbd-3", r), vdi: "sr-iso-vdi-2".into(), kind: "DVD drive".into(), ..Default::default() }
+                    } else {
+                        VmDisk { name: "(empty)".into(), device: "3".into(), vbd: format!("{}-vbd-3", r), kind: "DVD drive".into(), ..Default::default() }
+                    },
                 ],
                 nics: vec![VmNic { device: "0".into(), vif: format!("{}-vif-0", r), net: "net-0".into(), mac: format!("aa:16:3e:{:02x}:10:{:02x}", i + 1, 0x20 + i), network: "Pool-wide network 0".into(), ip: ip.to_string() }],
                 ..Default::default()
@@ -5944,7 +6034,7 @@ impl DemoConnection {
         let advice = if helped { demo_advice(&d, 0, "") } else { String::new() };
         let version = if std::env::var("SVM_DEMO_HELPER_OLD").is_ok() { "2.2.0".to_string() } else { crate::helper::LATEST.to_string() };
         let helper = DemoHelper { vm: helped, version, settings: helper_settings, advice, test: None, notes: String::new(), checking: None };
-        DemoConnection { data: Mutex::new(d), helper: Mutex::new(helper), updates: Mutex::new(found), alerts: Mutex::new(alerts), upgrade_ready: Mutex::new(vec![]), late: Mutex::new(vec![]), installed: Mutex::new(vec![]), fail_install: Mutex::new(vec![]) }
+        DemoConnection { data: Mutex::new(d), helper: Mutex::new(helper), updates: Mutex::new(found), alerts: Mutex::new(alerts), upgrade_ready: Mutex::new(vec![]), late: Mutex::new(vec![]), installed: Mutex::new(vec![]), fail_install: Mutex::new(vec![]), fail_eject: Mutex::new(vec![]), fail_ssh: Mutex::new(vec![]), lose_ssh: Mutex::new(vec![]), beta_installed: Mutex::new(vec![]) }
     }
 
     /// New VM from one of the user's templates: the calls a real server gets, with made-up answers.
@@ -7548,6 +7638,7 @@ impl Connection for DemoConnection {
                     changed: Some(1_767_000_000 + day * 86_400),
                     changed_by: "XCP-ng maintainers".into(),
                     changed_what: what.into(),
+                    beta: false,
                 };
                 let all = vec![
                     pk("kernel", "4.19.19", "8.0.46.1.xcpng8.3", "The Linux kernel", 38.4, 2, "- Security fix for a network driver"),
@@ -7571,6 +7662,56 @@ impl Connection for DemoConnection {
         }
         self.installed.lock().unwrap().push(host.to_string());
         Ok("Complete!".into())
+    }
+
+    fn beta_packages(&self, host: &str) -> Result<Vec<PackageUpdate>, ApiError> {
+        said("ssh", &[json!(format!("root@{}", host)), json!("reading the beta updates")]);
+        std::thread::sleep(Duration::from_millis(500));
+        if self.fail_ssh.lock().unwrap().iter().any(|h| h == host) {
+            return Err(ApiError::other("SSH is turned off on it."));
+        }
+        if self.installed.lock().unwrap().iter().any(|h| h == host) {
+            return Ok(vec![]);
+        }
+        let b = |name: &str, version: &str, release: &str, repo: &str| PackageUpdate { name: name.into(), version: version.into(), release: release.into(), summary: format!("From the {} repository", repo), beta: true, ..Default::default() };
+        Ok(vec![b("xapi-core", "24.19.2", "2.3.xcpng8.3", "testing"), b("xen-hypervisor", "4.17.5", "15.xcpng8.3", "candidates")])
+    }
+
+    fn check_beta_access(&self, host: &str) -> Result<(), String> {
+        said("ssh", &[json!(format!("root@{}", host)), json!("checking it can log in as root")]);
+        if self.fail_ssh.lock().unwrap().iter().any(|h| h == host) {
+            return Err("SSH is turned off on it.".into());
+        }
+        Ok(())
+    }
+
+    fn install_host_beta(&self, host: &str) -> Result<String, ApiError> {
+        said("ssh", &[json!(format!("root@{}", host)), json!("installing the updates, beta ones included")]);
+        std::thread::sleep(Duration::from_millis(1500));
+        if self.lose_ssh.lock().unwrap().iter().any(|h| h == host) {
+            return Err(lost_install());
+        }
+        if self.fail_install.lock().unwrap().iter().any(|h| h == host) {
+            return Err(ApiError::other("yum failed (exit code 1): Error: Transaction check error"));
+        }
+        self.installed.lock().unwrap().push(host.to_string());
+        self.beta_installed.lock().unwrap().push(host.to_string());
+        Ok("Complete!".into())
+    }
+
+    fn eject_dvds(&self, vm: &str) -> Result<usize, ApiError> {
+        if self.fail_eject.lock().unwrap().iter().any(|v| v == vm) {
+            return Err(ApiError { code: "VBD_NOT_REMOVABLE_MEDIA".into(), details: vec![vm.into()] });
+        }
+        let drives: Vec<String> = {
+            let d = self.data.lock().unwrap();
+            let v = d.vm(vm).ok_or_else(|| ApiError { code: "HANDLE_INVALID".into(), details: vec!["VM".into(), vm.into()] })?;
+            v.disks.iter().filter(|k| k.kind == "DVD drive" && !k.vdi.is_empty()).map(|k| k.vbd.clone()).collect()
+        };
+        for vbd in &drives {
+            self.edit_vm(vm, &VmChange::Dvd { vbd: vbd.clone(), iso: None })?;
+        }
+        Ok(drives.len())
     }
 
     fn host_in_maintenance(&self, host: &str) -> Result<bool, ApiError> {

@@ -30,6 +30,32 @@ All notable changes to xcp-manager are listed here. The format follows
   anything if a VM can't move, if high availability is on, or if the server is already in
   maintenance mode. The pool's coordinator always goes first: the other servers' Update buttons stay off, and say
   why, until it has been read, is on, has no updates waiting and no restart pending; a failed install puts the server back as it was. It is off while View only is on.
+- A rolling pool update for XCP-ng: one button in the Updates window updates the whole pool, the
+  coordinator first, then each other server with updates waiting (or a restart owed), one at a
+  time, each as its own Update button does it. Everything is checked before the first server is
+  touched (high availability, maintenance mode, VMs that can't move). It stops at the first
+  failure, leaves the servers after it alone and says which are done and which aren't. The window
+  lists the running VMs that have an ISO mounted, and a tick, on by default and can be unticked, ejects them right
+  before the first server goes into maintenance mode (one that can't be ejected stops it before any
+  server is touched); with it off, a VM that can't move says if an ISO is the likely cause. It is off
+  while View only is on.
+- Mounted ISOs, on the ISO Library page, above the files: every VM with an ISO in its DVD drive, on
+  or off (templates and snapshots aren't listed), with the server it runs on, or Off, and the
+  ISO. Each line has an Eject button for that VM; Eject all asks once first, says how many VMs, and
+  warns that a VM still installing from its ISO loses it. If some can't be ejected the others
+  still are, and a message names the ones that failed and why. Both are off while View only is on,
+  which still shows the list. The rolling pool update's tick uses the same list.
+- Beta updates for XCP-ng, for test systems and home labs: an Include beta updates tick in the
+  Updates window, off every time it opens. Ticking it asks you to accept a warning first (never on
+  a production system; no easy way back). With it on, the lists also show what XCP-ng's testing and
+  candidates repositories offer, marked BETA, and the Update buttons and Update the pool install
+  through SSH as root with yum (those two repositories turned on for that one command, the
+  server's own files untouched) in place of the updater plugin; maintenance mode, the coordinator
+  first, the restart, the VMs coming back and stopping at the first failure are the same. SSH
+  that is off, a wrong password or a login that isn't root is said before any server goes into
+  maintenance mode. A connection that drops during the install is not taken for a finished one:
+  nothing is restarted or put back, and it says what's left to do. It needs ssh on this computer
+  (on Windows, the OpenSSH Client feature) and is off while View only is on.
 - View only: nothing that changes a server or a VM is sent, and consoles take no
   keys or clicks. It is on until turned off in Settings.
 - A Linux AppImage, packages for Fedora (`.rpm`), Debian and Ubuntu (`.deb`) and Arch

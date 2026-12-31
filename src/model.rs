@@ -1271,6 +1271,8 @@ pub struct PackageUpdate {
     pub changed: Option<i64>,
     pub changed_by: String,
     pub changed_what: String,
+    /// It comes from a beta (test) source, which only an SSH read finds.
+    pub beta: bool,
 }
 
 impl PackageUpdate {
@@ -1340,6 +1342,7 @@ pub fn parse_package_updates(text: &str) -> Result<Vec<PackageUpdate>, String> {
             changed: log.and_then(|c| num(c.get("date"))).filter(|t| *t > 0),
             changed_by: log.map(|c| st(c, "author")).unwrap_or_default(),
             changed_what: log.map(|c| st(c, "description")).unwrap_or_default(),
+            beta: false,
         });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));

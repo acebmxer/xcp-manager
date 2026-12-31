@@ -241,6 +241,8 @@ enum Msg {
     /// Whether a storage answered, for the New VM dialog.
     SrChecked { sid: u32, sr: String, host: Option<String>, result: Result<(), ApiError> },
     /// Deleting an ISO file ended.
+    /// Ejecting the ISOs of VMs of one pool is over: the VMs (rref), how many were done, the failures (name, why).
+    IsosEjected { sid: u32, vms: Vec<String>, done: usize, failed: Vec<(String, String)> },
     IsoDeleted { sid: u32, sr: String, vdi: String, name: String, result: Result<(), ApiError> },
     /// Shutting a server down ended.
     HostShutdown { sid: u32, host: String, name: String, reboot: bool, log: usize, result: Result<(), ApiError> },
@@ -579,6 +581,8 @@ enum Dialog {
     AddServer { server: String, user: String, password: String, error: String, remember: bool },
     Confirm { action: usize, sid: u32, vm: String, title: String, text: String },
     Message { title: String, text: String },
+    /// Eject all the ISOs: the VMs (server, VM, name) and what to say first.
+    ConfirmEjectIsos { vms: Vec<(u32, String, String)>, text: String },
     /// A server showed another certificate than the one it had (pins.rs): its address, the
     /// certificate pinned and the one shown (SHA-256s). Trust the new one, or not.
     CertChanged { host: String, old: String, new: String },
@@ -772,6 +776,10 @@ enum Intent {
     NewVm(Option<u32>, Option<String>),
     /// Ask before deleting an ISO file: server, library, disc.
     AskDeleteIso(u32, String, String),
+    /// Eject the ISOs of these VMs now (server, VM, its name).
+    EjectIsos(Vec<(u32, String, String)>),
+    /// Ask before ejecting the ISOs of all these VMs.
+    AskEjectIsos(Vec<(u32, String, String)>),
     /// Ask before deleting a VM: server, VM.
     AskDeleteVm(u32, String),
     /// Open the Take Snapshot dialog: server, VM.
@@ -993,6 +1001,8 @@ pub struct App {
     sched_asking: Option<String>,
     /// ISO files being deleted, by disc.
     iso_deleting: HashSet<String>,
+    /// VMs whose ISO is being ejected now.
+    iso_ejecting: HashSet<String>,
     /// VMs being deleted right now.
     vm_deleting: HashSet<String>,
     /// VMs being made (New VM, Instant VM), by pool and name, till they're made and, when asked,
@@ -1026,6 +1036,9 @@ pub struct App {
     /// An XCP-ng pool's servers' packages with updates, as last read (when the Updates window is
     /// open), and those being read.
     xcp_updates: HashMap<u32, (Instant, Vec<HostPackages>)>,
+    /// The pools whose Updates window includes the beta updates (accepted in its warning; off
+    /// again when it closes).
+    xcp_beta: HashSet<u32>,
     xcp_updates_busy: HashMap<u32, Instant>,
     pool_syncing: HashSet<u32>,
     pool_sync_error: HashMap<u32, String>,
@@ -1178,6 +1191,7 @@ impl App {
             sched_asking: None,
             snap_deleting: HashSet::new(),
             iso_deleting: HashSet::new(),
+            iso_ejecting: HashSet::new(),
             vm_deleting: HashSet::new(),
             making: HashMap::new(),
             move_queue: HashMap::new(),
@@ -1191,6 +1205,7 @@ impl App {
             pool_updates: HashMap::new(),
             pool_updates_busy: HashMap::new(),
             xcp_updates: HashMap::new(),
+            xcp_beta: HashSet::new(),
             xcp_updates_busy: HashMap::new(),
             pool_syncing: HashSet::new(),
             pool_sync_error: HashMap::new(),
@@ -1250,7 +1265,7 @@ impl App {
                 "sr-unmounted" | "sr-auto-repair" => std::env::set_var("SVM_DEMO_UNMOUNTED", "sr-iso"),
                 "host-down" => std::env::set_var("SVM_DEMO_HOST_DOWN", "host-b"),
                 // an XCP-ng pool: its servers' updates listed (SVM_DEMO_XCP picks how the second stands)
-                "pool-updates-xcp" => {
+                "pool-updates-xcp" | "pool-updates-beta" => {
                     if std::env::var_os("SVM_DEMO_XCP").is_none() {
                         std::env::set_var("SVM_DEMO_XCP", "some");
                     }
@@ -1965,7 +1980,10 @@ impl App {
     /// (through the server's own updater plugin; nothing is installed), once, and again when it's
     /// older than the pools' own reads or when asked.
     fn poll_xcp_updates(&mut self, ctx: &egui::Context) {
-        let Dialog::PoolUpdate(d) = &self.dialog else { return };
+        let Dialog::PoolUpdate(d) = &self.dialog else {
+            self.xcp_beta.clear();
+            return;
+        };
         let sid = d.sid;
         // (not while a server updates: its plugin is busy then, and answers so)
         if self.pool_runs.get(&sid).map_or(false, |r| r.ended().is_none()) {
@@ -1980,6 +1998,7 @@ impl App {
         hs.sort_by_key(|h| (!h.is_master, h.name.to_lowercase()));
         let hosts: Vec<(String, bool)> = hs.iter().map(|h| (h.rref.clone(), h.is_up())).collect();
         let conn = s.conn.clone();
+        let beta = self.xcp_beta.contains(&sid);
         self.xcp_updates_busy.insert(sid, Instant::now());
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
@@ -1991,7 +2010,17 @@ impl App {
                         let conn = &conn;
                         sc.spawn(move || HostPackages {
                             host: r.clone(),
-                            result: if *up { conn.host_packages(r).map_err(|e| crate::conn::packages_error(&e)) } else { Err("It's off.".into()) },
+                            result: if *up {
+                                conn.host_packages(r).map_err(|e| crate::conn::packages_error(&e)).and_then(|normal| {
+                                    if !beta {
+                                        return Ok(normal);
+                                    }
+                                    // (the beta ones are only seen over SSH)
+                                    conn.beta_packages(r).map(|b| crate::beta::merge(normal, b)).map_err(|e| format!("The beta updates couldn't be read: {}", e.message()))
+                                })
+                            } else {
+                                Err("It's off.".into())
+                            },
                         })
                     })
                     .collect();
@@ -2052,7 +2081,9 @@ impl App {
             xcp,
             status: if xcp { Some(self.xcp_status(sid)) } else { self.pool_update_status(sid) },
             xcp_found: self.xcp_updates.get(&sid).map(|(_, f)| f.clone()),
+            beta: self.xcp_beta.contains(&sid),
             in_maintenance: d.map(|d| d.hosts.iter().filter(|h| h.maintenance).map(|h| h.rref.clone()).collect()).unwrap_or_default(),
+            isos: d.map(|d| crate::isolib::mounted_isos(d, true).into_iter().map(|x| crate::pool_update::IsoVm { vm: x.vm, name: x.name, iso: x.iso }).collect()).unwrap_or_default(),
             xcp_reading: self.xcp_updates_busy.get(&sid).map(|t| t.elapsed()),
             found: self.pool_updates.get(&sid).map(|(_, r)| r.clone()),
             never_checked: d.map_or(false, |d| d.last_update_sync.is_none()),
@@ -2274,7 +2305,7 @@ impl App {
             return;
         }
         let Some(conn) = self.server(sid).map(|s| s.conn.clone()) else { return };
-        let plan = crate::pool_update::HostPlan { rref: host.to_string(), name: name.clone(), updates, vm_names: view.vm_names.clone() };
+        let plan = crate::pool_update::HostPlan { rref: host.to_string(), name: name.clone(), updates, vm_names: view.vm_names.clone(), beta: view.beta };
         let log = self.add_log(sid, &name, None, &name, &format!("Updating {}", name), "In progress");
         self.if_closed(log, "It stops after the step under way: the server may be left in maintenance mode, with its VMs on the other servers (Exit Maintenance Mode, on its page, brings them back).".into());
         let prog = self.progress(log);
@@ -2288,6 +2319,32 @@ impl App {
                 let _ = say.send(Msg::UpdateRestarting { host: host.to_string(), back });
             };
             let result = crate::pool_update::run_host(conn.as_ref(), &plan, &run, &restarting);
+            let _ = tx.send(Msg::PoolUpdated { sid, log, result });
+            ctx.request_repaint();
+        });
+    }
+
+    /// Updates every XCP-ng server of a pool in the background, one after the other, the
+    /// coordinator first: its steps in the Updates dialog, the calls in Activities.
+    fn update_xcp_pool(&mut self, sid: u32, eject: bool, ctx: &egui::Context) {
+        if crate::conn::view_only() || self.pool_runs.get(&sid).map_or(false, |r| r.ended().is_none()) {
+            return;
+        }
+        let Ok(plan) = self.pool_view(sid).xcp_pool_plan(eject) else { return };
+        let Some((conn, server)) = self.server(sid).map(|s| (s.conn.clone(), s.name())) else { return };
+        let log = self.add_log(sid, &server, None, &server, &format!("Updating {} (rolling)", server), "In progress");
+        self.if_closed(log, "It stops after the step under way: the servers after it aren't updated, and the one under way may be left in maintenance mode with its VMs on the other servers (Exit Maintenance Mode, on its page, brings them back).".into());
+        let prog = self.progress(log);
+        let run = Arc::new(UpdateRun::new(prog.trace.clone()));
+        self.pool_runs.insert(sid, run.clone());
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            crate::conn::watch(&prog);
+            let say = tx.clone();
+            let restarting = move |host: &str, back: bool| {
+                let _ = say.send(Msg::UpdateRestarting { host: host.to_string(), back });
+            };
+            let result = crate::pool_update::run_pool(conn.as_ref(), &plan, &run, &restarting);
             let _ = tx.send(Msg::PoolUpdated { sid, log, result });
             ctx.request_repaint();
         });
@@ -2862,6 +2919,36 @@ impl App {
             let _ = tx.send(Msg::SnapDescribed { sid, vm, snap, name, text, result });
             ctx.request_repaint();
         });
+    }
+
+    /// Ejects the ISOs of these VMs in the background, a thread for each pool; the ones that
+    /// can't be are named when it's over.
+    fn eject_isos(&mut self, vms: Vec<(u32, String, String)>, ctx: &egui::Context) {
+        if crate::conn::view_only() {
+            return;
+        }
+        let mut sids: Vec<u32> = vms.iter().map(|x| x.0).collect();
+        sids.dedup();
+        sids.sort();
+        sids.dedup();
+        for sid in sids {
+            let Some(s) = self.server(sid) else { continue };
+            let (conn, tx, ctx, server) = (s.conn.clone(), self.tx.clone(), ctx.clone(), s.name());
+            let mine: Vec<(String, String)> = vms.iter().filter(|x| x.0 == sid && !self.iso_ejecting.contains(&x.1)).map(|x| (x.1.clone(), x.2.clone())).collect();
+            if mine.is_empty() {
+                continue;
+            }
+            self.iso_ejecting.extend(mine.iter().map(|x| x.0.clone()));
+            let text = if let [(_, name)] = mine.as_slice() { format!("Ejecting the ISO from '{}'", name) } else { format!("Ejecting the ISOs from {} VMs", mine.len()) };
+            let key = format!("isoeject:{}", sid);
+            let prog = self.job(key, sid, &server, None, &server, &text);
+            std::thread::spawn(move || {
+                crate::conn::watch(&prog);
+                let (done, failed) = crate::isolib::eject_isos(&*conn, &mine, true);
+                let _ = tx.send(Msg::IsosEjected { sid, vms: mine.into_iter().map(|x| x.0).collect(), done, failed });
+                ctx.request_repaint();
+            });
+        }
     }
 
     /// Deletes an ISO file in the background.
@@ -3856,6 +3943,25 @@ impl App {
                         s.next_refresh = Instant::now();
                     }
                 }
+                Msg::IsosEjected { sid, vms, done, failed } => {
+                    for v in &vms {
+                        self.iso_ejecting.remove(v);
+                    }
+                    let server = self.server(sid).map(|s| s.name()).unwrap_or_default();
+                    let key = format!("isoeject:{}", sid);
+                    let ok = format!("Ejected the ISO{} of {} VM{}", if done == 1 { "" } else { "s" }, done, if done == 1 { "" } else { "s" });
+                    if failed.is_empty() {
+                        self.job_done(&key, sid, &server, None, &server, &ok, "Done");
+                    } else {
+                        let list = failed.iter().map(|(n, w)| format!("{}: {}", n, w)).collect::<Vec<_>>().join("\n");
+                        self.job_done(&key, sid, &server, None, &server, &format!("{}; couldn't eject {} ({})", ok, failed.len(), failed.iter().map(|x| x.0.as_str()).collect::<Vec<_>>().join(", ")), "Failed");
+                        let lead = if done > 0 { format!("{} ejected; the rest couldn't be:", done) } else { "Couldn't eject:".to_string() };
+                        self.dialog = Dialog::Message { title: "Eject ISOs".into(), text: format!("{}\n\n{}", lead, list) };
+                    }
+                    if let Some(s) = self.server_mut(sid) {
+                        s.next_refresh = Instant::now();
+                    }
+                }
                 Msg::IsoDeleted { sid, sr, vdi, name, result } => {
                     self.iso_deleting.remove(&vdi);
                     let server = self.server(sid).map(|s| s.name()).unwrap_or_default();
@@ -4622,7 +4728,7 @@ impl App {
                     if shot && is_demo {
                         match self.shot_show.as_str() {
                             "home" | "iso-library" | "vm-storage" | "new-storage" | "new-storage-inside" | "new-storage-error" => self.select("root".into()),
-                            "storage" | "pool" | "pool-details" | "pool-updates" | "pool-updates-xcp" | "pool-updating" | "pool-update-stopped" | "pool-update-schedule" | "pool-update-scheduled" | "pool-update-missed" | "pool-upgrade" | "pool-upgrade-checked" | "pool-upgrade-blocked" | "pool-upgrading" | "pool-upgrade-by-hand" | "status-report" | "root-password" | "pool-actions" | "helper" => self.select(format!("srv:{}", id)),
+                            "storage" | "pool" | "pool-details" | "pool-updates" | "pool-updates-xcp" | "pool-updates-beta" | "pool-updating" | "pool-update-stopped" | "pool-update-schedule" | "pool-update-scheduled" | "pool-update-missed" | "pool-upgrade" | "pool-upgrade-checked" | "pool-upgrade-blocked" | "pool-upgrading" | "pool-upgrade-by-hand" | "status-report" | "root-password" | "pool-actions" | "helper" => self.select(format!("srv:{}", id)),
                             "isos" | "iso-disconnect" | "iso-delete" | "iso-describe" | "iso-upload" | "iso-upload-choose" | "iso-upload-web" | "iso-upload-done" | "sr-unmounted" | "sr-detached" | "sr-auto-repair" | "sr-repair-failed" => self.select(format!("sr:{}:sr-iso", id)),
                             "search" | "logs" => self.select("root".into()),
                             "host-down" => self.select(format!("host:{}:host-b", id)),
@@ -5072,6 +5178,12 @@ impl App {
                     if let Some(d) = sid.and_then(|id| self.server(id)).and_then(|s| s.data.as_ref()) {
                         self.dialog = Dialog::NewVm(Box::new(NewVmDialog::new(sid.unwrap_or_default(), d, iso.as_deref())));
                     }
+                }
+                Intent::EjectIsos(vms) => self.eject_isos(vms, ctx),
+                Intent::AskEjectIsos(vms) => {
+                    let n = vms.len();
+                    let text = format!("Eject the ISO from {} VM{}?\n\nA VM that is still installing from its ISO loses it, and the install stops. The ISO files themselves aren't touched.", n, if n == 1 { "" } else { "s" });
+                    self.dialog = Dialog::ConfirmEjectIsos { vms, text };
                 }
                 Intent::AskDeleteIso(sid, sr, vdi) => {
                     let found = self.server(sid).and_then(|s| s.data.as_ref()).and_then(|d| d.sr(&sr)).and_then(|x| x.files.iter().find(|f| f.vdi == vdi).map(|f| (x, f)));
@@ -8181,6 +8293,7 @@ impl App {
             ui.label(egui::RichText::new("No ISO library yet").color(pal.ink_soft));
             let text = "An ISO library is a shared folder with installation discs (.iso files), on a NAS or a Windows computer: your servers mount it to install new VMs from. Add one with New ISO Library.";
             ui.add(egui::Label::new(egui::RichText::new(text).size(12.0).color(pal.ink_faint)).wrap());
+            self.mounted_isos_section(ui, out);
             return;
         }
         let count: usize = libs.iter().map(|l| l.2.files.len()).sum();
@@ -8214,7 +8327,46 @@ impl App {
             })
             .collect();
         rows.sort_by_key(|r| r.file.name.to_lowercase());
+        self.mounted_isos_section(ui, out);
         self.iso_table(ui, "all-isos", rows, out);
+    }
+
+    /// The ISO Library page's Mounted ISOs: every VM, on or off, with an ISO in its DVD drive, an
+    /// Eject for each and one for all (which asks first). Nothing when none has one.
+    fn mounted_isos_section(&mut self, ui: &mut Ui, out: &mut Vec<Intent>) {
+        let pal = self.pal;
+        let several = self.servers.iter().filter(|s| s.data.is_some()).count() > 1;
+        let all: Vec<(u32, String, crate::isolib::MountedIso)> = self.servers.iter().filter_map(|s| s.data.as_ref().map(|d| (s.id, s.name(), d))).flat_map(|(sid, pool, d)| crate::isolib::mounted_isos(d, false).into_iter().map(move |x| (sid, pool.clone(), x))).collect();
+        if all.is_empty() {
+            return;
+        }
+        let view_only = crate::conn::view_only();
+        let tip = if view_only { "View only is on: nothing is changed on a server" } else { "" };
+        ui.add_space(16.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(format!("Mounted ISOs  ·  {} VM{}", all.len(), if all.len() == 1 { "" } else { "s" })).strong().color(pal.ink));
+            let free: Vec<_> = all.iter().filter(|x| !self.iso_ejecting.contains(&x.2.vm)).map(|x| (x.0, x.2.vm.clone(), x.2.name.clone())).collect();
+            if flat_button(ui, "close", "Eject all", Some(pal.accent), !view_only && !free.is_empty(), false, &pal).on_hover_text("Empty the DVD drive of every VM in this list").on_disabled_hover_text(tip).clicked() {
+                out.push(Intent::AskEjectIsos(free));
+            }
+        });
+        ui.label(egui::RichText::new("VMs with an ISO in their DVD drive. A VM with one can fail to move to another server.").size(12.0).color(pal.ink_faint));
+        ui.add_space(4.0);
+        egui::Grid::new("mounted-isos").num_columns(4).spacing([16.0, 4.0]).show(ui, |ui| {
+            for (sid, pool, x) in &all {
+                let busy = self.iso_ejecting.contains(&x.vm);
+                if flat_button(ui, "close", if busy { "Ejecting…" } else { "Eject" }, None, !view_only && !busy, false, &pal).on_hover_text(format!("Empty {}'s DVD drive", x.name)).on_disabled_hover_text(tip).clicked() {
+                    out.push(Intent::EjectIsos(vec![(*sid, x.vm.clone(), x.name.clone())]));
+                }
+                let place = if !x.on { "Off".to_string() } else if x.host.is_empty() { "On".to_string() } else { x.host.clone() };
+                let place = if several { format!("{}  ·  {}", place, pool) } else { place };
+                ui.label(egui::RichText::new(&x.name).color(pal.ink));
+                ui.label(egui::RichText::new(place).size(12.5).color(pal.ink_soft));
+                ui.label(egui::RichText::new(&x.iso).size(12.5).color(pal.ink_soft));
+                ui.end_row();
+            }
+        });
+        ui.add_space(10.0);
     }
 
     /// Next to the ISO Library page's tabs: Upload (into which library, when there are several),
@@ -9305,6 +9457,7 @@ impl App {
         };
         let mut forget_sr: Option<(u32, String)> = None;
         let mut delete_iso: Option<(u32, String, String, String)> = None;
+        let mut eject_all: Option<Vec<(u32, String, String)>> = None;
         // from the Delete VM question: server, VM, its name, whether its disks go too
         let mut delete_vm: Option<(u32, String, String, bool)> = None;
         // from the snapshot dialogs: take one (server, VM, name, description, memory), revert to
@@ -9738,6 +9891,21 @@ impl App {
                     }
                     UploadAction::Download { url, name, size } => upload = Some((sid, sr, Some((Source::Web { url, size }, name)))),
                 }
+            }
+            Dialog::ConfirmEjectIsos { vms, text } => {
+                dialog_window(ctx, "Eject ISOs").show(ctx, |ui| {
+                    ui.set_max_width(420.0);
+                    ui.label(text.as_str());
+                    ui.add_space(12.0);
+                    dialog_buttons(ui, |ui| {
+                        if dialog_button(ui, &pal, "close", "Cancel", Look::Plain, true) || ui.input(|i| i.key_pressed(Key::Escape)) {
+                            close = true;
+                        }
+                        if dialog_button(ui, &pal, "close", "Eject all", Look::Danger, true) {
+                            eject_all = Some(vms.clone());
+                        }
+                    });
+                });
             }
             Dialog::ConfirmDeleteIso { sid, sr, vdi, name, text } => {
                 dialog_window(ctx, "Delete ISO File").show(ctx, |ui| {
@@ -10712,11 +10880,30 @@ impl App {
                     self.update_pool(sid, plan, ctx);
                 }
             }
+            PoolUpdateAction::Beta(on) => {
+                if let Dialog::PoolUpdate(d) = &self.dialog {
+                    let sid = d.sid;
+                    // (read again: the list differs)
+                    if on && !crate::conn::view_only() {
+                        self.xcp_beta.insert(sid);
+                    } else {
+                        self.xcp_beta.remove(&sid);
+                    }
+                    self.xcp_updates.remove(&sid);
+                }
+            }
             PoolUpdateAction::UpdateHost(host) => {
                 if let Dialog::PoolUpdate(d) = &self.dialog {
                     let sid = d.sid;
                     self.unseen_runs.remove(&sid);
                     self.update_xcp_host(sid, &host, ctx);
+                }
+            }
+            PoolUpdateAction::UpdatePool { eject } => {
+                if let Dialog::PoolUpdate(d) = &self.dialog {
+                    let sid = d.sid;
+                    self.unseen_runs.remove(&sid);
+                    self.update_xcp_pool(sid, eject, ctx);
                 }
             }
             PoolUpdateAction::Schedule { at, restart, stuck, awake } => {
@@ -10872,6 +11059,10 @@ impl App {
         }
         for (sid, sr, host) in checks {
             self.check_sr(sid, sr, host, ctx);
+        }
+        if let Some(vms) = eject_all {
+            self.dialog = Dialog::None;
+            self.eject_isos(vms, ctx);
         }
         if let Some((sid, sr, vdi, name)) = delete_iso {
             self.dialog = Dialog::None;
@@ -11344,6 +11535,11 @@ impl eframe::App for App {
                     self.details_search = "memory".into();
                 }
                 "pool-updates" | "pool-updating" | "pool-update-stopped" | "pool-updates-xcp" => out.push(Intent::PoolUpdates(sel.sid)),
+                // (the beta tick on, as after its warning)
+                "pool-updates-beta" => {
+                    self.xcp_beta.extend(sel.sid);
+                    out.push(Intent::PoolUpdates(sel.sid));
+                }
                 // its update being scheduled, scheduled, and one that didn't start
                 "pool-update-schedule" => self.dialog = Dialog::PoolUpdate(Box::new(PoolUpdateDialog::new(sel.sid.unwrap_or_default(), None).scheduling())),
                 "pool-update-scheduled" | "pool-update-missed" => {

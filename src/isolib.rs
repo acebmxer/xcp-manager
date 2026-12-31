@@ -406,6 +406,59 @@ fn explain(e: &ApiError, lib: &IsoLibrary) -> (String, String) {
     ("Couldn't create the ISO library".into(), "Your XenServer couldn't use the share. Its answer is below.".into())
 }
 
+/// A VM with an ISO in a DVD drive: what the Mounted ISOs list and the rolling pool update's
+/// "eject first" tick both work from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MountedIso {
+    pub vm: String,
+    pub name: String,
+    /// The server it's running on; empty when it's off.
+    pub host: String,
+    pub on: bool,
+    /// The ISO (more than one when it has several drives with a disc).
+    pub iso: String,
+}
+
+/// The VMs of a pool that have an ISO mounted, by name (templates and snapshots aren't in
+/// `vms`). `running_only` leaves out the ones that are off.
+pub fn mounted_isos(d: &crate::model::PoolData, running_only: bool) -> Vec<MountedIso> {
+    use crate::model::PowerState;
+    let mut out: Vec<MountedIso> = d
+        .vms
+        .iter()
+        .filter(|v| !running_only || v.power == PowerState::Running)
+        .filter_map(|v| {
+            let isos: Vec<&str> = v.disks.iter().filter(|k| k.kind == "DVD drive" && !k.vdi.is_empty()).map(|k| k.name.as_str()).collect();
+            if isos.is_empty() {
+                return None;
+            }
+            let on = v.power == PowerState::Running;
+            let host = if on { v.host.as_deref().and_then(|h| d.host(h)).map(|h| h.name.clone()).unwrap_or_default() } else { String::new() };
+            Some(MountedIso { vm: v.rref.clone(), name: v.name.clone(), host, on, iso: isos.join(", ") })
+        })
+        .collect();
+    out.sort_by_key(|x| x.name.to_lowercase());
+    out
+}
+
+/// Ejects the ISOs of these VMs (rref, name). Stops at the first failure when `keep_going` is
+/// off; else tries them all. Returns how many VMs were done and the failures (name, why).
+pub fn eject_isos(conn: &dyn crate::conn::Connection, vms: &[(String, String)], keep_going: bool) -> (usize, Vec<(String, String)>) {
+    let (mut done, mut failed) = (0, vec![]);
+    for (vm, name) in vms {
+        match conn.eject_dvds(vm) {
+            Ok(_) => done += 1,
+            Err(e) => {
+                failed.push((name.clone(), e.message()));
+                if !keep_going {
+                    break;
+                }
+            }
+        }
+    }
+    (done, failed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -433,5 +486,58 @@ mod tests {
         assert!(t.starts_with("$ xe sr-create type=iso"));
         assert!(t.contains("Error code: SR_BACKEND_FAILURE_222\nmount error(13): Permission denied"));
         assert!(!t.contains("cifspassword=x"));
+    }
+
+    fn demo_with_iso(vms: &[&str]) -> crate::conn::DemoConnection {
+        use crate::conn::Connection;
+        let conn = crate::conn::DemoConnection::new();
+        for vm in vms {
+            conn.edit_vm(vm, &crate::model::VmChange::Dvd { vbd: format!("{}-vbd-3", vm), iso: Some("sr-iso-vdi-2".into()) }).unwrap();
+        }
+        conn
+    }
+
+    #[test]
+    fn the_list_has_every_vm_with_an_iso_off_ones_too() {
+        use crate::conn::Connection;
+        let conn = demo_with_iso(&["vm-mail", "vm-desk"]);
+        let d = conn.fetch(0).unwrap();
+        let all = mounted_isos(&d, false);
+        assert_eq!(all.len(), 2);
+        let off = all.iter().find(|x| x.vm == "vm-desk").unwrap();
+        assert!(!off.on && off.host.is_empty());
+        let on = all.iter().find(|x| x.vm == "vm-mail").unwrap();
+        assert!(on.on && !on.host.is_empty() && !on.iso.is_empty());
+        // (the pool update's tick is for the running ones)
+        assert_eq!(mounted_isos(&d, true).iter().map(|x| x.vm.as_str()).collect::<Vec<_>>(), vec!["vm-mail"]);
+        assert!(mounted_isos(&crate::conn::DemoConnection::new().fetch(0).unwrap(), false).is_empty());
+    }
+
+    #[test]
+    fn ejecting_one_empties_only_its_drive() {
+        use crate::conn::Connection;
+        let conn = demo_with_iso(&["vm-mail", "vm-desk"]);
+        let (done, failed) = eject_isos(&conn, &[("vm-mail".into(), "Mail Relay".into())], true);
+        assert_eq!((done, failed.len()), (1, 0));
+        assert_eq!(mounted_isos(&conn.fetch(0).unwrap(), false).iter().map(|x| x.vm.as_str()).collect::<Vec<_>>(), vec!["vm-desk"]);
+    }
+
+    /// One that can't be ejected doesn't hold the others back, and is named with the reason; the
+    /// pool update (not keeping going) stops at it.
+    #[test]
+    fn ejecting_all_goes_on_past_one_that_fails() {
+        use crate::conn::Connection;
+        let conn = demo_with_iso(&["vm-mail", "vm-desk"]);
+        conn.fail_eject.lock().unwrap().push("vm-mail".into());
+        let vms = [("vm-mail".to_string(), "Mail Relay".to_string()), ("vm-desk".to_string(), "Test Desktop".to_string())];
+        let (done, failed) = eject_isos(&conn, &vms, true);
+        assert_eq!(done, 1);
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].0, "Mail Relay");
+        assert_eq!(mounted_isos(&conn.fetch(0).unwrap(), false).iter().map(|x| x.vm.as_str()).collect::<Vec<_>>(), vec!["vm-mail"]);
+        let conn = demo_with_iso(&["vm-mail", "vm-desk"]);
+        conn.fail_eject.lock().unwrap().push("vm-mail".into());
+        let (done, failed) = eject_isos(&conn, &vms, false);
+        assert_eq!((done, failed.len()), (0, 1));
     }
 }

@@ -5,6 +5,7 @@
 mod alerts;
 mod app;
 mod awake;
+mod beta;
 mod checks;
 mod cloudinit;
 mod conn;

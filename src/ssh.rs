@@ -72,13 +72,28 @@ fn why(err: &str, got: &str, known: &str) -> String {
 /// Runs a short command and gives what it printed. Ended early once `stop` says so, or after a
 /// minute.
 pub fn run(host: &str, user: &str, password: &str, remote: &str, known: &str, stop: &dyn Fn() -> bool) -> Result<String, String> {
+    run_for(host, user, password, remote, known, stop, RUN_LIMIT)
+}
+
+/// Like `run`, for a command that takes as long as `limit`. What it prints is read as it comes
+/// (a long one fills the pipe, and ssh would wait for it to be emptied).
+pub fn run_for(host: &str, user: &str, password: &str, remote: &str, known: &str, stop: &dyn Fn() -> bool, limit: Duration) -> Result<String, String> {
     let mut child = spawn(host, user, password, remote, known)?;
     drop(child.stdin.take());
+    let reader = child.stdout.take().map(|mut o| {
+        std::thread::spawn(move || {
+            let mut out = String::new();
+            let mut buf = vec![];
+            let _ = o.read_to_end(&mut buf);
+            out.push_str(&String::from_utf8_lossy(&buf));
+            out
+        })
+    });
     let began = Instant::now();
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s,
-            Ok(None) if stop() || began.elapsed() > RUN_LIMIT => {
+            Ok(None) if stop() || began.elapsed() > limit => {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err("It took too long over SSH.".into());
@@ -87,10 +102,7 @@ pub fn run(host: &str, user: &str, password: &str, remote: &str, known: &str, st
             Err(e) => return Err(format!("ssh: {}", e)),
         }
     };
-    let mut out = String::new();
-    if let Some(mut o) = child.stdout.take() {
-        let _ = o.read_to_string(&mut out);
-    }
+    let out = reader.and_then(|t| t.join().ok()).unwrap_or_default();
     if status.success() {
         Ok(out)
     } else {
@@ -111,5 +123,25 @@ mod tests {
         // (a changed key also ends in "Permission denied": the password was never sent)
         assert!(w("@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\nroot@10.0.0.1: Permission denied (publickey).\n").contains("servers_known_hosts"));
         assert_eq!(w("Warning: Permanently added '10.0.0.1' (ED25519) to the list of known hosts.\n"), "SSH gave nothing back.");
+    }
+
+    /// A long install prints more than a pipe holds: it is read as it comes, and the end is
+    /// known from yum's exit code, which a dropped connection (ssh exits 255) never gives.
+    #[cfg(unix)]
+    #[test]
+    fn a_long_output_is_read_and_a_dropped_connection_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("svm-fake-ssh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("ssh");
+        std::fs::write(&fake, "#!/bin/sh\ncase \"$*\" in *DROP*) head -c 70000 /dev/zero | tr '\\0' x; echo; echo 'Connection to 10.0.0.1 closed by remote host.' >&2; exit 255;; esac\nhead -c 300000 /dev/zero | tr '\\0' x; echo\necho SVM_EXIT=0\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap_or_default());
+        std::env::set_var("PATH", path);
+        let ok = run_for("10.0.0.1", "root", "pw", "yum update", "known", &|| false, Duration::from_secs(20)).unwrap();
+        assert!(ok.len() > 300_000 && crate::beta::exit_code(&ok) == Some(0));
+        let lost = run_for("10.0.0.1", "root", "pw", "DROP", "known", &|| false, Duration::from_secs(20)).unwrap_err();
+        assert!(lost.contains("closed by remote host"), "{}", lost);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

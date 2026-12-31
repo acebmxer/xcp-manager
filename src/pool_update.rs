@@ -525,12 +525,14 @@ pub fn run(conn: &dyn Connection, plan: &Plan, r: &UpdateRun, restarting: &dyn F
 
 /// One XCP-ng server to update: its reference and name, how many updates it has waiting, and the
 /// VMs' names (to say who can't move).
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct HostPlan {
     pub rref: String,
     pub name: String,
     pub updates: usize,
     pub vm_names: Vec<(String, String)>,
+    /// Install through SSH, from the beta (test) repositories too (see beta.rs).
+    pub beta: bool,
 }
 
 /// Updates one XCP-ng server, step by step into `r`: it goes into maintenance mode (marked as
@@ -559,6 +561,12 @@ pub fn run_host(conn: &dyn Connection, p: &HostPlan, r: &UpdateRun, restarting: 
         Ok(false) => {}
         Ok(true) => return fail(i, "High availability is on: turn it off while it updates".into()),
         Err(e) => return fail(i, e.message()),
+    }
+    // beta updates go through SSH as root: known to work before anything changes
+    if p.beta {
+        if let Err(why) = conn.check_beta_access(&p.rref) {
+            return fail(i, format!("beta updates need SSH as root, and it doesn't work: {}", why));
+        }
     }
     match conn.host_in_maintenance(&p.rref) {
         Ok(false) => r.end(i, StepState::Done, ""),
@@ -604,19 +612,25 @@ pub fn run_host(conn: &dyn Connection, p: &HostPlan, r: &UpdateRun, restarting: 
             }
         }
     };
-    let i = r.begin(format!("{}: installing {} update{}", p.name, p.updates, if p.updates == 1 { "" } else { "s" }));
-    let said = match conn.install_host_packages(&p.rref) {
-        Ok(said) => {
-            r.end(i, StepState::Done, said.clone());
-            said
+    // (a server with nothing waiting but a restart owed only restarts)
+    if p.updates > 0 {
+        let i = r.begin(format!("{}: installing {} update{}", p.name, p.updates, if p.updates == 1 { "" } else { "s" }));
+        let installed = if p.beta { conn.install_host_beta(&p.rref) } else { conn.install_host_packages(&p.rref) };
+        match installed {
+            Ok(said) => r.end(i, StepState::Done, said),
+            // (the connection stopped: yum may still be installing, so nothing is touched now)
+            Err(e) if e.code == "SSH_LOST" => {
+                let out = fail(i, e.message());
+                r.leave(format!("once yum is done on {} (look at it over SSH), restart it and take it out of maintenance mode (Exit Maintenance Mode, on its page): its VMs come back with that", p.name));
+                return out;
+            }
+            Err(e) => {
+                let out = fail(i, crate::conn::install_error(&e));
+                undo("they were moved off for the update");
+                return out;
+            }
         }
-        Err(e) => {
-            let out = fail(i, crate::conn::install_error(&e));
-            undo("they were moved off for the update");
-            return out;
-        }
-    };
-    let _ = said;
+    }
     // always restarted (the new kernel and libraries only run after it)
     restarting(&p.rref, false);
     let i = r.begin(format!("{}: restarting (back in a few minutes)", p.name));
@@ -675,7 +689,138 @@ pub fn run_host(conn: &dyn Connection, p: &HostPlan, r: &UpdateRun, restarting: 
             return Err(format!("{} is updated and back, but whether it is still in maintenance mode couldn't be read: {}", p.name, named(&e.message())));
         }
     }
+    if p.updates == 0 {
+        return Ok(format!("Restarted {} and brought it back", p.name));
+    }
     Ok(format!("Installed {} update{} on {}, restarted it and brought it back", p.updates, if p.updates == 1 { "" } else { "s" }, p.name))
+}
+
+/// A running VM with an ISO in its DVD drive: it, its name and the ISO's.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IsoVm {
+    pub vm: String,
+    pub name: String,
+    pub iso: String,
+}
+
+/// A rolling update of an XCP-ng pool: the servers to update (the coordinator first), those left
+/// out (nothing waiting, no restart owed), whether the ISOs in running VMs' drives are ejected
+/// first, and which VMs have one.
+#[derive(Clone, Debug)]
+pub struct XcpPoolPlan {
+    pub hosts: Vec<HostPlan>,
+    pub skipped: Vec<String>,
+    pub eject: bool,
+    pub isos: Vec<IsoVm>,
+}
+
+/// Updates an XCP-ng pool one server at a time, the coordinator first, each as `run_host` does it.
+/// Everything is checked before the first server is touched; it stops at the first failure and
+/// leaves the servers after it alone, saying which are done and which aren't.
+pub fn run_pool(conn: &dyn Connection, plan: &XcpPoolPlan, r: &UpdateRun, restarting: &dyn Fn(&str, bool)) -> Result<String, String> {
+    let names = |hs: &[&HostPlan]| hs.iter().map(|h| h.name.clone()).collect::<Vec<_>>().join(", ");
+    let named = |text: &str| {
+        let mut out = text.to_string();
+        if let Some(h) = plan.hosts.first() {
+            for (vm, name) in &h.vm_names {
+                out = out.replace(vm.as_str(), name);
+            }
+        }
+        for h in &plan.hosts {
+            out = out.replace(h.rref.as_str(), &h.name);
+        }
+        out
+    };
+    let i = r.begin("Checking the pool can be updated");
+    match conn.ha_enabled() {
+        Ok(false) => {}
+        Ok(true) => {
+            r.end(i, StepState::Failed, "High availability is on: turn it off while the pool updates");
+            return Err("nothing was changed: high availability is on".into());
+        }
+        Err(e) => {
+            r.end(i, StepState::Failed, e.message());
+            return Err(format!("nothing was changed: {}", e.message()));
+        }
+    }
+    // beta updates go through SSH as root: known to work on every server before the first changes
+    for h in plan.hosts.iter().filter(|h| h.beta) {
+        if let Err(why) = conn.check_beta_access(&h.rref) {
+            let why = format!("{}: beta updates need SSH as root, and it doesn't work: {}", h.name, why);
+            r.end(i, StepState::Failed, why.clone());
+            return Err(format!("nothing was changed: {}", why));
+        }
+    }
+    let mut in_maintenance = vec![];
+    for h in &plan.hosts {
+        match conn.host_in_maintenance(&h.rref) {
+            Ok(false) => {}
+            Ok(true) => in_maintenance.push(h.name.clone()),
+            Err(e) => {
+                r.end(i, StepState::Failed, format!("{}: {}", h.name, e.message()));
+                return Err(format!("nothing was changed: {} couldn't be asked ({})", h.name, e.message()));
+            }
+        }
+    }
+    if !in_maintenance.is_empty() {
+        let why = format!("{} already in maintenance mode: take {} out first (Exit Maintenance Mode, on its page), so the VMs it moved come back", in_maintenance.join(", "), if in_maintenance.len() == 1 { "it" } else { "them" });
+        r.end(i, StepState::Failed, why.clone());
+        return Err(format!("nothing was changed: {}", why));
+    }
+    r.end(i, StepState::Done, "");
+    // the ISOs, when asked: right before the first server is touched. One that stays stops it here.
+    if plan.eject && !plan.isos.is_empty() {
+        let i = r.begin(format!("Ejecting the ISO from {} running VM{}", plan.isos.len(), if plan.isos.len() == 1 { "" } else { "s" }));
+        let vms: Vec<(String, String)> = plan.isos.iter().map(|x| (x.vm.clone(), x.name.clone())).collect();
+        if let Some((name, why)) = crate::isolib::eject_isos(conn, &vms, false).1.into_iter().next() {
+            let iso = plan.isos.iter().find(|x| x.name == name).map(|x| x.iso.clone()).unwrap_or_default();
+            let why = format!("{}'s ISO ({}) couldn't be ejected: {}", name, iso, why);
+            r.end(i, StepState::Failed, why.clone());
+            return Err(format!("no server was touched: {}", why));
+        }
+        r.end(i, StepState::Done, plan.isos.iter().map(|x| format!("{}: {}", x.name, x.iso)).collect::<Vec<_>>().join("; "));
+    }
+    // every server's VMs can move, before the first is emptied
+    let i = r.begin("Checking every VM can move while its server updates");
+    let mut cant: Vec<String> = vec![];
+    for h in &plan.hosts {
+        match conn.vms_blocking_evacuation(&h.rref) {
+            Ok(stuck) => {
+                for (vm, why) in stuck {
+                    let name = named(&vm);
+                    // (an ISO in its drive is a usual cause: say so, when it wasn't to be ejected)
+                    let iso = plan.isos.iter().find(|x| x.vm == vm).filter(|_| !plan.eject).map(|x| format!("; it has the ISO {} mounted: tick Eject ISOs first, or eject it", x.iso)).unwrap_or_default();
+                    cant.push(format!("{} on {} ({}{})", name, h.name, why_stuck(&why), iso));
+                }
+            }
+            Err(e) => cant.push(format!("{} couldn't say ({})", h.name, e.message())),
+        }
+    }
+    if !cant.is_empty() {
+        r.end(i, StepState::Failed, format!("Can't move: {}", cant.join("; ")));
+        return Err(format!("no server was touched, nothing shut down: {}", if plan.eject && !plan.isos.is_empty() { format!("{} (the ISOs were ejected)", cant.join("; ")) } else { cant.join("; ") }));
+    }
+    r.end(i, StepState::Done, "");
+    // one at a time
+    let mut done: Vec<&HostPlan> = vec![];
+    for (n, h) in plan.hosts.iter().enumerate() {
+        match run_host(conn, h, r, restarting) {
+            Ok(_) => done.push(h),
+            Err(e) => {
+                let left: Vec<&HostPlan> = plan.hosts[n + 1..].iter().collect();
+                let state = format!("{}{}{}", if done.is_empty() { "No server is done".to_string() } else { format!("Done: {}", names(&done)) }, format!(". Stopped at: {}", h.name), if left.is_empty() { String::new() } else { format!(". Not touched: {}", names(&left)) });
+                if !left.is_empty() {
+                    r.leave(format!("update {} (Update, in the Updates window: only the servers that still have updates waiting are listed)", names(&left)));
+                }
+                return Err(format!("{}. {}", e, state));
+            }
+        }
+    }
+    let mut said = format!("Updated {}", names(&done.iter().copied().collect::<Vec<_>>()));
+    if !plan.skipped.is_empty() {
+        said += &format!("; {} had nothing waiting", plan.skipped.join(", "));
+    }
+    Ok(said)
 }
 
 /// Starts again the VMs shut down for a server's restart, on that server.
@@ -735,6 +880,10 @@ pub struct PoolView {
     pub xcp_found: Option<Vec<HostPackages>>,
     /// The servers that are in maintenance mode (references).
     pub in_maintenance: Vec<String>,
+    /// The running VMs with an ISO in their DVD drive.
+    pub isos: Vec<IsoVm>,
+    /// Beta updates are included (accepted in the warning): read and installed over SSH.
+    pub beta: bool,
     pub xcp_reading: Option<Duration>,
     pub status: Option<(String, Standing)>,
     pub found: Option<Result<PoolUpdates, String>>,
@@ -765,6 +914,34 @@ pub struct PoolView {
 }
 
 impl PoolView {
+    /// What a rolling update of the whole pool would do, or why it can't be started now: every
+    /// server must be on, read, and not in maintenance mode, and something must be waiting.
+    pub fn xcp_pool_plan(&self, eject: bool) -> Result<XcpPoolPlan, String> {
+        let found = self.xcp_found.as_ref().ok_or("The servers' updates haven't been read yet.")?;
+        let (mut hosts, mut skipped) = (vec![], vec![]);
+        for (r, name, up, pending) in &self.hosts {
+            if !*up {
+                return Err(format!("{} is off: every server must be on.", name));
+            }
+            let waiting = match found.iter().find(|h| h.host == *r).map(|h| &h.result) {
+                Some(Ok(p)) => p.len(),
+                _ => return Err(format!("{}'s updates couldn't be read: every server must be read first.", name)),
+            };
+            if self.in_maintenance.contains(r) {
+                return Err(format!("{} is in maintenance mode: take it out first (Exit Maintenance Mode, on its page), so the VMs it moved come back.", name));
+            }
+            if waiting > 0 || *pending {
+                hosts.push(HostPlan { rref: r.clone(), name: name.clone(), updates: waiting, vm_names: self.vm_names.clone(), beta: self.beta });
+            } else {
+                skipped.push(name.clone());
+            }
+        }
+        if hosts.is_empty() {
+            return Err("Nothing is waiting on any server.".into());
+        }
+        Ok(XcpPoolPlan { hosts, skipped, eject, isos: self.isos.clone() })
+    }
+
     /// Why server `host` can't be updated yet, when the pool's coordinator (always the first of
     /// `hosts`) still has updates waiting or still has to restart for ones installed: it comes
     /// first, as a member running newer software than its coordinator loses its connection to the pool.
@@ -832,6 +1009,11 @@ pub enum PoolUpdateAction {
     Install(Plan),
     /// Update one XCP-ng server (its reference): maintenance mode, install, restart, back.
     UpdateHost(String),
+    /// Update every XCP-ng server one after the other, the coordinator first; whether the ISOs in
+    /// running VMs' drives are ejected first.
+    UpdatePool { eject: bool },
+    /// Include (after the warning) or leave out the beta updates of an XCP-ng pool.
+    Beta(bool),
     /// Install them at a time of its own (instead of the one it had): when, whether servers restart,
     /// what becomes of the VMs that can't move, whether this computer is kept awake.
     Schedule { at: i64, restart: bool, stuck: Stuck, awake: bool },
@@ -848,6 +1030,10 @@ pub struct PoolUpdateDialog {
     stuck: Stuck,
     /// The day and time being chosen, in place of the lists.
     form: Option<Form>,
+    /// Eject the ISOs in running VMs' DVD drives before a rolling update of an XCP-ng pool.
+    eject: bool,
+    /// The beta warning is up, waiting for an answer.
+    beta_warning: bool,
     /// When the update's calls were last copied.
     copied: Option<Instant>,
 }
@@ -855,7 +1041,7 @@ pub struct PoolUpdateDialog {
 impl PoolUpdateDialog {
     /// (With the pool's update to come, if any: its choices are the ones shown.)
     pub fn new(sid: u32, schedule: Option<&Scheduled>) -> PoolUpdateDialog {
-        PoolUpdateDialog { sid, restart: schedule.map_or(true, |x| x.restart), stuck: schedule.map_or(Stuck::Keep, |x| x.stuck), form: None, copied: None }
+        PoolUpdateDialog { sid, restart: schedule.map_or(true, |x| x.restart), stuck: schedule.map_or(Stuck::Keep, |x| x.stuck), form: None, copied: None, eject: true, beta_warning: false }
     }
 
     /// With the day and time being chosen (a check's screenshot).
@@ -893,7 +1079,8 @@ impl PoolUpdateDialog {
                 }
             });
             if v.xcp {
-                ui.label(egui::RichText::new("This lists what each server has waiting. Update on a server puts it in maintenance mode (its VMs move to the other servers), installs its updates with XCP-ng's own updater, restarts it, then takes it out of maintenance mode and brings its VMs back. One server at a time.").color(pal.ink_soft));
+                let how = if v.beta { "installs its updates, the beta ones too, over SSH with yum" } else { "installs its updates with XCP-ng's own updater" };
+                ui.label(egui::RichText::new(format!("This lists what each server has waiting. Update on a server puts it in maintenance mode (its VMs move to the other servers), {}, restarts it, then takes it out of maintenance mode and brings its VMs back. One server at a time.", how)).color(pal.ink_soft));
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if v.xcp_reading.is_some() {
@@ -1060,9 +1247,84 @@ impl PoolUpdateDialog {
         });
     }
 
+    /// The beta (test) updates of XCP-ng: a tick, off, that asks for a warning to be accepted.
+    fn xcp_beta(&mut self, ui: &mut Ui, pal: &Pal, v: &PoolView, action: &mut PoolUpdateAction) {
+        head(ui, pal, "Beta updates");
+        egui::Frame::none().fill(pal.surface).stroke(egui::Stroke::new(1.0_f32, pal.border)).rounding(Rounding::same(8.0)).inner_margin(egui::Margin::symmetric(10.0, 8.0)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 6.0;
+            let view_only = crate::conn::view_only();
+            let mut on = v.beta;
+            let tip = if view_only { "View only is on (Settings): beta updates are read over SSH, which it doesn't allow." } else { "Also offers the packages XCP-ng is still testing, from its testing and candidates repositories. They are read and installed on each server over SSH, as root." };
+            let was = on;
+            ui.add_enabled_ui(!view_only, |ui| ui.checkbox(&mut on, "Include beta updates")).inner.on_hover_text(tip).on_disabled_hover_text(tip);
+            if on != was {
+                if on {
+                    self.beta_warning = true;
+                } else {
+                    *action = PoolUpdateAction::Beta(false);
+                }
+            }
+            if self.beta_warning && !v.beta {
+                alert(ui, pal, true, "Only for test systems and home labs", "Beta updates are not finished: never use them on a production system. They can break a server or the pool, and there is no easy way back to the released versions. They are installed through SSH, with the login's password, as root, on every server.", None);
+                ui.horizontal(|ui| {
+                    if dialog_button(ui, pal, "download", "I understand: include beta updates", Look::Danger, true) {
+                        self.beta_warning = false;
+                        *action = PoolUpdateAction::Beta(true);
+                    }
+                    if dialog_button(ui, pal, "close", "Cancel", Look::Plain, true) {
+                        self.beta_warning = false;
+                    }
+                });
+            } else if v.beta {
+                ui.label(egui::RichText::new("Beta updates are included, for the list and for every Update below. Test systems and home labs only. They are read and installed over SSH as root, by yum with the testing and candidates repositories turned on for that one command.").size(12.5).color(pal.ink_soft));
+            }
+        });
+        ui.add_space(4.0);
+    }
+
+    /// An XCP-ng pool's rolling update: the running VMs with an ISO mounted, whether to eject them
+    /// first, and the button.
+    fn xcp_pool(&mut self, ui: &mut Ui, pal: &Pal, v: &PoolView, action: &mut PoolUpdateAction) {
+        if v.xcp_found.is_none() {
+            return;
+        }
+        head(ui, pal, "Rolling pool update");
+        egui::Frame::none().fill(pal.surface).stroke(egui::Stroke::new(1.0_f32, pal.border)).rounding(Rounding::same(8.0)).inner_margin(egui::Margin::symmetric(10.0, 8.0)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.label(egui::RichText::new("Updates every server that has something waiting, one at a time, the pool's coordinator first. Each goes through the steps of its own Update button. It stops at the first one that fails and leaves the rest alone.").size(12.5).color(pal.ink_soft));
+            if !v.isos.is_empty() {
+                ui.label(egui::RichText::new(format!("Running VMs with an ISO mounted ({}):", v.isos.len())).size(12.5).color(pal.ink));
+                for x in v.isos.iter().take(8) {
+                    ui.label(egui::RichText::new(format!("{}  ·  {}", x.name, x.iso)).size(12.5).color(pal.ink_soft));
+                }
+                if v.isos.len() > 8 {
+                    ui.label(egui::RichText::new(format!("and {} more", v.isos.len() - 8)).size(12.5).color(pal.ink_faint));
+                }
+                ui.checkbox(&mut self.eject, "Eject these ISOs first").on_hover_text("An ISO in a VM's drive can stop it moving to another server, and so stop the update. This empties the drives right before the first server goes into maintenance mode. They aren't put back.");
+            }
+            let plan = v.xcp_pool_plan(self.eject);
+            let view_only = crate::conn::view_only();
+            let enabled = plan.is_ok() && !view_only && v.run.is_none();
+            ui.horizontal(|ui| {
+                if dialog_button(ui, pal, "download", "Update the pool", Look::Primary, enabled) {
+                    *action = PoolUpdateAction::UpdatePool { eject: self.eject };
+                }
+                let why = if view_only { Some("View only is on (Settings): turn it off to install updates.".to_string()) } else { plan.as_ref().err().cloned() };
+                if let Some(why) = why {
+                    ui.add(egui::Label::new(egui::RichText::new(why).size(12.5).color(pal.ink_soft)).wrap());
+                }
+            });
+        });
+        ui.add_space(4.0);
+    }
+
     /// The updates waiting, then each server's, then whether to restart them.
     fn lists(&mut self, ui: &mut Ui, pal: &Pal, v: &PoolView, action: &mut PoolUpdateAction) {
         if v.xcp {
+            self.xcp_beta(ui, pal, v, action);
+            self.xcp_pool(ui, pal, v, action);
             xcp_lists(ui, pal, v, action);
             return;
         }
@@ -1253,6 +1515,9 @@ fn package_row(ui: &mut Ui, pal: &Pal, p: &PackageUpdate, last: bool) {
         g.rect_filled(r.shrink(2.0), Rounding::same(6.0), pal.hover);
     }
     let x = r.min.x + 22.0;
+    if p.beta {
+        g.text(pos2(r.max.x - 72.0, r.min.y + 14.0), Align2::RIGHT_CENTER, "BETA", FontId::proportional(11.5), pal.orange);
+    }
     g.text(pos2(r.max.x - 10.0, r.min.y + 14.0), Align2::RIGHT_CENTER, if p.size > 0 { fmt_bytes(p.size) } else { String::new() }, FontId::proportional(12.5), pal.ink_faint);
     let room = r.max.x - 90.0 - x;
     let mut job = egui::text::LayoutJob::simple_singleline(format!("{}  {}", p.name, p.new_version()), FontId::proportional(13.5), pal.ink);
@@ -1274,6 +1539,9 @@ fn package_row(ui: &mut Ui, pal: &Pal, p: &PackageUpdate, last: bool) {
         g.line_segment([pos2(x, r.max.y - 0.5), pos2(r.max.x - 10.0, r.max.y - 0.5)], egui::Stroke::new(1.0_f32, pal.border.gamma_multiply(0.6)));
     }
     let mut tip = if p.summary.is_empty() { p.name.clone() } else { format!("{}: {}", p.name, p.summary) };
+    if p.beta {
+        tip.push_str("\n\nBeta: from XCP-ng's testing or candidates repository, not released yet.");
+    }
     if !p.changed_what.is_empty() {
         tip.push_str(&format!("\n\nIts newest change log entry{}:\n{}", if p.changed_by.is_empty() { String::new() } else { format!(" (by {})", p.changed_by) }, p.changed_what));
     }
@@ -1526,7 +1794,7 @@ mod tests {
     fn host_plan(conn: &crate::conn::DemoConnection, host: &str) -> HostPlan {
         let d = conn.fetch(0).unwrap();
         let h = d.hosts.iter().find(|h| h.rref == host).unwrap();
-        HostPlan { rref: h.rref.clone(), name: h.name.clone(), updates: 5, vm_names: d.vms.iter().map(|v| (v.rref.clone(), v.name.clone())).collect() }
+        HostPlan { beta: false, rref: h.rref.clone(), name: h.name.clone(), updates: 5, vm_names: d.vms.iter().map(|v| (v.rref.clone(), v.name.clone())).collect() }
     }
 
     fn step_names(r: &UpdateRun) -> Vec<String> {
@@ -1599,6 +1867,84 @@ mod tests {
         assert!(r.steps().iter().any(|s| s.0.contains("leaving maintenance mode again") && s.1 == StepState::Done), "{:?}", step_names(&r));
     }
 
+    fn beta_plan(conn: &crate::conn::DemoConnection, host: &str) -> HostPlan {
+        HostPlan { beta: true, ..host_plan(conn, host) }
+    }
+
+    /// With beta on, the install goes through SSH (not the plugin) and everything around it is
+    /// the same: maintenance mode, restart, back.
+    #[test]
+    fn a_beta_update_installs_over_ssh_and_the_rest_is_the_same() {
+        let conn = crate::conn::DemoConnection::new();
+        let plan = beta_plan(&conn, "host-a");
+        let r = UpdateRun::new(Arc::new(Trace::default()));
+        let told = Mutex::new(vec![]);
+        let said = run_host(&conn, &plan, &r, &|h, back| told.lock().unwrap().push((h.to_string(), back))).unwrap();
+        assert!(said.starts_with("Installed 5 updates on "), "{}", said);
+        assert_eq!(*conn.beta_installed.lock().unwrap(), vec!["host-a".to_string()]);
+        assert_eq!(told.lock().unwrap().len(), 2);
+        assert!(!conn.host_in_maintenance("host-a").unwrap());
+        assert!(r.steps().iter().all(|s| s.1 == StepState::Done), "{:?}", r.steps());
+        // (without beta, the plugin does it)
+        let conn = crate::conn::DemoConnection::new();
+        run_host(&conn, &host_plan(&conn, "host-a"), &UpdateRun::new(Arc::new(Trace::default())), &|_, _| {}).unwrap();
+        assert!(conn.beta_installed.lock().unwrap().is_empty());
+    }
+
+    /// SSH that doesn't work is said before the server goes into maintenance mode.
+    #[test]
+    fn beta_without_working_ssh_stops_before_anything_changes() {
+        let conn = crate::conn::DemoConnection::new();
+        conn.fail_ssh.lock().unwrap().push("host-a".into());
+        let r = UpdateRun::new(Arc::new(Trace::default()));
+        let why = run_host(&conn, &beta_plan(&conn, "host-a"), &r, &|_, _| panic!("it must not restart")).unwrap_err();
+        assert!(why.contains("need SSH as root") && why.contains("SSH is turned off"), "{}", why);
+        assert!(!conn.host_in_maintenance("host-a").unwrap() && conn.host_enabled("host-a").unwrap());
+        assert!(!step_names(&r).iter().any(|s| s.contains("entering maintenance mode")), "{:?}", step_names(&r));
+        assert!(conn.beta_installed.lock().unwrap().is_empty());
+        // (the whole pool: no server is touched, the working one too)
+        let conn = crate::conn::DemoConnection::new();
+        conn.fail_ssh.lock().unwrap().push("host-b".into());
+        let plan = XcpPoolPlan { hosts: ["host-a", "host-b"].iter().map(|h| beta_plan(&conn, h)).collect(), skipped: vec![], eject: false, isos: vec![] };
+        let why = run_pool(&conn, &plan, &UpdateRun::new(Arc::new(Trace::default())), &|_, _| panic!("it must not restart")).unwrap_err();
+        assert!(why.starts_with("nothing was changed") && why.contains("demo-host-02"), "{}", why);
+        assert!(!conn.host_in_maintenance("host-a").unwrap() && conn.beta_installed.lock().unwrap().is_empty());
+    }
+
+    /// A connection that drops during the install isn't taken for a finished one: nothing is
+    /// restarted or put back (yum may still be running), and it says what's left to do.
+    #[test]
+    fn a_lost_connection_is_not_a_finished_install() {
+        let conn = crate::conn::DemoConnection::new();
+        conn.lose_ssh.lock().unwrap().push("host-a".into());
+        let r = UpdateRun::new(Arc::new(Trace::default()));
+        let why = run_host(&conn, &beta_plan(&conn, "host-a"), &r, &|_, _| panic!("it must not restart")).unwrap_err();
+        assert!(why.contains("may still be installing"), "{}", why);
+        assert!(conn.host_in_maintenance("host-a").unwrap(), "left in maintenance mode");
+        assert!(r.left().iter().any(|l| l.contains("once yum is done")), "{:?}", r.left());
+        assert!(!step_names(&r).iter().any(|s| s.contains("leaving maintenance mode")), "{:?}", step_names(&r));
+        // (a yum that ends with an error is a failure like any: the server is put back)
+        let conn = crate::conn::DemoConnection::new();
+        conn.fail_install.lock().unwrap().push("host-a".into());
+        let why = run_host(&conn, &beta_plan(&conn, "host-a"), &UpdateRun::new(Arc::new(Trace::default())), &|_, _| panic!("it must not restart")).unwrap_err();
+        assert!(why.contains("yum failed"), "{}", why);
+        assert!(!conn.host_in_maintenance("host-a").unwrap());
+    }
+
+    /// The plan carries the tick to every server; the list's beta packages are marked.
+    #[test]
+    fn the_plan_follows_the_beta_tick() {
+        let mut v = PoolView { xcp: true, hosts: vec![("host-a".into(), "tico".into(), true, false)], ..Default::default() };
+        let pk = |beta: bool| PackageUpdate { name: "xapi-core".into(), beta, ..Default::default() };
+        v.xcp_found = Some(vec![HostPackages { host: "host-a".into(), result: Ok(vec![pk(true)]) }]);
+        assert!(v.xcp_pool_plan(false).unwrap().hosts.iter().all(|h| !h.beta));
+        v.beta = true;
+        assert!(v.xcp_pool_plan(false).unwrap().hosts.iter().all(|h| h.beta));
+        use crate::conn::Connection;
+        let conn = crate::conn::DemoConnection::new();
+        assert!(conn.beta_packages("host-a").unwrap().iter().all(|p| p.beta));
+    }
+
     /// A server already in maintenance mode isn't touched (entering it again would lose the VMs recorded).
     #[test]
     fn a_server_already_in_maintenance_is_left_alone() {
@@ -1644,5 +1990,143 @@ mod tests {
         assert!(v.master_first("host-b").unwrap().contains("is off"));
         // (and the coordinator's own button is never held by this)
         assert_eq!(v.master_first("host-a"), None);
+    }
+
+    /// Mounts an ISO from the demo's library in a VM's DVD drive.
+    fn mount(conn: &crate::conn::DemoConnection, vm: &str) {
+        conn.edit_vm(vm, &VmChange::Dvd { vbd: format!("{}-vbd-3", vm), iso: Some("sr-iso-vdi-2".into()) }).unwrap();
+    }
+
+    fn pool_plan(conn: &crate::conn::DemoConnection, eject: bool, isos: &[&str]) -> XcpPoolPlan {
+        let hosts = ["host-a", "host-b"].iter().map(|h| host_plan(conn, h)).collect();
+        let d = conn.fetch(0).unwrap();
+        let isos = isos.iter().map(|vm| IsoVm { vm: vm.to_string(), name: d.vm(vm).unwrap().name.clone(), iso: d.vm(vm).unwrap().disks.iter().find(|k| k.kind == "DVD drive").unwrap().name.clone() }).collect();
+        XcpPoolPlan { hosts, skipped: vec![], eject, isos }
+    }
+
+    /// The whole pool: ISOs ejected first, the coordinator then the other server, each out of
+    /// maintenance mode with its VMs back.
+    #[test]
+    fn a_rolling_update_goes_through_every_server_coordinator_first() {
+        let conn = crate::conn::DemoConnection::new();
+        // (Mail Relay's disks are on its server's own storage: moved to the shared storage)
+        let vdi = conn.fetch(0).unwrap().vm("vm-mail").unwrap().disks.iter().find(|k| k.kind == "Disk").unwrap().vdi.clone();
+        conn.move_vm(&MoveVm { vm: "vm-mail".into(), host: "host-b".into(), disks: vec![(vdi, "sr-nfs".into())], eject: None, running: true }).unwrap();
+        mount(&conn, "vm-mail");
+        let before = conn.fetch(0).unwrap();
+        let running: Vec<(String, Option<String>)> = before.vms.iter().filter(|v| v.power == PowerState::Running).map(|v| (v.rref.clone(), v.host.clone())).collect();
+        let plan = pool_plan(&conn, true, &["vm-mail"]);
+        let r = UpdateRun::new(Arc::new(Trace::default()));
+        let told = Mutex::new(vec![]);
+        let said = run_pool(&conn, &plan, &r, &|h, back| told.lock().unwrap().push((h.to_string(), back))).unwrap();
+        assert!(said.starts_with("Updated "), "{}", said);
+        assert_eq!(*told.lock().unwrap(), vec![("host-a".to_string(), false), ("host-a".to_string(), true), ("host-b".to_string(), false), ("host-b".to_string(), true)]);
+        let steps = step_names(&r);
+        let at = |what: &str| steps.iter().position(|s| s.contains(what)).unwrap_or_else(|| panic!("no step '{}' in {:?}", what, steps));
+        assert!(at("Ejecting the ISO") < at("Checking every VM can move") && at("Checking every VM can move") < at("entering maintenance mode"), "{:?}", steps);
+        assert!(r.steps().iter().all(|s| s.1 == StepState::Done), "{:?}", r.steps());
+        assert!(r.left().is_empty(), "{:?}", r.left());
+        let after = conn.fetch(0).unwrap();
+        assert!(after.vm("vm-mail").unwrap().disks.iter().filter(|k| k.kind == "DVD drive").all(|k| k.vdi.is_empty()), "the ISO is still in");
+        for (vm, host) in &running {
+            assert_eq!(after.vm(vm).map(|v| v.host.clone()), Some(host.clone()), "{} isn't where it was", vm);
+        }
+        for h in ["host-a", "host-b"] {
+            assert!(!conn.host_in_maintenance(h).unwrap() && conn.host_enabled(h).unwrap() && conn.host_packages(h).unwrap().is_empty(), "{}", h);
+        }
+    }
+
+    /// With the ISOs left in, a VM that can't move is named with its ISO, and nothing is touched.
+    #[test]
+    fn a_vm_with_an_iso_that_cant_move_says_so_and_nothing_is_touched() {
+        let conn = crate::conn::DemoConnection::new();
+        mount(&conn, "vm-mail");
+        let plan = pool_plan(&conn, false, &["vm-mail"]);
+        let r = UpdateRun::new(Arc::new(Trace::default()));
+        let why = run_pool(&conn, &plan, &r, &|_, _| panic!("it must not restart")).unwrap_err();
+        assert!(why.starts_with("no server was touched, nothing shut down: Mail Relay on "), "{}", why);
+        assert!(why.contains("it has the ISO") && why.contains("Eject ISOs first"), "{}", why);
+        for h in ["host-a", "host-b"] {
+            assert!(!conn.host_in_maintenance(h).unwrap(), "{}", h);
+        }
+        // (nothing ejected)
+        assert!(!conn.fetch(0).unwrap().vm("vm-mail").unwrap().disks.iter().filter(|k| k.kind == "DVD drive").all(|k| k.vdi.is_empty()));
+    }
+
+    /// An ISO that can't be ejected stops it before any server is touched, naming the VM.
+    #[test]
+    fn an_iso_that_wont_eject_stops_it_before_any_server() {
+        let conn = crate::conn::DemoConnection::new();
+        mount(&conn, "vm-mail");
+        conn.fail_eject.lock().unwrap().push("vm-mail".into());
+        let plan = pool_plan(&conn, true, &["vm-mail"]);
+        let r = UpdateRun::new(Arc::new(Trace::default()));
+        let why = run_pool(&conn, &plan, &r, &|_, _| panic!("it must not restart")).unwrap_err();
+        assert!(why.starts_with("no server was touched: Mail Relay's ISO ("), "{}", why);
+        assert!(!step_names(&r).iter().any(|s| s.contains("maintenance")));
+        assert!(!conn.host_in_maintenance("host-a").unwrap() && !conn.host_in_maintenance("host-b").unwrap());
+    }
+
+    /// The first failure stops it: the servers after it aren't touched, and it says which are which.
+    #[test]
+    fn a_failure_stops_the_pool_and_leaves_the_rest_alone() {
+        let conn = crate::conn::DemoConnection::new();
+        conn.fail_install.lock().unwrap().push("host-a".into());
+        // (nothing blocks: Mail Relay is made movable)
+        let vdi = conn.fetch(0).unwrap().vm("vm-mail").unwrap().disks.iter().find(|k| k.kind == "Disk").unwrap().vdi.clone();
+        conn.move_vm(&MoveVm { vm: "vm-mail".into(), host: "host-b".into(), disks: vec![(vdi, "sr-nfs".into())], eject: None, running: true }).unwrap();
+        let plan = pool_plan(&conn, false, &[]);
+        let r = UpdateRun::new(Arc::new(Trace::default()));
+        let why = run_pool(&conn, &plan, &r, &|_, _| panic!("it must not restart")).unwrap_err();
+        assert!(why.contains("update plugin failed") && why.contains("No server is done") && why.contains("Stopped at: demo-host-01") && why.contains("Not touched: demo-host-02"), "{}", why);
+        assert!(!conn.host_in_maintenance("host-b").unwrap() && !conn.host_packages("host-b").unwrap().is_empty());
+        assert!(r.left().iter().any(|l| l.contains("demo-host-02")), "{:?}", r.left());
+    }
+
+    /// A server with nothing waiting but a restart owed only restarts (nothing is installed).
+    #[test]
+    fn a_server_owing_a_restart_only_restarts() {
+        let conn = crate::conn::DemoConnection::new();
+        let mut plan = host_plan(&conn, "host-a");
+        plan.updates = 0;
+        let r = UpdateRun::new(Arc::new(Trace::default()));
+        let said = run_host(&conn, &plan, &r, &|_, _| {}).unwrap();
+        assert!(said.starts_with("Restarted "), "{}", said);
+        assert!(!step_names(&r).iter().any(|s| s.contains("installing")), "{:?}", step_names(&r));
+        // (its packages are still waiting: none were installed)
+        assert!(!conn.host_packages("host-a").unwrap().is_empty());
+    }
+
+    /// What a rolling update may start with: every server on and read, none in maintenance mode,
+    /// something waiting; servers with nothing waiting are left out.
+    #[test]
+    fn the_pool_update_starts_only_when_every_server_is_known() {
+        let pk = |n: &str| PackageUpdate { name: n.into(), ..Default::default() };
+        let found = |a: usize, b: usize| vec![HostPackages { host: "host-a".into(), result: Ok((0..a).map(|i| pk(&format!("p{}", i))).collect()) }, HostPackages { host: "host-b".into(), result: Ok((0..b).map(|i| pk(&format!("q{}", i))).collect()) }];
+        let view = |f: Option<Vec<HostPackages>>| PoolView { xcp: true, hosts: vec![("host-a".into(), "tico".into(), true, false), ("host-b".into(), "pico".into(), true, false)], xcp_found: f, ..PoolView::default() };
+        // both waiting: both, coordinator first
+        let p = view(Some(found(2, 3))).xcp_pool_plan(true).unwrap();
+        assert_eq!((p.hosts.iter().map(|h| (h.name.as_str(), h.updates)).collect::<Vec<_>>(), p.skipped.len(), p.eject), (vec![("tico", 2), ("pico", 3)], 0, true));
+        // one with nothing waiting is left out
+        let p = view(Some(found(0, 3))).xcp_pool_plan(false).unwrap();
+        assert_eq!((p.hosts.len(), p.skipped.clone()), (1, vec!["tico".to_string()]));
+        // nothing waiting but a restart owed: it's in, with no updates
+        let mut v = view(Some(found(0, 0)));
+        v.hosts[1].3 = true;
+        let p = v.xcp_pool_plan(false).unwrap();
+        assert_eq!(p.hosts.iter().map(|h| (h.name.as_str(), h.updates)).collect::<Vec<_>>(), vec![("pico", 0)]);
+        // nothing at all
+        assert!(view(Some(found(0, 0))).xcp_pool_plan(false).unwrap_err().contains("Nothing is waiting"));
+        // not read, one couldn't be read, one off, one in maintenance mode
+        assert!(view(None).xcp_pool_plan(false).unwrap_err().contains("haven't been read"));
+        let mut f = found(1, 1);
+        f[1].result = Err("It isn't answering.".into());
+        assert!(view(Some(f)).xcp_pool_plan(false).unwrap_err().contains("pico's updates couldn't be read"));
+        let mut v = view(Some(found(1, 1)));
+        v.hosts[1].2 = false;
+        assert!(v.xcp_pool_plan(false).unwrap_err().contains("pico is off"));
+        let mut v = view(Some(found(1, 1)));
+        v.in_maintenance = vec!["host-b".into()];
+        assert!(v.xcp_pool_plan(false).unwrap_err().contains("pico is in maintenance mode"));
     }
 }
