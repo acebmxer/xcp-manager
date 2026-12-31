@@ -37,16 +37,24 @@ As root, leave out `sudo`. [linux.sh](linux.sh), for Debian, Ubuntu, Rocky/Alma/
 openSUSE and Arch (with systemd):
 
 - installs **XCP-ng's guest agent** (xe-guest-utilities, what tells XCP-ng the VM's IP addresses,
-  memory in use and system) from the system's own package repositories, so every VM made from
-  the template has it. Where it comes from, as XCP-ng's docs give it: Ubuntu's `xe-guest-utilities`;
-  Fedora's `xe-guest-utilities-latest`; on Rocky, Alma and RHEL the same package from EPEL,
-  which must already be set up (the script doesn't add repositories). Debian, openSUSE and Arch
-  have no package in their repositories: the script says so and leaves the agent out (XCP-ng's
-  docs, <https://docs.xcp-ng.org/vms/>, have the other way, the guest tools ISO). An agent already
-  on the VM, from whichever source, is left as it is; nothing is downloaded from anywhere else.
-  The package manager updates it with the system's other updates. Only on an XCP-ng VM, and
-  with apt, dnf, yum or zypper. The service is turned on, and on at every start. The drivers
-  themselves (disks, network) are in the kernel, which the system's updates keep up to date;
+  memory in use and system), the way XCP-ng's docs
+  (<https://docs.xcp-ng.org/vms/#linux-guest-tools>) and the author's other tools
+  (linux_util, install_xen_orchestra) do, in this order:
+  1. the **guest tools ISO** in the VM's DVD drive: its `Linux/install.sh`, told the system
+     (`-d`, `-m`) where it doesn't know it itself (Ubuntu's relatives, Fedora, Rocky/Alma/RHEL);
+  2. else the `xe-guest-utilities_*.tgz` on that ISO, unpacked into `/etc` and `/usr` (what
+     Arch and openSUSE need);
+  3. else the system's own **package**: `xe-guest-utilities` with apt, `xe-guest-utilities-latest`
+     with dnf/yum (on Rocky, Alma and RHEL after installing `epel-release`, where it lives),
+     pacman's and zypper's own name where their repositories have one.
+
+  Each step counts only when `xe-daemon` is on the disk afterwards. The ISO has to be put in the
+  VM's DVD drive from outside the VM, in XCP-ng or Xen Orchestra (it is `guest-tools.iso` in the
+  ISO storage). With no ISO and no package, the script says so and carries on with the rest
+  (run it again later with `--agent-only`). An agent already on the VM, from whichever source, is
+  left as it is. The service is turned on, at every start, and checked running. Only on an
+  XCP-ng VM. Nothing is downloaded from xenserver.com. The drivers themselves (disks, network)
+  are in the kernel, which the system's updates keep up to date;
 - clears the **machine ID** (`/etc/machine-id`, and D-Bus's copy): each VM makes its own when it
   first starts, and its DHCP client ID with it;
 - removes the **SSH host keys**: each VM makes its own. Debian's and Ubuntu's SSH doesn't do that

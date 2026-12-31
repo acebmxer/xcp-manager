@@ -2,7 +2,7 @@
 # Generalizes a Linux VM before it's made a template, so the VMs made from it don't clash: each
 # one gets its own machine ID (and with it its own DHCP client ID), its own SSH host keys, and no
 # leftovers tied to the template's network cards. First it installs XCP-ng's guest agent from the
-# system's own package repositories, where it has the package, so they all have it. Then it shuts
+# guest tools ISO or the system's own package, so they all have it. Then it shuts
 # the VM down.
 #
 # Simple VM Manager's Make Template shows the command that runs it, to paste in the VM's terminal
@@ -53,10 +53,19 @@ run() {
 
 # 0. XCP-ng's guest agent (xe-guest-utilities): what tells XCP-ng a VM's IP addresses, its memory in
 #    use and its system. (Its drivers, for disks and network, are in the kernel, which the system's
-#    own updates keep up to date.) It comes from the system's own package repositories, where it
-#    has the package (XCP-ng's docs, docs.xcp-ng.org/vms): Ubuntu's, as xe-guest-utilities;
-#    Fedora's, and EPEL's on Rocky/Alma/RHEL, as xe-guest-utilities-latest. Nothing is downloaded
-#    from anywhere else, and an agent already here, whichever way it got here, is left as it is.
+#    own updates keep up to date.) Installed as xcp-manager's author's other tools do it,
+#    linux_util's lib/installers/xen_guest_utilities.sh and install_xen_orchestra's
+#    tpl_prep_fedora, in the same order and by the same commands (XCP-ng's docs,
+#    https://docs.xcp-ng.org/vms/#linux-guest-tools):
+#      1. the guest tools ISO in the VM's DVD drive: its Linux/install.sh, told the system with
+#         -d and -m where it doesn't know it by itself;
+#      2. else the xe-guest-utilities_*.tgz on that ISO, unpacked into /etc and /usr;
+#      3. else the system's own package (epel-release first on Rocky/Alma/RHEL).
+#    Each step is checked by xe-daemon being on the disk, not by its exit status. An agent already
+#    here, whichever way it got here, is left as it is. This differs from those two where it has to:
+#    it runs as root and asks nothing (it's piped into bash, so it has no keyboard), it mounts the
+#    ISO on a folder of its own instead of /mnt, and it carries on without the agent when no step
+#    works, so the rest of the generalizing is done.
 
 # Whether this is a VM on XCP-ng (or Xen): any of the signs, as a VM's kernel may show only
 # some of them (/proc/xen only once xenfs is loaded, /sys/hypervisor only where it's built in)
@@ -66,30 +75,54 @@ is_xen() {
     grep -qsi '^xen' /sys/class/dmi/id/sys_vendor
 }
 
-# The agent's version installed here, if any (the package is xe-guest-utilities, or on Fedora and
-# EPEL xe-guest-utilities-latest)
+# The agent's version installed here, if any (the packages linux_util knows: xe-guest-utilities, or
+# on Fedora and EPEL xe-guest-utilities-latest, or the Rust xen-guest-agent)
 agent_installed() {
-    if command -v dpkg-query >/dev/null; then
-        dpkg-query -W -f='${Status} ${Version}\n' xe-guest-utilities 2>/dev/null | awk '$3 == "installed" { print $4 }'
-    elif command -v rpm >/dev/null; then
-        local p
-        for p in xe-guest-utilities xe-guest-utilities-latest; do
+    local p
+    for p in xe-guest-utilities xen-guest-agent xe-guest-utilities-latest; do
+        if command -v dpkg-query >/dev/null; then
+            dpkg-query -W -f='${Status} ${Version}\n' "$p" 2>/dev/null | awk '$3 == "installed" { print $4 }' | grep . && return
+        elif command -v rpm >/dev/null; then
             rpm -q --quiet "$p" && rpm -q --qf '%{VERSION}-%{RELEASE}\n' "$p" | sort -V | tail -n 1 && return
-        done
-    fi
+        elif command -v pacman >/dev/null; then
+            pacman -Q "$p" 2>/dev/null | awk '{ print $2 }' | grep . && return
+        fi
+    done
 }
 
-# The agent's service on, and on at every start: Fedora's and EPEL's packages leave it off, and
-# Ubuntu's names it xe-daemon
+# Whether the agent is on the disk (the ISO and the packages all bring xe-daemon), as install_xen_orchestra
+# checks it
+guest_tools_present() {
+    command -v xe-daemon >/dev/null 2>&1 || [[ -x /usr/sbin/xe-daemon || -x /usr/bin/xe-daemon ]]
+}
+
+# The service that runs it: the ISO's and the Fedora/EPEL packages' xe-linux-distribution, Ubuntu's
+# xe-daemon, the Rust one's xen-guest-agent
+guest_service() {
+    local s
+    for s in xe-linux-distribution xe-daemon xen-guest-agent; do
+        systemctl cat "$s.service" >/dev/null 2>&1 && { echo "$s"; return; }
+    done
+}
+
+# The service on, and on at every start (the packages of Fedora and EPEL leave it off); and checked
+# running, as linux_util's _verify_xen_services does (a minute's patience at most)
 agent_running() {
     [[ -d /run/systemd/system ]] || return 0
-    local unit
-    for unit in xe-linux-distribution xe-daemon; do
-        systemctl cat "$unit.service" >/dev/null 2>&1 || continue
-        systemctl enable --now "$unit.service" >/dev/null 2>&1 \
-            || warn "XCP-ng's agent didn't start: see systemctl status $unit"
-        return
+    local svc n
+    systemctl daemon-reload 2>/dev/null
+    svc=$(guest_service)
+    if [[ -z $svc ]]; then
+        warn "The guest agent has no systemd service here: it may need starting by hand"
+        return 0
+    fi
+    systemctl enable "$svc.service" >/dev/null 2>&1
+    systemctl start "$svc.service" >/dev/null 2>&1
+    for n in 1 2 3 4 5 6; do
+        systemctl is-active --quiet "$svc.service" && return 0
+        sleep 5
     done
+    warn "The guest agent's service ($svc) isn't running: see systemctl status $svc"
 }
 
 # A step of the agent's that failed: the VM stays on, so it's seen
@@ -98,21 +131,88 @@ agent_fail() {
     AGENT_FAILED=1
 }
 
-# The package manager's own name for the agent, if the system's repositories have it (the lists
-# refreshed first where they'd be empty, as on a fresh Debian or Ubuntu): "apt xe-guest-utilities",
-# "dnf xe-guest-utilities-latest"... Nothing when they don't.
-agent_package() {
-    if command -v apt-get >/dev/null && command -v apt-cache >/dev/null; then
-        [[ -n $DRY ]] || apt-get update -qq >/dev/null 2>&1
-        apt-cache policy xe-guest-utilities 2>/dev/null | awk '/Candidate:/ && $2 != "(none)" { found = 1 } END { exit !found }' \
-            && echo "apt xe-guest-utilities"
-    elif command -v dnf >/dev/null || command -v yum >/dev/null; then
-        local m=dnf
-        command -v dnf >/dev/null || m=yum
-        "$m" -q list available xe-guest-utilities-latest >/dev/null 2>&1 && echo "$m xe-guest-utilities-latest"
-    elif command -v zypper >/dev/null; then
-        zypper -q search -x xe-guest-utilities >/dev/null 2>&1 && echo "zypper xe-guest-utilities"
+# The system's family, as linux_util's detect_distro names it: debian, fedora, rhel, arch, suse
+# (GDISTRO is its id in /etc/os-release, GMAJOR its major version)
+guest_family() {
+    local ID= ID_LIKE= VERSION_ID=
+    [[ -f /etc/os-release ]] && . /etc/os-release
+    GDISTRO=$ID
+    GMAJOR=${VERSION_ID%%.*}
+    case $ID in
+        ubuntu | kubuntu | debian | linuxmint | pop | elementary | zorin | kali | neon) GFAMILY=debian ;;
+        fedora) GFAMILY=fedora ;;
+        rhel | centos | rocky | alma | ol | almalinux) GFAMILY=rhel ;;
+        arch | manjaro | endeavouros | garuda | artix | cachyos) GFAMILY=arch ;;
+        opensuse-leap | opensuse-tumbleweed | sles | opensuse-microos | opensuse) GFAMILY=suse ;;
+        *)
+            case $ID_LIKE in
+                *debian* | *ubuntu*) GFAMILY=debian ;;
+                *fedora* | *rhel*) GFAMILY=fedora ;;
+                *arch*) GFAMILY=arch ;;
+                *suse*) GFAMILY=suse ;;
+                *) GFAMILY= ;;
+            esac
+            ;;
+    esac
+}
+
+# 1 and 2: from the guest tools ISO in the DVD drive, if there is one. Mounted on a folder of its
+# own, and unmounted at the end. Returns 1 when there's no disc to mount, 2 when there is one that
+# installed nothing.
+agent_from_iso() {
+    local mnt flags= tgz
+    mnt=$(mktemp -d) || return 1
+    if ! mount -o ro /dev/cdrom "$mnt" 2>/dev/null; then
+        rmdir "$mnt"
+        return 1
     fi
+    # install.sh knows Debian, CentOS, RHEL, SLES and Ubuntu by name: the others are told (-d, -m)
+    case $GFAMILY in
+        debian) [[ $GDISTRO == ubuntu || $GDISTRO == debian ]] || flags="-d ubuntu -m $GMAJOR" ;;
+        rhel) flags="-d rhel -m $GMAJOR" ;;
+        fedora) flags="-d fedora -m $GMAJOR" ;;
+    esac
+    if [[ -f $mnt/Linux/install.sh ]]; then
+        # shellcheck disable=SC2086
+        bash "$mnt/Linux/install.sh" -n $flags </dev/null >/dev/null 2>&1
+        if guest_tools_present; then
+            umount "$mnt" 2>/dev/null
+            rmdir "$mnt" 2>/dev/null
+            return 0
+        fi
+    fi
+    # (the ISO's own archive: "_all.tgz" in the docs, named for the processor on the 8.3 ISO)
+    tgz=$(find "$mnt/Linux/" \( -name 'xe-guest-utilities_*_all.tgz' -o -name "xe-guest-utilities_*_$(uname -m).tgz" \) 2>/dev/null | head -n 1)
+    if [[ -n $tgz ]]; then
+        # (into / with tar, which follows /usr/sbin where it's a link to /usr/bin, as it is on
+        # Fedora and Arch: their cp -a stops there)
+        tar -xzf "$tgz" -C / --keep-directory-symlink --no-same-owner 2>/dev/null
+        if guest_tools_present; then
+            umount "$mnt" 2>/dev/null
+            rmdir "$mnt" 2>/dev/null
+            return 0
+        fi
+    fi
+    umount "$mnt" 2>/dev/null
+    rmdir "$mnt" 2>/dev/null
+    return 2
+}
+
+# 3: the system's own package, as linux_util's _install_from_repository (epel-release first on
+# the RHEL family, as it does)
+agent_from_package() {
+    export DEBIAN_FRONTEND=noninteractive
+    case $GFAMILY in
+        debian) apt-get update -q >/dev/null 2>&1; apt-get install -y xe-guest-utilities >/dev/null 2>&1 ;;
+        rhel)
+            yum install -y epel-release >/dev/null 2>&1
+            yum install -y xe-guest-utilities-latest >/dev/null 2>&1 || yum install -y xe-guest-utilities >/dev/null 2>&1
+            ;;
+        fedora) dnf install -y xe-guest-utilities-latest >/dev/null 2>&1 || dnf install -y xe-guest-utilities >/dev/null 2>&1 ;;
+        arch) pacman -S --noconfirm xe-guest-utilities >/dev/null 2>&1 ;;
+        suse) zypper --non-interactive install xe-guest-utilities >/dev/null 2>&1 ;;
+    esac
+    guest_tools_present
 }
 
 agent() {
@@ -121,34 +221,34 @@ agent() {
         none "Not an XCP-ng VM: its agent left out"
         return
     fi
-    local have found manager pkg log
+    local have
     have=$(agent_installed)
-    if [[ -n $have ]]; then
-        done_ "The guest agent is installed ($have): left as it is"
+    if [[ -n $have ]] || guest_tools_present; then
+        done_ "The guest agent is installed${have:+ ($have)}: left as it is"
         [[ -n $DRY ]] || agent_running
         return
     fi
-    found=$(agent_package)
-    if [[ -z $found ]]; then
-        warn "This system's repositories have no XCP-ng guest agent: left out (see https://docs.xcp-ng.org/vms/)"
-        return
-    fi
-    read -r manager pkg <<<"$found"
     if [[ -n $DRY ]]; then
-        would "$manager install -y $pkg"
+        would "install XCP-ng's guest agent: from the guest tools ISO in the DVD drive, else from the system's package"
         return
     fi
-    log=$(mktemp) || {
-        agent_fail "Couldn't make a temporary file for XCP-ng's guest agent: left as it was"; return
-    }
-    if DEBIAN_FRONTEND=noninteractive "$manager" install -y "$pkg" >"$log" 2>&1; then
-        agent_running
-        done_ "XCP-ng's guest agent installed ($(agent_installed))"
+    guest_family
+    local iso=0
+    agent_from_iso || iso=$?
+    if ((iso == 0)); then
+        done_ "XCP-ng's guest agent installed from the guest tools ISO"
+    elif agent_from_package; then
+        done_ "XCP-ng's guest agent installed from the system's package"
     else
-        tail -n 5 "$log" | sed 's/^/      /'
-        agent_fail "Couldn't install XCP-ng's guest agent ($pkg): left as it was"
+        if ((iso == 2)); then
+            warn "XCP-ng's guest agent isn't installed: the disc in the DVD drive didn't install it, and this system has no package for it."
+        else
+            warn "XCP-ng's guest agent isn't installed: no guest tools ISO in the DVD drive, and this system has no package for it."
+        fi
+        warn "Insert guest-tools.iso in the VM's DVD drive (from outside it, in XCP-ng or Xen Orchestra), then run this again with: sudo bash -s -- --agent-only"
+        return
     fi
-    rm -f "$log"
+    agent_running
 }
 
 # 1. Machine ID. Left empty, systemd makes a new one when the VM first starts. DHCP client IDs,

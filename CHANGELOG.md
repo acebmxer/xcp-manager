@@ -118,11 +118,11 @@ All notable changes to xcp-manager are listed here. The format follows
 
 ### Changed
 
-- The Linux command of Make Template installs XCP-ng's guest agent from the system's own package
-  repositories (Ubuntu's `xe-guest-utilities`; Fedora's, and EPEL's on Rocky, Alma and RHEL,
-  `xe-guest-utilities-latest`) in place of downloading XenServer's from xenserver.com, and
-  leaves an agent already on the VM alone. Where the repositories have no package (Debian,
-  openSUSE, Arch, or Rocky/Alma without EPEL) it says so and leaves the agent out.
+- The Linux command of Make Template installs XCP-ng's guest agent as XCP-ng's docs and the
+  author's other tools do, in place of downloading XenServer's from xenserver.com: from the
+  guest tools ISO in the VM's DVD drive (its installer, else the archive on it), else from the
+  system's own package (with EPEL first on Rocky, Alma and RHEL). An agent already on the VM is
+  left alone. With no ISO and no package it says so and goes on with the rest.
 - The app's texts, the package descriptions and the Helper VM's name its product XCP-ng, where
   they said XenServer or XenServer / XCP-ng: messages, file-dialog names, the About text, the
   consoles' server labels. Names that are really XenServer's, like XenServer VM Tools, stay.
