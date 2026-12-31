@@ -151,6 +151,12 @@ All notable changes to xcp-manager are listed here. The format follows
   the five security warnings the build had to skip. The app looks and works as before; the one
   difference is that curves of a quarter or half a pixel (a few corner radii and margins) are now
   whole pixels. Saved passwords stay in the keychain under the same names.
+- The window opens tall enough to show all of Settings (but never bigger than the screen), and
+  opens at the size it was last left at. A window that is too short for a dialog now scrolls it
+  (Settings and the pool's Updates keep their buttons in view; every other dialog scrolls whole). A maximized window isn't remembered as the normal size.
+- Settings and About say what kind of install this copy is after the version ("0.1.0 beta 7,
+  AppImage"; Fedora package, Debian package, Arch package or Windows), also where it can't update
+  itself. A copy built from the source shows only the version.
 - The generalize scripts name xcp-manager and link to its repository, not the original app's, and
   the command in their README fetches this project's script. The page comparing the app with
   XenCenter describes xcp-manager and XCP-ng.

@@ -233,6 +233,17 @@ impl How {
         }
     }
 
+    /// The kind of install, in words.
+    pub fn words(&self) -> &'static str {
+        match self {
+            How::AppImage(_) => "AppImage",
+            How::Windows(_) => "Windows",
+            How::Package(Pkg::Rpm, _) => "Fedora package",
+            How::Package(Pkg::Deb, _) => "Debian package",
+            How::Package(Pkg::Arch, _) => "Arch package",
+        }
+    }
+
     /// The program to start once it's updated.
     pub fn program(&self) -> &Path {
         match self {
@@ -257,39 +268,80 @@ pub fn how() -> Result<How, String> {
 }
 
 fn find_how() -> Result<How, String> {
-    let exe = this_program().map_err(|_| "This copy can't tell where it is installed.".to_string())?;
-    if cfg!(windows) {
-        let folder = exe.parent().ok_or("This copy can't tell where it is installed.")?;
-        if std::env::consts::ARCH != "x86_64" {
-            return Err("There's no Windows version for this kind of computer to update to yet.".into());
+    let Some(how) = find_kind() else {
+        return Err(if this_program().is_err() {
+            "This copy can't tell where it is installed.".to_string()
+        } else if !cfg!(windows) && !cfg!(target_os = "linux") {
+            "This copy can't update itself on this system yet: get the new version from the release page.".to_string()
+        } else {
+            "This copy was built from the source (or isn't from a package): update it the way it was built.".to_string()
+        });
+    };
+    match &how {
+        How::Windows(exe) => {
+            let folder = exe.parent().ok_or("This copy can't tell where it is installed.")?;
+            if std::env::consts::ARCH != "x86_64" {
+                return Err("There's no Windows version for this kind of computer to update to yet.".into());
+            }
+            if !writable(folder) {
+                return Err(format!("This copy can't replace itself where it is: its folder ({}) isn't one you can write to. Run it from a folder you can, or update it by hand.", folder.display()));
+            }
         }
-        if !writable(folder) {
-            return Err(format!("This copy can't replace itself where it is: its folder ({}) isn't one you can write to. Run it from a folder you can, or update it by hand.", folder.display()));
+        How::AppImage(file) => {
+            let folder = file.parent().ok_or("This copy can't tell where it is installed.")?;
+            if !writable(folder) {
+                return Err("This copy can't replace itself where it is (its folder isn't one you can write to). Move it to one you can, or update it by hand.".into());
+            }
         }
-        return Ok(How::Windows(exe));
-    }
-    if !cfg!(target_os = "linux") {
-        return Err("This copy can't update itself on this system yet: get the new version from the release page.".into());
-    }
-    if let Some(image) = appimage_path() {
-        let file = image.canonicalize().map_err(|_| "This copy can't tell where it is installed.".to_string())?;
-        let folder = file.parent().ok_or("This copy can't tell where it is installed.")?;
-        if !writable(folder) {
-            return Err("This copy can't replace itself where it is (its folder isn't one you can write to). Move it to one you can, or update it by hand.".into());
-        }
-        return Ok(How::AppImage(file));
-    }
-    if exe.starts_with("/usr/") {
-        if let Some(kind) = Pkg::owning(&exe) {
+        How::Package(kind, _) => {
             let (bin, name) = kind.manager();
             let missing = [("/usr/bin/pkexec", "pkexec (the system's password prompt)"), (bin, name)].into_iter().find(|(p, _)| !Path::new(p).exists());
-            return match missing {
-                Some((_, what)) => Err(format!("This copy was installed by a package, which is updated with {}, and this computer doesn't have it. Update it the way you installed it.", what)),
-                None => Ok(How::Package(kind, exe)),
-            };
+            if let Some((_, what)) = missing {
+                return Err(format!("This copy was installed by a package, which is updated with {}, and this computer doesn't have it. Update it the way you installed it.", what));
+            }
         }
     }
-    Err("This copy was built from the source (or isn't from a package): update it the way it was built.".into())
+    Ok(how)
+}
+
+/// What kind of install this copy is, whether or not it can update itself (None: built from the
+/// source, or not told apart). The one place that works it out; `how()` and the label use it.
+fn find_kind() -> Option<How> {
+    let exe = this_program().ok()?;
+    if cfg!(windows) {
+        return Some(How::Windows(exe));
+    }
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    if let Some(image) = appimage_path() {
+        return Some(How::AppImage(image.canonicalize().ok()?));
+    }
+    if exe.starts_with("/usr/") {
+        return Pkg::owning(&exe).map(|kind| How::Package(kind, exe));
+    }
+    None
+}
+
+/// This copy's version in words, with the kind of install after it where there is one ("0.1.0 beta 7,
+/// AppImage"), for Settings and About.
+pub fn this_copy_label() -> String {
+    label(&Version::this_copy().words(), kind_words())
+}
+
+fn label(version: &str, kind: Option<&str>) -> String {
+    match kind {
+        Some(k) => format!("{}, {}", version, k),
+        None => version.to_string(),
+    }
+}
+
+/// The kind of install this copy is, in words for the window (AppImage, Fedora package, Debian
+/// package, Arch package, Windows); None for a copy built from the source. Shown even where the
+/// copy can't update itself.
+pub fn kind_words() -> Option<&'static str> {
+    static KIND: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *KIND.get_or_init(|| find_kind().map(|h| h.words()))
 }
 
 /// The AppImage this copy runs from (APPIMAGE, which the AppImage's runtime sets).
@@ -495,6 +547,19 @@ mod tests {
     use std::net::TcpListener;
 
     /// Replaced while it runs, it's still found: by the file now in its place.
+    #[test]
+    fn the_kind_of_install_is_named_after_the_version() {
+        let p = PathBuf::from("/x");
+        assert_eq!(How::AppImage(p.clone()).words(), "AppImage");
+        assert_eq!(How::Windows(p.clone()).words(), "Windows");
+        assert_eq!(How::Package(Pkg::Rpm, p.clone()).words(), "Fedora package");
+        assert_eq!(How::Package(Pkg::Deb, p.clone()).words(), "Debian package");
+        assert_eq!(How::Package(Pkg::Arch, p).words(), "Arch package");
+        assert_eq!(label("0.1.0 beta 7", Some("AppImage")), "0.1.0 beta 7, AppImage");
+        // a copy built from the source says only its version
+        assert_eq!(label("0.1.0 beta 7", None), "0.1.0 beta 7");
+    }
+
     #[test]
     fn a_replaced_program_is_still_found() {
         let me = std::env::current_exe().unwrap();

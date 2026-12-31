@@ -166,9 +166,11 @@ fn main() -> eframe::Result {
 
     conn::VIEW_ONLY.store(shot.is_none() && app::saved_view_only(), std::sync::atomic::Ordering::Relaxed);
 
+    // (a screenshot never reads the saved size: it has its own)
+    let opening = if shot.is_some() { [1180.0, 740.0] } else { app::opening_size() };
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1180.0, 740.0])
-        .with_min_inner_size([760.0, 480.0])
+        .with_inner_size(opening)
+        .with_min_inner_size([app::WINDOW_LEAST.0, app::WINDOW_LEAST.1])
         .with_title("xcp-manager")
         // Wayland app id / X11 class: matches packaging/xcp-manager.desktop (Hyprland, GNOME, KDE)
         .with_app_id("xcp-manager")

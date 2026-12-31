@@ -978,6 +978,13 @@ pub struct App {
     theme_mode: ThemeMode,
     /// The interface's size (egui's zoom factor), kept in the settings.
     zoom: f32,
+    /// The window's size as last seen (not maximized), in logical pixels; kept in the settings once
+    /// it has stayed so for a second.
+    window: Option<(f32, f32)>,
+    /// When it last changed and isn't saved yet.
+    window_changed: Option<Instant>,
+    /// The window has been fitted to its screen (once, as it opens).
+    window_fitted: bool,
     /// Look for a newer version as the app starts (Settings).
     check_updates: bool,
     /// Updates may be to a beta, and a beta goes back to the stable version when that's off.
@@ -1209,6 +1216,9 @@ impl App {
             sidebar_open: start.sidebar_open.unwrap_or(saved.sidebar_open),
             theme_mode,
             zoom: saved.zoom,
+            window: saved.window,
+            window_changed: None,
+            window_fitted: false,
             check_updates: saved.updates,
             check_betas: saved.betas,
             update_checking: false,
@@ -1373,9 +1383,51 @@ impl App {
         self.applied_dark = Some(dark);
     }
 
+    /// The window's size is kept in the settings (not while it's maximized or full screen, and
+    /// never for a screenshot), and a window that opens bigger than its screen is made to fit it.
+    fn keep_window_size(&mut self, ctx: &egui::Context) {
+        if self.shot_path.is_some() {
+            return;
+        }
+        let (inner, monitor, big) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.inner_rect, v.monitor_size, v.maximized.unwrap_or(false) || v.fullscreen.unwrap_or(false))
+        });
+        let Some(inner) = inner else { return };
+        // (egui's points are the window's logical pixels divided by the zoom)
+        let zoom = ctx.zoom_factor();
+        let size = (inner.width() * zoom, inner.height() * zoom);
+        if !self.window_fitted {
+            self.window_fitted = true;
+            if let Some(m) = monitor.filter(|_| !big) {
+                // (less than the screen's height: its title bar and panels)
+                let room = (m.x * zoom, (m.y * zoom - 80.0).max(WINDOW_LEAST.1));
+                if size.0 > room.0 || size.1 > room.1 {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(size.0.min(room.0) / zoom, size.1.min(room.1) / zoom)));
+                    return;
+                }
+            }
+        }
+        if big {
+            return;
+        }
+        if self.window.map_or(true, |w| (w.0 - size.0).abs() > 1.5 || (w.1 - size.1).abs() > 1.5) {
+            self.window = Some(size);
+            self.window_changed = Some(Instant::now());
+        }
+        if let Some(t) = self.window_changed {
+            if t.elapsed() >= Duration::from_secs(1) {
+                self.window_changed = None;
+                self.save_settings();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(1100));
+            }
+        }
+    }
+
     fn save_settings(&self) {
         if self.shot_path.is_none() {
-            save_settings(&Settings { theme: self.theme_mode, sidebar_open: self.sidebar_open, zoom: self.zoom, updates: self.check_updates, betas: self.check_betas, repair: self.auto_repair, clipboard: self.share_clipboard, view_only: crate::conn::view_only() });
+            save_settings(&Settings { theme: self.theme_mode, sidebar_open: self.sidebar_open, zoom: self.zoom, updates: self.check_updates, betas: self.check_betas, repair: self.auto_repair, clipboard: self.share_clipboard, view_only: crate::conn::view_only(), window: self.window });
         }
     }
 
@@ -5863,7 +5915,7 @@ impl App {
                 Intent::About => {
                     self.dialog = Dialog::Message {
                         title: "About".into(),
-                        text: format!("xcp-manager {}\n\nBased on Simple VM Manager (MIT).\n\n{}", update::Version::this_copy().words(), "A simpler console for virtualization servers: add servers, browse their pools, servers, virtual machines, storage and networks, and start, stop, restart, suspend or resume virtual machines.\n\nRuns on Windows, Linux and macOS, in a light or dark theme. It talks to servers over HTTPS (port 443) and accepts their certificates without asking."),
+                        text: format!("xcp-manager {}\n\nBased on Simple VM Manager (MIT).\n\n{}", update::this_copy_label(), "A simpler console for virtualization servers: add servers, browse their pools, servers, virtual machines, storage and networks, and start, stop, restart, suspend or resume virtual machines.\n\nRuns on Windows, Linux and macOS, in a light or dark theme. It talks to servers over HTTPS (port 443) and accepts their certificates without asking."),
                     }
                 }
             }
@@ -10717,6 +10769,7 @@ impl App {
             Dialog::Settings { startup } => {
                 dialog_window(ctx, "Settings").show(ctx, |ui| {
                     ui.set_width(440.0);
+                    dialog_body(ui, ctx, |ui| {
                     let label_w = 70.0;
                     let heading = |ui: &mut Ui, text: &str| {
                         ui.label(egui::RichText::new(text).font(FontId::new(14.0, FontFamily::Name("bold".into()))).color(pal.ink));
@@ -10834,8 +10887,9 @@ impl App {
                         if let Some(n) = &update_note {
                             ui.add(egui::Label::new(egui::RichText::new(n.as_str()).size(12.5).color(pal.ink_soft)).wrap());
                         } else {
-                            ui.label(egui::RichText::new(format!("This is version {}.", update::Version::this_copy().words())).size(12.5).color(pal.ink_soft));
+                            ui.label(egui::RichText::new(format!("This is version {}.", update::this_copy_label())).size(12.5).color(pal.ink_soft));
                         }
+                    });
                     });
                     ui.add_space(14.0);
                     dialog_buttons(ui, |ui| {
@@ -11559,6 +11613,7 @@ impl eframe::App for App {
             self.zoom = zoom;
             self.save_settings();
         }
+        self.keep_window_size(ctx);
         let pal = self.pal;
         // the window shows again: what was put off while it couldn't be seen is done now
         crate::shown::note_frame(ctx);
@@ -12488,6 +12543,9 @@ impl eframe::App for App {
     /// Closing: each server's session is ended there (logged out), all at once and for three
     /// seconds at most, rather than left for the server to drop a day later.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.window_changed.take().is_some() {
+            self.save_settings();
+        }
         self.log_out_all(Duration::from_secs(3));
     }
 }
@@ -12517,13 +12575,57 @@ pub(crate) const FIELD_HEIGHT: f32 = 26.0;
 pub(crate) const LABEL_WIDTH: f32 = 80.0;
 pub(crate) const GROUP_INSET: f32 = 11.0; // a group box's margin plus its 1px border
 
-/// A dialog window: centred, fixed size, with room around its contents.
-pub(crate) fn dialog_window(ctx: &egui::Context, title: &str) -> egui::Window<'static> {
-    egui::Window::new(title.to_string())
-        .collapsible(false)
-        .resizable(false)
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .frame(egui::Frame::window(&ctx.style()).inner_margin(egui::Margin::from(13.0)))
+/// What a dialog needs round its body: its title bar, margins and one row of buttons.
+const DIALOG_CHROME: f32 = 150.0;
+
+/// What a dialog's title bar and margins take.
+const DIALOG_TITLE: f32 = 80.0;
+
+/// A dialog window: centred, fixed size, with room around its contents. Where the window is too
+/// short for the contents they scroll (the title stays in view). A dialog that can be that tall puts
+/// its body in `dialog_body` too, so its buttons stay in view.
+pub(crate) fn dialog_window(ctx: &egui::Context, title: &str) -> DialogWindow {
+    DialogWindow {
+        window: egui::Window::new(title.to_string())
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .frame(egui::Frame::window(&ctx.style()).inner_margin(egui::Margin::from(13.0))),
+        room: (ctx.screen_rect().height() - DIALOG_TITLE).max(100.0),
+    }
+}
+
+/// What `dialog_window` gives back: an egui window that scrolls its contents where they're taller
+/// than the room.
+pub(crate) struct DialogWindow {
+    window: egui::Window<'static>,
+    room: f32,
+}
+
+impl DialogWindow {
+    pub(crate) fn id(mut self, id: egui::Id) -> Self {
+        self.window = self.window.id(id);
+        self
+    }
+
+    pub(crate) fn show<R>(self, ctx: &egui::Context, add: impl FnOnce(&mut Ui) -> R) -> Option<egui::InnerResponse<Option<R>>> {
+        let room = self.room;
+        self.window.show(ctx, |ui| {
+            // (the window is centred, so the room egui offers it is only what is left below its
+            // first place: told it may be as tall as the screen, it is moved up to fit)
+            ui.set_max_height(ctx.screen_rect().height());
+            egui::ScrollArea::vertical().max_height(room).auto_shrink([true, true]).show(ui, add).inner
+        })
+    }
+}
+
+/// A dialog's body, which scrolls where the window is too short for it, so what comes after it (the
+/// buttons) stays in view. Put the buttons outside it.
+pub(crate) fn dialog_body<R>(ui: &mut Ui, ctx: &egui::Context, add: impl FnOnce(&mut Ui) -> R) -> R {
+    // (the window is centred, so the room egui offers it is only what is left below its first place:
+    // told it may be as tall as the screen, it is moved up to fit)
+    ui.set_max_height(ctx.screen_rect().height());
+    egui::ScrollArea::vertical().max_height((ctx.screen_rect().height() - DIALOG_CHROME).max(100.0)).auto_shrink([false, true]).show(ui, add).inner
 }
 
 /// A left-aligned field label of fixed width, so the boxes after it line up.
@@ -13769,13 +13871,15 @@ struct Settings {
     /// The consoles share the clipboard with this computer (copies come here; a Windows VM gets
     /// this computer's).
     clipboard: bool,
+    /// The window's size when it was last closed or resized (not maximized), in logical pixels.
+    window: Option<(f32, f32)>,
     /// Nothing that changes a server or a VM is sent.
     view_only: bool,
 }
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { theme: ThemeMode::System, sidebar_open: true, zoom: 1.0, updates: false, betas: false, repair: true, clipboard: true, view_only: true }
+        Settings { theme: ThemeMode::System, sidebar_open: true, zoom: 1.0, updates: false, betas: false, repair: true, clipboard: true, view_only: true, window: None }
     }
 }
 
@@ -13803,6 +13907,9 @@ fn settings_from(text: &str) -> Settings {
                 "repair" => s.repair = v.trim() != "off",
                 "clipboard" => s.clipboard = v.trim() != "off",
                 "view_only" => s.view_only = v.trim() != "off",
+                "window" => {
+                    s.window = v.trim().split_once('x').and_then(|(w, h)| Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?))).filter(|(w, h)| (WINDOW_LEAST.0..=10_000.0).contains(w) && (WINDOW_LEAST.1..=10_000.0).contains(h))
+                }
                 "zoom" => s.zoom = v.trim().parse::<f32>().ok().filter(|z| (0.5..=3.0).contains(z)).unwrap_or(1.0),
                 _ => {}
             }
@@ -13816,7 +13923,26 @@ fn save_settings(s: &Settings) {
     let _ = std::fs::create_dir_all(&dir);
     let on = |b: bool| if b { "on" } else { "off" };
     let text = format!("theme={}\nsidebar={}\nzoom={:.2}\nupdates={}\nbetas={}\nrepair={}\nclipboard={}\nview_only={}\n", s.theme.as_str(), if s.sidebar_open { "open" } else { "folded" }, s.zoom, on(s.updates), on(s.betas), on(s.repair), on(s.clipboard), on(s.view_only));
-    let _ = std::fs::write(dir.join("settings.txt"), text);
+    let window = s.window.map(|(w, h)| format!("window={}x{}\n", w.round(), h.round())).unwrap_or_default();
+    let _ = std::fs::write(dir.join("settings.txt"), text + &window);
+}
+
+/// The least the window can be, in logical pixels (main.rs sets it as the window's minimum).
+pub(crate) const WINDOW_LEAST: (f32, f32) = (760.0, 480.0);
+
+/// How tall the Settings dialog is, in points (egui's pixels at zoom 1.0), as drawn in the demo:
+/// the window opens tall enough to show it whole.
+const SETTINGS_TALL: f32 = 940.0;
+
+/// The size the window opens at, in logical pixels: the last one used, else wide enough for the
+/// tree and a page and tall enough for all of Settings (at the saved zoom). Never bigger than the
+/// screen: that is seen to once the window is open (`keep_window_size`).
+pub(crate) fn opening_size() -> [f32; 2] {
+    let saved = load_settings();
+    match saved.window {
+        Some((w, h)) => [w, h],
+        None => [1180.0, (SETTINGS_TALL * saved.zoom).max(740.0)],
+    }
 }
 
 /// Earlier servers and the account used on each, newest first.
@@ -14054,6 +14180,17 @@ fn setup_fonts(ctx: &egui::Context) {
 mod tests {
     /// Looking for new versions and betas are off unless a saved file says on: a copy that saved
     /// its choice keeps it.
+    #[test]
+    fn the_windows_size_is_kept_and_a_wrong_one_is_not() {
+        assert_eq!(settings_from("").window, None);
+        assert_eq!(settings_from("window=1180x900\n").window, Some((1180.0, 900.0)));
+        assert_eq!(settings_from("window=1180.5x900\n").window, Some((1180.5, 900.0)));
+        // too small to be the window's, too big to be a screen, or not a size
+        for bad in ["window=100x100", "window=1180x20000", "window=wide", "window=1180", "window=1180xhigh"] {
+            assert_eq!(settings_from(bad).window, None, "{}", bad);
+        }
+    }
+
     #[test]
     fn updates_and_betas_are_off_unless_saved_on() {
         let (new, saved_on, saved_off, betas) = (settings_from(""), settings_from("theme=dark\nupdates=on\n"), settings_from("updates=off\nbetas=off\n"), settings_from("updates=on\nbetas=on\n"));

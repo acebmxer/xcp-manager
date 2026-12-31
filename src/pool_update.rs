@@ -5,7 +5,7 @@
 //! the update stops before that server instead, checked for every server before anything starts.
 //! It starts when told to, or at a day and time chosen here (update_schedule.rs).
 
-use crate::app::{FrameLine, dialog_button, dialog_buttons, dialog_window, Look};
+use crate::app::{FrameLine, dialog_body, dialog_button, dialog_buttons, dialog_window, Look};
 use crate::conn::{Connection, Said, Trace};
 use crate::newvm::{alert, transcript};
 use crate::icons::paint_glyph;
@@ -1551,6 +1551,8 @@ impl PoolUpdateDialog {
         dialog_window(ctx, &format!("Updates for {}", v.name)).id(egui::Id::new("pool-update-dialog")).show(ctx, |ui| {
             ui.set_width(600.0);
             ui.spacing_mut().item_spacing.y = 8.0;
+            let ready = v.run.is_none() && (v.channel.is_some() || v.xcp);
+            dialog_body(ui, ctx, |ui| {
             // other pools
             if v.pools.len() > 1 {
                 ui.horizontal_wrapped(|ui| {
@@ -1604,7 +1606,6 @@ impl PoolUpdateDialog {
                 }
             }
             // (nothing to choose a time for any more: installed meanwhile, or by hand)
-            let ready = v.run.is_none() && (v.channel.is_some() || v.xcp);
             let nothing = if v.xcp { v.xcp_pool_plan(self.eject).err().as_deref() == Some(NOTHING_WAITING) } else { matches!(v.found, Some(Ok(_))) && v.plan(self.restart, self.stuck).is_none() };
             if !ready || nothing {
                 self.form = None;
@@ -1641,6 +1642,7 @@ impl PoolUpdateDialog {
                     action = PoolUpdateAction::Upgrade;
                 }
             }
+            });
             ui.add_space(6.0);
             let mut back = false;
             // (Esc shuts an open list of days or hours first)
