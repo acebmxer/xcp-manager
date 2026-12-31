@@ -44,12 +44,14 @@ pub struct UpdateRun {
     /// Who is asked about VMs that can't move (none: the update refuses), and what was answered.
     asker: Mutex<Option<Asker>>,
     decided: Mutex<Decisions>,
+    /// How high availability was set up when this run turned it off (to set it up the same again).
+    ha_off: Mutex<Option<crate::conn::HaSettings>>,
     pub trace: Arc<Trace>,
 }
 
 impl UpdateRun {
     pub fn new(trace: Arc<Trace>) -> UpdateRun {
-        UpdateRun { steps: Mutex::new(vec![]), end: Mutex::new(None), left: Mutex::new(vec![]), asker: Mutex::new(None), decided: Mutex::new(Decisions::new()), trace }
+        UpdateRun { steps: Mutex::new(vec![]), end: Mutex::new(None), left: Mutex::new(vec![]), asker: Mutex::new(None), decided: Mutex::new(Decisions::new()), ha_off: Mutex::new(None), trace }
     }
     pub fn set_asker(&self, a: Asker) {
         *self.asker.lock().unwrap() = Some(a);
@@ -624,6 +626,93 @@ pub struct HostPlan {
     pub moves: Arc<MoveData>,
 }
 
+/// High availability may be turned off only when every server of the pool is up, enabled and live
+/// (Vates: a server that is down keeps its HA disks attached). Which isn't, in words.
+fn ha_health(conn: &dyn Connection) -> Result<(), String> {
+    let hosts = conn.hosts_health().map_err(|e| e.message())?;
+    let bad: Vec<String> = hosts.iter().filter(|h| !h.enabled || !h.live).map(|h| format!("{} ({})", h.name, if !h.live { "not live" } else { "not enabled" })).collect();
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("{}: high availability can only be turned off, and on again, when every server is up, enabled and live", bad.join(", ")))
+    }
+}
+
+/// Turns high availability off, once, before the first server is touched, keeping how it was set
+/// up. Nothing when it is off (or already turned off by this run).
+fn ha_off_now(conn: &dyn Connection, r: &UpdateRun) -> Result<(), String> {
+    if r.ha_off.lock().unwrap().is_some() {
+        return Ok(());
+    }
+    match conn.ha_enabled() {
+        Ok(false) => return Ok(()),
+        Ok(true) => {}
+        Err(e) => return Err(e.message()),
+    }
+    let i = r.begin("Turning high availability off for the update (it is turned on again after)");
+    let go = || -> Result<crate::conn::HaSettings, String> {
+        ha_health(conn)?;
+        let settings = conn.ha_settings().map_err(|e| format!("its settings couldn't be read: {}", e.message()))?;
+        conn.disable_ha().map_err(|e| e.message())?;
+        Ok(settings)
+    };
+    match go() {
+        Ok(settings) => {
+            r.end(i, StepState::Done, format!("It was set to tolerate {} server failure{}", settings.failures, if settings.failures == 1 { "" } else { "s" }));
+            *r.ha_off.lock().unwrap() = Some(settings);
+            Ok(())
+        }
+        Err(e) => {
+            r.end(i, StepState::Failed, e.clone());
+            Err(format!("high availability couldn't be turned off, nothing was changed: {}", e))
+        }
+    }
+}
+
+/// Turns high availability back on, as it was, once every server is up, enabled and live and the
+/// heartbeat storage is attached again. When it can't, it stays off and this says so plainly (and
+/// what is left to do): the note to add to the result. None when this run didn't turn it off.
+fn ha_restore(conn: &dyn Connection, r: &UpdateRun) -> Option<String> {
+    let settings = r.ha_off.lock().unwrap().take()?;
+    let i = r.begin("Turning high availability back on");
+    let by_hand = format!("turn it on again (Pool, High Availability: the same heartbeat storage, {} server failure{} to tolerate)", settings.failures, if settings.failures == 1 { "" } else { "s" });
+    let stay_off = |why: String| -> Option<String> {
+        r.end(i, StepState::Failed, why.clone());
+        r.leave(format!("high availability is OFF: {}", by_hand));
+        Some(format!("High availability is still OFF ({}): {}", why, by_hand))
+    };
+    if let Err(e) = ha_health(conn) {
+        return stay_off(e);
+    }
+    // (the heartbeat storage may need a moment to attach again on the servers that restarted)
+    let pause = |secs: u64| std::thread::sleep(if cfg!(test) { Duration::from_millis(1) } else { Duration::from_secs(secs) });
+    let mut waited = 0;
+    loop {
+        match conn.heartbeat_attached(&settings.heartbeat_srs) {
+            Ok(true) => break,
+            _ if waited >= 30 => return stay_off("the heartbeat storage isn't attached on every server".into()),
+            _ => {
+                waited += 1;
+                pause(10);
+            }
+        }
+    }
+    let mut last = String::new();
+    for attempt in 0..4 {
+        if attempt > 0 {
+            pause(15);
+        }
+        match conn.enable_ha(&settings) {
+            Ok(()) => {
+                r.end(i, StepState::Done, "");
+                return None;
+            }
+            Err(e) => last = e.message(),
+        }
+    }
+    stay_off(format!("turning it on failed: {}", last))
+}
+
 /// The running VMs that can't move off a server, as the question to you puts them.
 fn stuck_vms(conn: &dyn Connection, p: &HostPlan) -> Result<Vec<StuckVm>, crate::conn::ApiError> {
     let name = |vm: &str| p.vm_names.iter().find(|v| v.0 == vm).map_or(vm.to_string(), |v| v.1.clone());
@@ -697,6 +786,21 @@ fn bring_back(conn: &dyn Connection, p: &HostPlan, r: &UpdateRun, carried: &[(St
 /// before it changes anything. `restarting` is told when it's about to restart (false) and back
 /// (true). In words, what was done, or why it stopped.
 pub fn run_host(conn: &dyn Connection, p: &HostPlan, r: &UpdateRun, restarting: &dyn Fn(&str, bool)) -> Result<String, String> {
+    let result = run_host_inner(conn, p, r, restarting);
+    add_ha_note(result, ha_restore(conn, r))
+}
+
+/// `result` with what became of high availability said after it.
+fn add_ha_note(result: Result<String, String>, note: Option<String>) -> Result<String, String> {
+    match (result, note) {
+        (r, None) => r,
+        (Ok(said), Some(n)) => Ok(format!("{}. {}", said, n)),
+        (Err(e), Some(n)) => Err(format!("{}. {}", e, n)),
+    }
+}
+
+/// `run_host` without turning high availability back on (a pool's run does it once, at the end).
+fn run_host_inner(conn: &dyn Connection, p: &HostPlan, r: &UpdateRun, restarting: &dyn Fn(&str, bool)) -> Result<String, String> {
     let named = |text: &str| {
         let mut out = text.to_string();
         for (vm, name) in &p.vm_names {
@@ -714,7 +818,12 @@ pub fn run_host(conn: &dyn Connection, p: &HostPlan, r: &UpdateRun, restarting: 
     let i = r.begin(format!("Checking {} can be updated", p.name));
     match conn.ha_enabled() {
         Ok(false) => {}
-        Ok(true) => return fail(i, "High availability is on: turn it off while it updates".into()),
+        // (it is turned off right before the first change, and on again at the end)
+        Ok(true) => {
+            if let Err(e) = ha_health(conn) {
+                return fail(i, e);
+            }
+        }
         Err(e) => return fail(i, e.message()),
     }
     // beta updates go through SSH as root: known to work before anything changes
@@ -744,6 +853,9 @@ pub fn run_host(conn: &dyn Connection, p: &HostPlan, r: &UpdateRun, restarting: 
             if let Err(e) = r.ask(&stuck) {
                 return fail(i, format!("{}: nothing was changed, nothing shut down", e));
             }
+            if let Err(e) = ha_off_now(conn, r) {
+                return fail(i, e);
+            }
             r.end(i, StepState::Done, stuck.iter().map(|v| format!("{}: {}", v.name, if r.choice(&v.vm) == Some(Choice::Carry) { "moved with its disks" } else { "shut down" })).collect::<Vec<_>>().join("; "));
             let mut used = vec![];
             for sv in &stuck {
@@ -765,6 +877,11 @@ pub fn run_host(conn: &dyn Connection, p: &HostPlan, r: &UpdateRun, restarting: 
                 }
             }
         }
+    }
+    // (high availability goes off before the first change: no server is fenced while it updates)
+    if let Err(e) = ha_off_now(conn, r) {
+        let i = r.begin(format!("{}: high availability", p.name));
+        return fail(i, e);
     }
     // maintenance mode, as the app's own does it (see Connection::enter_maintenance)
     let i = r.begin(format!("{}: entering maintenance mode (its VMs move to the other servers)", p.name));
@@ -933,6 +1050,11 @@ pub struct XcpPoolPlan {
 /// Everything is checked before the first server is touched; it stops at the first failure and
 /// leaves the servers after it alone, saying which are done and which aren't.
 pub fn run_pool(conn: &dyn Connection, plan: &XcpPoolPlan, r: &UpdateRun, restarting: &dyn Fn(&str, bool)) -> Result<String, String> {
+    let result = run_pool_inner(conn, plan, r, restarting);
+    add_ha_note(result, ha_restore(conn, r))
+}
+
+fn run_pool_inner(conn: &dyn Connection, plan: &XcpPoolPlan, r: &UpdateRun, restarting: &dyn Fn(&str, bool)) -> Result<String, String> {
     let names = |hs: &[&HostPlan]| hs.iter().map(|h| h.name.clone()).collect::<Vec<_>>().join(", ");
     let named = |text: &str| {
         let mut out = text.to_string();
@@ -949,9 +1071,12 @@ pub fn run_pool(conn: &dyn Connection, plan: &XcpPoolPlan, r: &UpdateRun, restar
     let i = r.begin("Checking the pool can be updated");
     match conn.ha_enabled() {
         Ok(false) => {}
+        // (turned off before the first server is touched, on again at the end)
         Ok(true) => {
-            r.end(i, StepState::Failed, "High availability is on: turn it off while the pool updates");
-            return Err("nothing was changed: high availability is on".into());
+            if let Err(e) = ha_health(conn) {
+                r.end(i, StepState::Failed, e.clone());
+                return Err(format!("nothing was changed: {}", e));
+            }
         }
         Err(e) => {
             r.end(i, StepState::Failed, e.message());
@@ -1033,10 +1158,14 @@ pub fn run_pool(conn: &dyn Connection, plan: &XcpPoolPlan, r: &UpdateRun, restar
         }
     }
     r.end(i, StepState::Done, "");
+    // high availability off, once, for the whole run
+    if let Err(e) = ha_off_now(conn, r) {
+        return Err(format!("no server was touched: {}", e));
+    }
     // one at a time
     let mut done: Vec<&HostPlan> = vec![];
     for (n, h) in plan.hosts.iter().enumerate() {
-        match run_host(conn, h, r, restarting) {
+        match run_host_inner(conn, h, r, restarting) {
             Ok(_) => done.push(h),
             Err(e) => {
                 let left: Vec<&HostPlan> = plan.hosts[n + 1..].iter().collect();
@@ -1584,7 +1713,7 @@ impl PoolUpdateDialog {
         egui::Frame::none().fill(pal.surface).stroke(egui::Stroke::new(1.0_f32, pal.border)).rounding(Rounding::same(8.0)).inner_margin(egui::Margin::symmetric(10.0, 8.0)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 6.0;
-            ui.label(egui::RichText::new("Updates every server that has something waiting, one at a time, the pool's coordinator first. Each goes through the steps of its own Update button. It stops at the first one that fails and leaves the rest alone.").size(12.5).color(pal.ink_soft));
+            ui.label(egui::RichText::new("Updates every server that has something waiting, one at a time, the pool's coordinator first. Each goes through the steps of its own Update button. It stops at the first one that fails and leaves the rest alone. If high availability is on, it is turned off before the first server is touched and on again, as it was, once every server is back up, enabled and live.").size(12.5).color(pal.ink_soft));
             if !v.isos.is_empty() {
                 ui.label(egui::RichText::new(format!("Running VMs with an ISO mounted ({}):", v.isos.len())).size(12.5).color(pal.ink));
                 for x in v.isos.iter().take(8) {
@@ -1766,7 +1895,7 @@ fn xcp_lists(ui: &mut Ui, pal: &Pal, v: &PoolView, action: &mut PoolUpdateAction
                     } else if v.in_maintenance.contains(r) {
                         ("It is in maintenance mode: take it out first (Exit Maintenance Mode, on its page), so the VMs it moved come back.".into(), false)
                     } else {
-                        ("Puts it in maintenance mode (its VMs move to the other servers), installs its updates, restarts it, then takes it out of maintenance mode and brings its VMs back.".into(), true)
+                        ("Puts it in maintenance mode (its VMs move to the other servers), installs its updates, restarts it, then takes it out of maintenance mode and brings its VMs back. If high availability is on, it is turned off first and on again at the end (once every server is up, enabled and live).".into(), true)
                     };
                     let button = Rect::from_min_size(pos2(row.max.x - 88.0, row.center().y - 11.0), vec2(80.0, 22.0));
                     let resp = ui.add_enabled_ui(ok, |ui| ui.put(button, egui::Button::new(egui::RichText::new("Update").size(12.5)).rounding(Rounding::same(6.0)))).inner;
@@ -2260,6 +2389,101 @@ mod tests {
             assert!(before.vm(vm).is_some());
             assert_eq!(vm_state(&conn, vm), (PowerState::Running, Some("host-a".to_string())), "{}", vm);
         }
+    }
+
+    fn with_ha(conn: &crate::conn::DemoConnection) {
+        *conn.ha_on.lock().unwrap() = true;
+    }
+
+    /// With high availability on, it goes off once before the first server is touched and on again,
+    /// as it was, once every server is back: both in the steps.
+    #[test]
+    fn high_availability_goes_off_for_the_update_and_back_on_after() {
+        let conn = crate::conn::DemoConnection::new();
+        with_ha(&conn);
+        let r = UpdateRun::new(Arc::new(Trace::default()));
+        let said = run_host(&conn, &host_plan(&conn, "host-a"), &r, &|_, _| {}).unwrap();
+        assert!(!said.contains("OFF"), "{}", said);
+        assert_eq!(*conn.ha_log.lock().unwrap(), vec!["off".to_string(), "on sr-nfs 1".to_string()]);
+        assert!(*conn.ha_on.lock().unwrap());
+        let steps = step_names(&r);
+        let at = |what: &str| steps.iter().position(|s| s.contains(what)).unwrap_or_else(|| panic!("no step '{}' in {:?}", what, steps));
+        assert!(at("Turning high availability off") < at("entering maintenance mode") && at("leaving maintenance mode") < at("Turning high availability back on"), "{:?}", steps);
+        assert!(r.steps().iter().all(|s| s.1 == StepState::Done), "{:?}", r.steps());
+        // the whole pool: off once, on once
+        let conn = crate::conn::DemoConnection::new();
+        with_ha(&conn);
+        conn.start_vm_on("vm-desk", "host-a").ok();
+        let plan = XcpPoolPlan { hosts: ["host-a", "host-b"].iter().map(|h| asked_plan(&conn, h)).collect(), skipped: vec![], eject: false, isos: vec![] };
+        let (ask, _) = answering(Some(Choice::ShutDown));
+        let r = UpdateRun::new(Arc::new(Trace::default()));
+        r.set_asker(ask);
+        run_pool(&conn, &plan, &r, &|_, _| {}).unwrap();
+        assert_eq!(*conn.ha_log.lock().unwrap(), vec!["off".to_string(), "on sr-nfs 1".to_string()]);
+    }
+
+    /// A server that isn't enabled and live stops it before anything is changed, naming it.
+    #[test]
+    fn high_availability_is_not_touched_while_a_server_is_down() {
+        let conn = crate::conn::DemoConnection::new();
+        with_ha(&conn);
+        conn.enter_maintenance("host-b", true).unwrap();
+        let r = UpdateRun::new(Arc::new(Trace::default()));
+        let why = run_host(&conn, &host_plan(&conn, "host-a"), &r, &|_, _| panic!("it must not restart")).unwrap_err();
+        assert!(why.contains("demo-host-02") && why.contains("enabled and live"), "{}", why);
+        assert!(conn.ha_log.lock().unwrap().is_empty() && *conn.ha_on.lock().unwrap());
+        assert!(!conn.host_in_maintenance("host-a").unwrap());
+    }
+
+    /// Cancelling the question about VMs that can't move leaves high availability as it was.
+    #[test]
+    fn cancelling_leaves_high_availability_as_it_was() {
+        let conn = crate::conn::DemoConnection::new();
+        with_ha(&conn);
+        let (ask, _) = answering(None);
+        let r = UpdateRun::new(Arc::new(Trace::default()));
+        r.set_asker(ask);
+        run_host(&conn, &asked_plan(&conn, "host-b"), &r, &|_, _| panic!("it must not restart")).unwrap_err();
+        assert!(conn.ha_log.lock().unwrap().is_empty() && *conn.ha_on.lock().unwrap());
+        let plan = XcpPoolPlan { hosts: ["host-a", "host-b"].iter().map(|h| asked_plan(&conn, h)).collect(), skipped: vec![], eject: false, isos: vec![] };
+        let (ask, _) = answering(None);
+        let r = UpdateRun::new(Arc::new(Trace::default()));
+        r.set_asker(ask);
+        run_pool(&conn, &plan, &r, &|_, _| panic!("it must not restart")).unwrap_err();
+        assert!(conn.ha_log.lock().unwrap().is_empty() && *conn.ha_on.lock().unwrap());
+    }
+
+    /// A failure that puts everything back turns it on again; one that leaves a server out of
+    /// action leaves it off and says so; so does turning it on failing.
+    #[test]
+    fn high_availability_stays_off_when_it_cant_be_turned_on() {
+        let conn = crate::conn::DemoConnection::new();
+        with_ha(&conn);
+        conn.fail_install.lock().unwrap().push("host-a".into());
+        let r = UpdateRun::new(Arc::new(Trace::default()));
+        run_host(&conn, &host_plan(&conn, "host-a"), &r, &|_, _| panic!("it must not restart")).unwrap_err();
+        assert_eq!(*conn.ha_log.lock().unwrap(), vec!["off".to_string(), "on sr-nfs 1".to_string()], "everything was put back: on again");
+        // (the other server is out of action when it ends)
+        let conn = crate::conn::DemoConnection::new();
+        with_ha(&conn);
+        let r = UpdateRun::new(Arc::new(Trace::default()));
+        let said = run_host(&conn, &host_plan(&conn, "host-a"), &r, &|h, back| {
+            if h == "host-a" && back {
+                conn.enter_maintenance("host-b", true).unwrap();
+            }
+        })
+        .unwrap();
+        assert!(said.contains("High availability is still OFF") && said.contains("demo-host-02"), "{}", said);
+        assert!(!*conn.ha_on.lock().unwrap());
+        assert!(r.left().iter().any(|l| l.contains("high availability is OFF")), "{:?}", r.left());
+        // (turning it on fails)
+        let conn = crate::conn::DemoConnection::new();
+        with_ha(&conn);
+        *conn.fail_ha_enable.lock().unwrap() = true;
+        let r = UpdateRun::new(Arc::new(Trace::default()));
+        let said = run_host(&conn, &host_plan(&conn, "host-a"), &r, &|_, _| {}).unwrap();
+        assert!(said.contains("High availability is still OFF") && said.contains("turning it on failed"), "{}", said);
+        assert!(r.left().iter().any(|l| l.contains("1 server failure")), "{:?}", r.left());
     }
 
     /// A VM flagged not to migrate is only ever shut down, even when its disks are on its server's

@@ -27,13 +27,14 @@ All notable changes to xcp-manager are listed here. The format follows
   maintenance mode (marked as XenCenter does, its VMs moved to the other servers), installs
   its updates through the server's updater plugin, always restarts it, then takes it out of
   maintenance mode if it still is in it and brings its VMs back. It stops before changing
-  anything if high availability is on, or if the server is already in
-  maintenance mode. The pool's coordinator always goes first: the other servers' Update buttons stay off, and say
+  anything if the server is already in
+  maintenance mode, or if a server of the pool isn't up, enabled and live while high availability
+  is on. The pool's coordinator always goes first: the other servers' Update buttons stay off, and say
   why, until it has been read, is on, has no updates waiting and no restart pending; a failed install puts the server back as it was. It is off while View only is on.
 - A rolling pool update for XCP-ng: one button in the Updates window updates the whole pool, the
   coordinator first, then each other server with updates waiting (or a restart owed), one at a
   time, each as its own Update button does it. Everything is checked before the first server is
-  touched (high availability, maintenance mode). It stops at the first
+  touched (maintenance mode, high availability's conditions). It stops at the first
   failure, leaves the servers after it alone and says which are done and which aren't. The window
   lists the running VMs that have an ISO mounted, and a tick, on by default and can be unticked, ejects them right
   before the first server goes into maintenance mode (one that can't be ejected stops it before any
@@ -67,6 +68,16 @@ All notable changes to xcp-manager are listed here. The format follows
   even when its disks are on the server's own storage too; so is a VM tied to the server being
   updated (its affinity), and it starts again on that server. Cancelling changes nothing. For a pool it asks once, before any
   server is touched; a VM that can't move only later in the run is asked about then.
+- XCP-ng updates with high availability on follow Vates' documentation instead of refusing: it is
+  checked first that every server is up, enabled and live (else nothing is changed, naming the
+  server); its settings (heartbeat storage, server failures to tolerate) are recorded; it is
+  turned off once, right before the first server is touched, and kept off for the whole run; when
+  the update is over and every server is back up, enabled and live, and the heartbeat storage is
+  attached again, it is turned on again with the recorded settings (a few tries). If the update
+  stops half way it is turned on again only under the same conditions; otherwise, or if turning it
+  on fails, it stays off and the result and the list of what's left say so plainly. Cancelling
+  the question about VMs that can't move leaves it as it was. Both steps are in the progress list,
+  and the Updates window says it will happen. The Rolling Pool Upgrade is unchanged.
 - View only: nothing that changes a server or a VM is sent, and consoles take no
   keys or clicks. It is on until turned off in Settings.
 - A Linux AppImage, packages for Fedora (`.rpm`), Debian and Ubuntu (`.deb`) and Arch

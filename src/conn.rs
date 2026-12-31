@@ -506,6 +506,24 @@ impl ApiError {
     }
 }
 
+/// How a pool's high availability is set up: the heartbeat storage (references), the number of
+/// server failures to tolerate, and its other settings (key, value).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HaSettings {
+    pub heartbeat_srs: Vec<String>,
+    pub failures: i64,
+    pub configuration: Vec<(String, String)>,
+}
+
+/// A server's standing for turning high availability off or on: it must be enabled and live.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostHealth {
+    pub rref: String,
+    pub name: String,
+    pub enabled: bool,
+    pub live: bool,
+}
+
 pub trait Connection: Send + Sync {
     fn hostname(&self) -> String;
     fn username(&self) -> String;
@@ -711,6 +729,18 @@ pub trait Connection: Send + Sync {
     fn host_version(&self, host_ref: &str) -> Result<(String, String), ApiError>;
     /// Whether the pool's high availability is on.
     fn ha_enabled(&self) -> Result<bool, ApiError>;
+    /// How high availability is set up now, to set it up the same again after: its heartbeat
+    /// storage, how many server failures to tolerate, its other settings.
+    fn ha_settings(&self) -> Result<HaSettings, ApiError>;
+    /// Turns high availability off for the pool (pool.disable_ha).
+    fn disable_ha(&self) -> Result<(), ApiError>;
+    /// Turns it on with these settings (pool.enable_ha, then the failures to tolerate).
+    fn enable_ha(&self, settings: &HaSettings) -> Result<(), ApiError>;
+    /// Whether the heartbeat storage is attached on every server that should have it (it can
+    /// take a moment after a restart).
+    fn heartbeat_attached(&self, srs: &[String]) -> Result<bool, ApiError>;
+    /// Every server of the pool: whether it takes VMs (enabled) and is live.
+    fn hosts_health(&self) -> Result<Vec<HostHealth>, ApiError>;
     /// Rolling Pool Upgrade (pool_upgrade.rs), through the server's own upgrade plugin
     /// (prepare_host_upgrade.py, as XenCenter's does), `url` being a new version's installation
     /// files (http, ftp or nfs, a user and password in it if need be): whether the server reaches
@@ -4220,6 +4250,69 @@ impl Connection for RealConnection {
         Ok(self.call("pool.get_ha_enabled", vec![pool], 30_000)?.as_bool().unwrap_or(false))
     }
 
+    fn ha_settings(&self) -> Result<HaSettings, ApiError> {
+        let t = 30_000;
+        let pool = self.pool_ref()?;
+        let mut srs: Vec<String> = vec![];
+        for uuid in self.call("pool.get_ha_statefiles", vec![pool.clone()], t)?.as_array().cloned().unwrap_or_default() {
+            // (the statefile is a VDI, named by its uuid: its storage is the heartbeat storage)
+            let vdi = self.call("VDI.get_by_uuid", vec![json!(val_str(&uuid))], t)?;
+            let sr = val_str(&self.call("VDI.get_SR", vec![vdi], t)?);
+            if !sr.is_empty() && !srs.contains(&sr) {
+                srs.push(sr);
+            }
+        }
+        let failures = self.call("pool.get_ha_host_failures_to_tolerate", vec![pool.clone()], t)?;
+        let failures = failures.as_i64().or_else(|| failures.as_str().and_then(|x| x.parse().ok())).unwrap_or(0);
+        let configuration = self.call("pool.get_ha_configuration", vec![pool], t)?.as_object().map(|o| o.iter().map(|(k, v)| (k.clone(), val_str(v))).collect()).unwrap_or_default();
+        Ok(HaSettings { heartbeat_srs: srs, failures, configuration })
+    }
+
+    fn disable_ha(&self) -> Result<(), ApiError> {
+        let pool = self.pool_ref()?;
+        self.call("pool.disable_ha", vec![pool], ACTION_TIMEOUT_MS).map(|_| ())
+    }
+
+    fn enable_ha(&self, h: &HaSettings) -> Result<(), ApiError> {
+        let pool = self.pool_ref()?;
+        let config: serde_json::Map<String, Value> = h.configuration.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+        self.call("pool.enable_ha", vec![json!(h.heartbeat_srs), Value::Object(config)], ACTION_TIMEOUT_MS)?;
+        if h.failures > 0 {
+            self.call("pool.set_ha_host_failures_to_tolerate", vec![pool, json!(h.failures)], 60_000)?;
+        }
+        Ok(())
+    }
+
+    fn heartbeat_attached(&self, srs: &[String]) -> Result<bool, ApiError> {
+        let t = 30_000;
+        for sr in srs {
+            let pbds = self.call("SR.get_PBDs", vec![json!(sr)], t)?.as_array().cloned().unwrap_or_default();
+            if pbds.is_empty() {
+                return Ok(false);
+            }
+            for pbd in pbds {
+                if !self.call("PBD.get_currently_attached", vec![pbd], t)?.as_bool().unwrap_or(false) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn hosts_health(&self) -> Result<Vec<HostHealth>, ApiError> {
+        let t = 30_000;
+        let mut out = vec![];
+        for (rref, h) in self.all("host", t)? {
+            let live = match self.call_raw("host.get_metrics", vec![json!(rref)], t) {
+                Ok(m) => self.call_raw("host_metrics.get_live", vec![m], t).ok().and_then(|v| v.as_bool()).unwrap_or(false),
+                Err(_) => false,
+            };
+            out.push(HostHealth { name: s(&h, "name_label"), enabled: b(&h, "enabled"), live, rref });
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
     fn upgrade_reach(&self, host: &str, url: &str) -> Result<(), ApiError> {
         let r = self.upgrade_plugin(host, "testUrl", url, 180_000)?;
         if r.trim().eq_ignore_ascii_case("true") {
@@ -5585,6 +5678,11 @@ pub struct DemoConnection {
     /// Servers whose SSH doesn't work (demo and tests), and whose connection drops during an install.
     pub fail_ssh: Mutex<Vec<String>>,
     pub lose_ssh: Mutex<Vec<String>>,
+    /// High availability: on now, what was done to it ("off", "on <heartbeat> <failures>"), and
+    /// whether turning it on fails (demo and tests).
+    pub ha_on: Mutex<bool>,
+    pub ha_log: Mutex<Vec<String>>,
+    pub fail_ha_enable: Mutex<bool>,
     /// Running VMs that can't move for another reason than their storage (VM, the server's error
     /// code), and VMs that can't be shut down cleanly (demo and tests).
     pub stuck_extra: Mutex<Vec<(String, String)>>,
@@ -6147,7 +6245,7 @@ impl DemoConnection {
         let advice = if helped { demo_advice(&d, 0, "") } else { String::new() };
         let version = if std::env::var("SVM_DEMO_HELPER_OLD").is_ok() { "2.2.0".to_string() } else { crate::helper::LATEST.to_string() };
         let helper = DemoHelper { vm: helped, version, settings: helper_settings, advice, test: None, notes: String::new(), checking: None };
-        DemoConnection { data: Mutex::new(d), helper: Mutex::new(helper), updates: Mutex::new(found), alerts: Mutex::new(alerts), upgrade_ready: Mutex::new(vec![]), late: Mutex::new(vec![]), installed: Mutex::new(vec![]), fail_install: Mutex::new(vec![]), fail_eject: Mutex::new(vec![]), fail_ssh: Mutex::new(vec![]), lose_ssh: Mutex::new(vec![]), stuck_extra: Mutex::new(vec![]), no_clean: Mutex::new(vec![]), beta_installed: Mutex::new(vec![]) }
+        DemoConnection { data: Mutex::new(d), helper: Mutex::new(helper), updates: Mutex::new(found), alerts: Mutex::new(alerts), upgrade_ready: Mutex::new(vec![]), late: Mutex::new(vec![]), installed: Mutex::new(vec![]), fail_install: Mutex::new(vec![]), fail_eject: Mutex::new(vec![]), fail_ssh: Mutex::new(vec![]), lose_ssh: Mutex::new(vec![]), ha_on: Mutex::new(std::env::var("SVM_DEMO_HA").is_ok()), ha_log: Mutex::new(vec![]), fail_ha_enable: Mutex::new(false), stuck_extra: Mutex::new(vec![]), no_clean: Mutex::new(vec![]), beta_installed: Mutex::new(vec![]) }
     }
 
     /// New VM from one of the user's templates: the calls a real server gets, with made-up answers.
@@ -7903,10 +8001,38 @@ impl Connection for DemoConnection {
         said("host.get_software_version", &[json!(host)]);
         self.data.lock().unwrap().host(host).map(|h| (h.version.clone(), String::new())).ok_or_else(|| ApiError { code: "HANDLE_INVALID".into(), details: vec!["host".into(), host.into()] })
     }
-    /// Off, unless SVM_DEMO_HA is set.
+    /// Off, unless SVM_DEMO_HA is set (then on until turned off).
     fn ha_enabled(&self) -> Result<bool, ApiError> {
         said("pool.get_ha_enabled", &[json!("OpaqueRef:demo-pool")]);
-        Ok(std::env::var("SVM_DEMO_HA").is_ok())
+        Ok(*self.ha_on.lock().unwrap())
+    }
+    fn ha_settings(&self) -> Result<HaSettings, ApiError> {
+        said("pool.get_ha_statefiles", &[json!("OpaqueRef:demo-pool")]);
+        Ok(HaSettings { heartbeat_srs: vec!["sr-nfs".into()], failures: 1, configuration: vec![] })
+    }
+    fn disable_ha(&self) -> Result<(), ApiError> {
+        said("pool.disable_ha", &[json!("OpaqueRef:demo-pool")]);
+        std::thread::sleep(Duration::from_millis(400));
+        *self.ha_on.lock().unwrap() = false;
+        self.ha_log.lock().unwrap().push("off".into());
+        Ok(())
+    }
+    fn enable_ha(&self, h: &HaSettings) -> Result<(), ApiError> {
+        said("pool.enable_ha", &[json!(h.heartbeat_srs)]);
+        std::thread::sleep(Duration::from_millis(400));
+        if *self.fail_ha_enable.lock().unwrap() {
+            return Err(ApiError { code: "SR_HAS_NO_PBDS".into(), details: vec!["sr-nfs".into()] });
+        }
+        *self.ha_on.lock().unwrap() = true;
+        self.ha_log.lock().unwrap().push(format!("on {} {}", h.heartbeat_srs.join(","), h.failures));
+        Ok(())
+    }
+    fn heartbeat_attached(&self, _srs: &[String]) -> Result<bool, ApiError> {
+        Ok(true)
+    }
+    fn hosts_health(&self) -> Result<Vec<HostHealth>, ApiError> {
+        let d = self.data.lock().unwrap();
+        Ok(d.hosts.iter().map(|h| HostHealth { rref: h.rref.clone(), name: h.name.clone(), enabled: h.enabled, live: h.live }).collect())
     }
     /// Any address but one with "wrong" or "404" in it.
     fn upgrade_reach(&self, host: &str, url: &str) -> Result<(), ApiError> {
