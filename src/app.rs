@@ -211,6 +211,8 @@ enum Msg {
     AlertSettingsSaved { obj: String, log: usize, result: Result<(), ApiError> },
     /// A pool's updates read; fetched from its channel; installed (or why not).
     PoolUpdatesRead { sid: u32, result: Result<PoolUpdates, ApiError> },
+    /// What each server of an XCP-ng pool has waiting (see `poll_xcp_updates`).
+    XcpUpdatesRead { sid: u32, hosts: Vec<HostPackages> },
     PoolSynced { sid: u32, log: usize, result: Result<String, ApiError> },
     PoolUpdated { sid: u32, log: usize, result: Result<String, String> },
     /// A pool's Rolling Pool Upgrade ended.
@@ -254,7 +256,7 @@ enum Msg {
     /// A link in the Upload dialog was checked.
     LinkChecked { url: String, result: Result<WebFile, String> },
     /// GitHub's latest release, or why it couldn't be had; `asked`: from Settings' Check now.
-    UpdateChecked { asked: bool, result: Result<update::Release, String> },
+    UpdateChecked { asked: bool, result: Result<update::Found, String> },
     /// A new version is in place of this one (its file), or why not.
     UpdateInstalled { result: Result<PathBuf, String> },
     /// The file chooser closed: the file picked to upload to library `sr`, if any.
@@ -670,7 +672,8 @@ enum Dialog {
 /// way, and what went wrong.
 struct UpdateDialog {
     release: update::Release,
-    exe: Option<PathBuf>,
+    /// How this copy was installed (so how it updates), or why it can't update itself.
+    how: Result<update::How, String>,
     transfer: Option<Arc<Transfer>>,
     error: Option<String>,
 }
@@ -915,6 +918,8 @@ pub struct App {
     zoom: f32,
     /// Look for a newer version as the app starts (Settings).
     check_updates: bool,
+    /// Updates may be to a beta, and a beta goes back to the stable version when that's off.
+    check_betas: bool,
     /// Looking for one now; the answer to a look asked for in Settings ("You have the latest").
     update_checking: bool,
     update_note: Option<String>,
@@ -1018,6 +1023,10 @@ pub struct App {
     /// their channel (and why the last fetch failed); updates under way.
     pool_updates: HashMap<u32, (Instant, Result<PoolUpdates, String>)>,
     pool_updates_busy: HashMap<u32, Instant>,
+    /// An XCP-ng pool's servers' packages with updates, as last read (when the Updates window is
+    /// open), and those being read.
+    xcp_updates: HashMap<u32, (Instant, Vec<HostPackages>)>,
+    xcp_updates_busy: HashMap<u32, Instant>,
     pool_syncing: HashSet<u32>,
     pool_sync_error: HashMap<u32, String>,
     pool_runs: HashMap<u32, Arc<UpdateRun>>,
@@ -1128,6 +1137,7 @@ impl App {
             theme_mode,
             zoom: saved.zoom,
             check_updates: saved.updates,
+            check_betas: saved.betas,
             update_checking: false,
             update_note: None,
             pending_update: None,
@@ -1180,6 +1190,8 @@ impl App {
             host_maint: HashMap::new(),
             pool_updates: HashMap::new(),
             pool_updates_busy: HashMap::new(),
+            xcp_updates: HashMap::new(),
+            xcp_updates_busy: HashMap::new(),
             pool_syncing: HashSet::new(),
             pool_sync_error: HashMap::new(),
             pool_runs: HashMap::new(),
@@ -1237,6 +1249,12 @@ impl App {
             match app.shot_show.as_str() {
                 "sr-unmounted" | "sr-auto-repair" => std::env::set_var("SVM_DEMO_UNMOUNTED", "sr-iso"),
                 "host-down" => std::env::set_var("SVM_DEMO_HOST_DOWN", "host-b"),
+                // an XCP-ng pool: its servers' updates listed (SVM_DEMO_XCP picks how the second stands)
+                "pool-updates-xcp" => {
+                    if std::env::var_os("SVM_DEMO_XCP").is_none() {
+                        std::env::set_var("SVM_DEMO_XCP", "some");
+                    }
+                }
                 "sr-repair-failed" => {
                     std::env::set_var("SVM_DEMO_UNMOUNTED", "sr-iso");
                     std::env::set_var("SVM_DEMO_REPAIR_FAILS", "sr-iso");
@@ -1284,7 +1302,7 @@ impl App {
 
     fn save_settings(&self) {
         if self.shot_path.is_none() {
-            save_settings(&Settings { theme: self.theme_mode, sidebar_open: self.sidebar_open, zoom: self.zoom, updates: self.check_updates, repair: self.auto_repair, clipboard: self.share_clipboard, view_only: crate::conn::view_only() });
+            save_settings(&Settings { theme: self.theme_mode, sidebar_open: self.sidebar_open, zoom: self.zoom, updates: self.check_updates, betas: self.check_betas, repair: self.auto_repair, clipboard: self.share_clipboard, view_only: crate::conn::view_only() });
         }
     }
 
@@ -1629,9 +1647,10 @@ impl App {
             return;
         }
         self.update_checking = true;
+        let betas = self.check_betas;
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let result = update::latest();
+            let result = update::latest(betas);
             let _ = tx.send(Msg::UpdateChecked { asked, result });
             ctx.request_repaint();
         });
@@ -1640,14 +1659,14 @@ impl App {
     /// Downloads the new version into this copy's place, in the background.
     fn install_update(&mut self, ctx: &egui::Context) {
         let Dialog::Update(d) = &mut self.dialog else { return };
-        let (Some(exe), Some((url, size)), Some(sig)) = (d.exe.clone(), d.release.download.clone(), d.release.signature.clone()) else { return };
-        let version = d.release.version.clone();
+        let (Ok(how), true) = (d.how.clone(), d.release.installable()) else { return };
+        let release = d.release.clone();
         let t = Arc::new(Transfer::default());
         d.transfer = Some(t.clone());
         d.error = None;
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let result = update::install(&url, &sig, &version, size, &exe, &t).map(|_| exe);
+            let result = update::install(&release, &how, &t);
             let _ = tx.send(Msg::UpdateInstalled { result });
             ctx.request_repaint();
         });
@@ -1942,6 +1961,64 @@ impl App {
         }
     }
 
+    /// While the Updates window shows an XCP-ng pool, what each of its servers has waiting is read
+    /// (through the server's own updater plugin; nothing is installed), once, and again when it's
+    /// older than the pools' own reads or when asked.
+    fn poll_xcp_updates(&mut self, ctx: &egui::Context) {
+        let Dialog::PoolUpdate(d) = &self.dialog else { return };
+        let sid = d.sid;
+        if self.xcp_updates_busy.contains_key(&sid) || self.xcp_updates.get(&sid).map_or(false, |(t, _)| t.elapsed() < POOL_UPDATES_EVERY) {
+            return;
+        }
+        let Some(s) = self.server(sid) else { return };
+        let Some(data) = s.data.as_ref().filter(|d| d.hosts.iter().any(|h| h.brand.to_lowercase().contains("xcp"))) else { return };
+        let mut hs: Vec<&HostInfo> = data.hosts.iter().collect();
+        hs.sort_by_key(|h| (!h.is_master, h.name.to_lowercase()));
+        let hosts: Vec<(String, bool)> = hs.iter().map(|h| (h.rref.clone(), h.is_up())).collect();
+        let conn = s.conn.clone();
+        self.xcp_updates_busy.insert(sid, Instant::now());
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            // (each server asks its repositories: all at once, so the slowest decides)
+            let found: Vec<HostPackages> = std::thread::scope(|sc| {
+                let jobs: Vec<_> = hosts
+                    .iter()
+                    .map(|(r, up)| {
+                        let conn = &conn;
+                        sc.spawn(move || HostPackages {
+                            host: r.clone(),
+                            result: if *up { conn.host_packages(r).map_err(|e| crate::conn::packages_error(&e)) } else { Err("It's off.".into()) },
+                        })
+                    })
+                    .collect();
+                jobs.into_iter().zip(&hosts).map(|(j, (r, _))| j.join().unwrap_or_else(|_| HostPackages { host: r.clone(), result: Err("Reading it failed.".into()) })).collect()
+            });
+            let _ = tx.send(Msg::XcpUpdatesRead { sid, hosts: found });
+            ctx.request_repaint();
+        });
+    }
+
+    /// An XCP-ng pool's updates in words, and how they stand.
+    fn xcp_status(&self, sid: u32) -> (String, Standing) {
+        let Some((_, found)) = self.xcp_updates.get(&sid) else { return ("Asking each server for its updates…".into(), Standing::Unknown) };
+        let waiting: usize = found.iter().filter_map(|h| h.result.as_ref().ok()).map(|p| p.len()).sum();
+        let servers = found.iter().filter(|h| h.result.as_ref().map_or(false, |p| !p.is_empty())).count();
+        let failed = found.iter().filter(|h| h.result.is_err()).count();
+        let mut text = match (waiting, servers) {
+            (0, _) => "Every server that answered is up to date".to_string(),
+            (n, m) => format!("{} update{} waiting on {} server{}", n, if n == 1 { "" } else { "s" }, m, if m == 1 { "" } else { "s" }),
+        };
+        if failed > 0 {
+            text.push_str(&format!(" · {} couldn't be read", failed));
+        }
+        let standing = match (waiting, failed) {
+            (0, 0) => Standing::Good,
+            (0, _) => Standing::Watch,
+            _ => Standing::Pending,
+        };
+        (text, standing)
+    }
+
     /// A pool's updates in words, and how they stand (None when it has no channel to speak of).
     fn pool_update_status(&self, sid: u32) -> Option<(String, Standing)> {
         let d = self.server(sid)?.data.as_ref()?;
@@ -1962,13 +2039,16 @@ impl App {
             hs.sort_by_key(|h| (!h.is_master, h.name.to_lowercase()));
             hosts = hs.iter().map(|h| (h.rref.clone(), h.name.clone(), h.is_up(), h.pending_guidance.iter().any(|g| g.starts_with("reboot_host")))).collect();
         }
+        let xcp = d.map_or(false, |d| d.hosts.iter().any(|h| h.brand.to_lowercase().contains("xcp")));
         PoolView {
             pools: self.servers.iter().filter(|s| s.data.is_some()).map(|s| (s.id, s.name())).collect(),
             name: s.map(|s| s.name()).unwrap_or_default(),
             channel: d.and_then(|d| d.update_channel.clone()),
             bundle: d.map_or(false, |d| d.update_bundle),
-            xcp: d.map_or(false, |d| d.hosts.iter().any(|h| h.brand.to_lowercase().contains("xcp"))),
-            status: self.pool_update_status(sid),
+            xcp,
+            status: if xcp { Some(self.xcp_status(sid)) } else { self.pool_update_status(sid) },
+            xcp_found: self.xcp_updates.get(&sid).map(|(_, f)| f.clone()),
+            xcp_reading: self.xcp_updates_busy.get(&sid).map(|t| t.elapsed()),
             found: self.pool_updates.get(&sid).map(|(_, r)| r.clone()),
             never_checked: d.map_or(false, |d| d.last_update_sync.is_none()),
             reading: self.pool_updates_busy.get(&sid).map(|t| t.elapsed()),
@@ -3894,17 +3974,18 @@ impl App {
                 }
                 Msg::UpdateChecked { asked, result } => {
                     self.update_checking = false;
-                    let current = env!("CARGO_PKG_VERSION");
+                    let current = update::Version::this_copy().words();
                     match result {
-                        Ok(r) if update::newer(&r.version, current) => {
-                            self.update_note = asked.then(|| format!("Version {} is out.", r.version));
+                        Ok(update::Found::Offer(r)) => {
+                            self.update_note = asked.then(|| format!("Version {} is out.", update::words(&r.version)));
                             self.pending_update = Some(r);
                             if asked {
                                 // asked for in Settings: shown now, in its place
                                 self.dialog = Dialog::None;
                             }
                         }
-                        Ok(_) => self.update_note = asked.then(|| format!("You have the latest version ({}).", current)),
+                        Ok(update::Found::Current) => self.update_note = asked.then(|| format!("You have the latest version ({}).", current)),
+                        Ok(update::Found::NoStable) => self.update_note = asked.then(|| format!("No stable version is out yet, so this beta ({}) stays as it is.", current)),
                         // a look as the app starts that fails says nothing (offline, say)
                         Err(e) => self.update_note = asked.then(|| format!("Couldn't look: {}", e)),
                     }
@@ -3913,7 +3994,8 @@ impl App {
                     Ok(exe) => {
                         // the new version starts, this one closes
                         let args: Vec<String> = std::env::args().skip(1).collect();
-                        match std::process::Command::new(&exe).args(args).env(crate::single::TAKING_OVER, "1").spawn() {
+                        // (without what this AppImage's runtime set for itself: the new one sets its own)
+                        match std::process::Command::new(&exe).args(args).env(crate::single::TAKING_OVER, "1").env_remove("APPIMAGE").env_remove("APPDIR").env_remove("ARGV0").env_remove("OWD").spawn() {
                             Ok(_) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                             Err(e) => {
                                 if let Dialog::Update(d) = &mut self.dialog {
@@ -4162,6 +4244,10 @@ impl App {
                     self.pool_updates_busy.remove(&sid);
                     let result = result.map_err(|e| if e.code == "NO_REPOSITORY_ENABLED" { "its update channel hasn't been fetched from yet".to_string() } else { e.message() });
                     self.pool_updates.insert(sid, (Instant::now(), result));
+                }
+                Msg::XcpUpdatesRead { sid, hosts } => {
+                    self.xcp_updates_busy.remove(&sid);
+                    self.xcp_updates.insert(sid, (Instant::now(), hosts));
                 }
                 Msg::PoolSynced { sid, log, result } => {
                     self.pool_syncing.remove(&sid);
@@ -4494,7 +4580,7 @@ impl App {
                     if shot && is_demo {
                         match self.shot_show.as_str() {
                             "home" | "iso-library" | "vm-storage" | "new-storage" | "new-storage-inside" | "new-storage-error" => self.select("root".into()),
-                            "storage" | "pool" | "pool-details" | "pool-updates" | "pool-updating" | "pool-update-stopped" | "pool-update-schedule" | "pool-update-scheduled" | "pool-update-missed" | "pool-upgrade" | "pool-upgrade-checked" | "pool-upgrade-blocked" | "pool-upgrading" | "pool-upgrade-by-hand" | "status-report" | "root-password" | "pool-actions" | "helper" => self.select(format!("srv:{}", id)),
+                            "storage" | "pool" | "pool-details" | "pool-updates" | "pool-updates-xcp" | "pool-updating" | "pool-update-stopped" | "pool-update-schedule" | "pool-update-scheduled" | "pool-update-missed" | "pool-upgrade" | "pool-upgrade-checked" | "pool-upgrade-blocked" | "pool-upgrading" | "pool-upgrade-by-hand" | "status-report" | "root-password" | "pool-actions" | "helper" => self.select(format!("srv:{}", id)),
                             "isos" | "iso-disconnect" | "iso-delete" | "iso-describe" | "iso-upload" | "iso-upload-choose" | "iso-upload-web" | "iso-upload-done" | "sr-unmounted" | "sr-detached" | "sr-auto-repair" | "sr-repair-failed" => self.select(format!("sr:{}:sr-iso", id)),
                             "search" | "logs" => self.select("root".into()),
                             "host-down" => self.select(format!("host:{}:host-b", id)),
@@ -5461,7 +5547,7 @@ impl App {
                 Intent::About => {
                     self.dialog = Dialog::Message {
                         title: "About".into(),
-                        text: format!("xcp-manager {}\n\nBased on Simple VM Manager (MIT).\n\n{}", env!("CARGO_PKG_VERSION"), "A simpler console for virtualization servers: add servers, browse their pools, servers, virtual machines, storage and networks, and start, stop, restart, suspend or resume virtual machines.\n\nRuns on Windows, Linux and macOS, in a light or dark theme. It talks to servers over HTTPS (port 443) and accepts their certificates without asking."),
+                        text: format!("xcp-manager {}\n\nBased on Simple VM Manager (MIT).\n\n{}", update::Version::this_copy().words(), "A simpler console for virtualization servers: add servers, browse their pools, servers, virtual machines, storage and networks, and start, stop, restart, suspend or resume virtual machines.\n\nRuns on Windows, Linux and macOS, in a light or dark theme. It talks to servers over HTTPS (port 443) and accepts their certificates without asking."),
                     }
                 }
             }
@@ -9209,6 +9295,7 @@ impl App {
         let mut forget: Option<(String, String)> = None;
         // from Settings and the Update dialog
         let mut updates_on = self.check_updates;
+        let mut betas_on = self.check_betas;
         let mut repair_on = self.auto_repair;
         let mut clipboard_on = self.share_clipboard;
         let mut view_only_on = crate::conn::view_only();
@@ -10123,19 +10210,26 @@ impl App {
                 });
             }
             Dialog::Update(d) => {
-                let current = env!("CARGO_PKG_VERSION");
+                let current = update::Version::this_copy();
+                // an older stable version, for a beta that's to go back (Include beta versions is off)
+                let back = d.release.parsed() < current;
                 dialog_window(ctx, "Update").show(ctx, |ui| {
                     ui.set_width(420.0);
-                    ui.label(egui::RichText::new(format!("xcp-manager {} is out", d.release.version)).font(FontId::new(15.0, FontFamily::Name("bold".into()))).color(pal.ink));
+                    let title = if back { format!("xcp-manager {} is the stable version", update::words(&d.release.version)) } else { format!("xcp-manager {} is out", update::words(&d.release.version)) };
+                    ui.label(egui::RichText::new(title).font(FontId::new(15.0, FontFamily::Name("bold".into()))).color(pal.ink));
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(format!("You have {}.", current)).color(pal.ink_soft));
+                        ui.label(egui::RichText::new(format!("You have {}.", current.words())).color(pal.ink_soft));
                         if !d.release.page.is_empty() {
                             ui.hyperlink_to("What's new", &d.release.page);
                         }
                     });
                     ui.add_space(10.0);
-                    let can = d.exe.is_some() && d.release.download.is_some() && d.release.signature.is_some();
+                    let can = d.how.is_ok() && d.release.installable();
+                    if back && d.transfer.is_none() {
+                        ui.add_space(6.0);
+                        ui.add(egui::Label::new(egui::RichText::new("Include beta versions is off in Settings, so a beta goes back to the last stable version.").size(12.5).color(pal.ink_soft)).wrap());
+                    }
                     if let Some(t) = &d.transfer {
                         // downloading: the bar, then "starting"
                         let (sent, total) = (t.sent.load(Ordering::Relaxed), t.total.load(Ordering::Relaxed).max(1));
@@ -10143,20 +10237,29 @@ impl App {
                         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
                         progress_bar(ui.painter(), r, (sent as f32 / total as f32).min(1.0), if done { pal.green } else { pal.blue }, &pal);
                         ui.add_space(4.0);
-                        let what = if done { "Starting the new version…".to_string() } else { format!("Downloading…  {} of {}", fmt_bytes(sent as i64), fmt_bytes(total as i64)) };
+                        let what = if done {
+                            "Starting the new version…".to_string()
+                        } else if t.installing.load(Ordering::Relaxed) {
+                            "Installing… a window asks for your password. This waits until it's answered.".to_string()
+                        } else {
+                            format!("Downloading…  {} of {}", fmt_bytes(sent as i64), fmt_bytes(total as i64))
+                        };
                         ui.label(egui::RichText::new(what).size(12.5).color(pal.ink_soft));
                         crate::shown::repaint_after(ctx, Duration::from_millis(100));
                     } else if !can {
-                        let why = if d.release.download.is_none() {
-                            "There's no ready-made copy for this kind of computer: get it from the release page."
-                        } else if d.release.signature.is_none() {
-                            "This version isn't signed yet (that comes a few minutes after it's out): try again in a little while."
-                        } else {
-                            "This copy can't update itself: it was installed by the system's package manager, or runs from a build of the source. Update it the way you installed it, e.g. in your copy of the source: git pull && makepkg -si (or ./install.sh)."
+                        let why = match &d.how {
+                            Err(why) => why.clone(),
+                            Ok(_) if d.release.download.is_none() => "This version has no file for this kind of computer yet: get it from the release page.".to_string(),
+                            Ok(_) => "This version isn't signed yet (that comes a few minutes after it's out): try again in a little while.".to_string(),
                         };
                         ui.add(egui::Label::new(egui::RichText::new(why).color(pal.ink_soft)).wrap());
                     } else {
-                        ui.add(egui::Label::new(egui::RichText::new("Update downloads it from GitHub, puts it in this one's place and opens it again. Your servers and settings stay as they are.").color(pal.ink_soft)).wrap());
+                        let how = match &d.how {
+                            Ok(update::How::Package(kind, _)) => format!("Update downloads the package from GitHub, checks its signature, and has {} install it: a window asks for your password. If that's cancelled, nothing changes. Then it opens the new version.", kind.manager().1),
+                            Ok(update::How::Windows(_)) => "Update downloads it from GitHub, checks its signature, replaces this program and its files in its folder and opens it again.".to_string(),
+                            _ => "Update downloads it from GitHub, checks its signature, puts it in this one's place and opens it again.".to_string(),
+                        };
+                        ui.add(egui::Label::new(egui::RichText::new(format!("{} Your servers and settings stay as they are.", how)).color(pal.ink_soft)).wrap());
                     }
                     if let Some(e) = &d.error {
                         ui.add_space(6.0);
@@ -10169,7 +10272,7 @@ impl App {
                     ui.add_space(14.0);
                     dialog_buttons(ui, |ui| {
                         if let Some(t) = &d.transfer {
-                            if !t.finishing.load(Ordering::Relaxed) && dialog_button(ui, &pal, "close", "Cancel", Look::Plain, true) {
+                            if !t.finishing.load(Ordering::Relaxed) && !t.installing.load(Ordering::Relaxed) && dialog_button(ui, &pal, "close", "Cancel", Look::Plain, true) {
                                 t.cancel.store(true, Ordering::Relaxed);
                             }
                             return;
@@ -10301,6 +10404,10 @@ impl App {
 
                     heading(ui, "Updates");
                     tick(ui, &pal, &mut updates_on, "Look for a new version when the app starts");
+                    ui.add_space(2.0);
+                    tick(ui, &pal, &mut betas_on, "Include beta versions");
+                    ui.add_space(2.0);
+                    ui.add(egui::Label::new(egui::RichText::new("On: it goes to the next beta, or to the stable version once that's out. Off: it stays on stable versions, and a beta goes back to the last stable one.").size(12.0).color(pal.ink_soft)).wrap());
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         let label = if update_checking { "Looking…" } else { "Check now" };
@@ -10310,7 +10417,7 @@ impl App {
                         if let Some(n) = &update_note {
                             ui.add(egui::Label::new(egui::RichText::new(n.as_str()).size(12.5).color(pal.ink_soft)).wrap());
                         } else {
-                            ui.label(egui::RichText::new(format!("This is version {}.", env!("CARGO_PKG_VERSION"))).size(12.5).color(pal.ink_soft));
+                            ui.label(egui::RichText::new(format!("This is version {}.", update::Version::this_copy().words())).size(12.5).color(pal.ink_soft));
                         }
                     });
                     ui.add_space(14.0);
@@ -10543,6 +10650,7 @@ impl App {
                 if let Dialog::PoolUpdate(d) = &self.dialog {
                     let sid = d.sid;
                     self.pool_updates.remove(&sid);
+                    self.xcp_updates.remove(&sid);
                 }
             }
             PoolUpdateAction::Check => {
@@ -10722,6 +10830,10 @@ impl App {
         }
         if updates_on != self.check_updates {
             self.check_updates = updates_on;
+            self.save_settings();
+        }
+        if betas_on != self.check_betas {
+            self.check_betas = betas_on;
             self.save_settings();
         }
         if repair_on != self.auto_repair {
@@ -10947,7 +11059,7 @@ impl eframe::App for App {
         // a newer version found: offered when nothing else is asked
         if matches!(self.dialog, Dialog::None) {
             if let Some(release) = self.pending_update.take() {
-                self.dialog = Dialog::Update(Box::new(UpdateDialog { release, exe: update::replaceable(), transfer: None, error: None }));
+                self.dialog = Dialog::Update(Box::new(UpdateDialog { release, how: update::how(), transfer: None, error: None }));
             }
         }
         // Ctrl + / Ctrl - change the size too: remembered like the choice in Settings
@@ -10967,6 +11079,7 @@ impl eframe::App for App {
         self.tick(ctx);
         self.run_schedules(ctx);
         self.poll_pool_updates(ctx);
+        self.poll_xcp_updates(ctx);
         self.poll_messages(ctx);
         self.note_app_alerts();
         self.reconnect_needs_you(ctx);
@@ -11181,7 +11294,7 @@ impl eframe::App for App {
                     out.push(Intent::Tab(Tab::Details));
                     self.details_search = "memory".into();
                 }
-                "pool-updates" | "pool-updating" | "pool-update-stopped" => out.push(Intent::PoolUpdates(sel.sid)),
+                "pool-updates" | "pool-updating" | "pool-update-stopped" | "pool-updates-xcp" => out.push(Intent::PoolUpdates(sel.sid)),
                 // its update being scheduled, scheduled, and one that didn't start
                 "pool-update-schedule" => self.dialog = Dialog::PoolUpdate(Box::new(PoolUpdateDialog::new(sel.sid.unwrap_or_default(), None).scheduling())),
                 "pool-update-scheduled" | "pool-update-missed" => {
@@ -11365,15 +11478,25 @@ impl eframe::App for App {
                 "sr-auto-repair" => out.push(Intent::Tab(Tab::Logs)),
                 // (and its Actions open over it)
                 "console" | "console-actions" | "console-actions-windows" => out.push(Intent::Tab(Tab::Console)),
-                "update" | "update-progress" => {
-                    let release = update::Release { version: "9.9.0".into(), page: "https://github.com/acebmxer/xcp-manager/releases".into(), download: Some(("https://example.invalid/a.tar.gz".into(), 9_540_306)), signature: Some("https://example.invalid/a.tar.gz.minisig".into()) };
-                    let transfer = (self.shot_show == "update-progress").then(|| {
+                "update" | "update-progress" | "update-installing" | "update-package" | "update-windows" | "update-source" | "update-unwritable" | "update-failed" => {
+                    let release = update::Release { version: "0.2.0-beta.1".into(), tag: "v0.2.0-beta.1".into(), page: "https://github.com/acebmxer/xcp-manager/releases".into(), asset: "xcp-manager-0.1.0-x86_64.AppImage".into(), download: Some(("https://example.invalid/a.AppImage".into(), 14_035_448)), sums: Some("https://example.invalid/SHA256SUMS".into()), signature: Some("https://example.invalid/SHA256SUMS.minisig".into()) };
+                    let transfer = matches!(self.shot_show.as_str(), "update-progress" | "update-installing").then(|| {
                         let t = Arc::new(Transfer::default());
                         t.total.store(9_540_306, Ordering::Relaxed);
-                        t.sent.store(4_100_000, Ordering::Relaxed);
+                        t.sent.store(if self.shot_show == "update-installing" { 9_540_306 } else { 4_100_000 }, Ordering::Relaxed);
+                        t.installing.store(self.shot_show == "update-installing", Ordering::Relaxed);
                         t
                     });
-                    self.dialog = Dialog::Update(Box::new(UpdateDialog { release, exe: Some(PathBuf::from("/tmp/xcp-manager")), transfer, error: None }));
+                    let how = match self.shot_show.as_str() {
+                        "update-package" | "update-installing" => Ok(update::How::Package(crate::update_pkg::Pkg::Rpm, PathBuf::from("/usr/bin/xcp-manager"))),
+                        "update-windows" => Ok(update::How::Windows(PathBuf::from("C:\\Program Files\\xcp-manager\\xcp-manager.exe"))),
+                        "update-source" => Err("This copy was built from the source (or isn't from a package): update it the way it was built.".to_string()),
+                        "update-unwritable" => Err("This copy can't replace itself where it is: its folder (C:\\Program Files\\xcp-manager) isn't one you can write to. Run it from a folder you can, or update it by hand.".to_string()),
+                        _ => Ok(update::How::AppImage(PathBuf::from("/tmp/xcp-manager"))),
+                    };
+                    let error = (self.shot_show == "update-failed").then(|| "The password prompt was cancelled, so nothing was installed.".to_string());
+                    let how = if self.shot_show == "update-failed" { Ok(update::How::Package(crate::update_pkg::Pkg::Deb, PathBuf::from("/usr/bin/xcp-manager"))) } else { how };
+                    self.dialog = Dialog::Update(Box::new(UpdateDialog { release, how, transfer, error }));
                 }
                 "settings" => {
                     // two made-up saved passwords, one connecting at startup
@@ -13103,6 +13226,8 @@ struct Settings {
     zoom: f32,
     /// Look on GitHub for a newer version as the app starts.
     updates: bool,
+    /// Updates may be to a beta; a beta goes back to the stable version when it's off.
+    betas: bool,
     /// Mount storage again on finding it unmounted.
     repair: bool,
     /// The consoles share the clipboard with this computer (copies come here; a Windows VM gets
@@ -13114,7 +13239,7 @@ struct Settings {
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { theme: ThemeMode::System, sidebar_open: true, zoom: 1.0, updates: true, repair: true, clipboard: true, view_only: true }
+        Settings { theme: ThemeMode::System, sidebar_open: true, zoom: 1.0, updates: false, betas: false, repair: true, clipboard: true, view_only: true }
     }
 }
 
@@ -13124,14 +13249,21 @@ pub(crate) fn saved_view_only() -> bool {
 }
 
 fn load_settings() -> Settings {
+    let Some(dir) = config_dir() else { return Settings::default() };
+    settings_from(&std::fs::read_to_string(dir.join("settings.txt")).unwrap_or_default())
+}
+
+/// The settings a saved file holds; what it doesn't say is as by default (looking for new versions
+/// and betas off). A copy that saved its choice keeps it.
+fn settings_from(text: &str) -> Settings {
     let mut s = Settings::default();
-    let Some(dir) = config_dir() else { return s };
-    for line in std::fs::read_to_string(dir.join("settings.txt")).unwrap_or_default().lines() {
+    for line in text.lines() {
         if let Some((k, v)) = line.split_once('=') {
             match k.trim() {
                 "theme" => s.theme = ThemeMode::parse(v).unwrap_or(s.theme),
                 "sidebar" => s.sidebar_open = v.trim() != "folded",
-                "updates" => s.updates = v.trim() != "off",
+                "updates" => s.updates = v.trim() == "on",
+                "betas" => s.betas = v.trim() == "on",
                 "repair" => s.repair = v.trim() != "off",
                 "clipboard" => s.clipboard = v.trim() != "off",
                 "view_only" => s.view_only = v.trim() != "off",
@@ -13147,7 +13279,7 @@ fn save_settings(s: &Settings) {
     let Some(dir) = config_dir() else { return };
     let _ = std::fs::create_dir_all(&dir);
     let on = |b: bool| if b { "on" } else { "off" };
-    let text = format!("theme={}\nsidebar={}\nzoom={:.2}\nupdates={}\nrepair={}\nclipboard={}\nview_only={}\n", s.theme.as_str(), if s.sidebar_open { "open" } else { "folded" }, s.zoom, on(s.updates), on(s.repair), on(s.clipboard), on(s.view_only));
+    let text = format!("theme={}\nsidebar={}\nzoom={:.2}\nupdates={}\nbetas={}\nrepair={}\nclipboard={}\nview_only={}\n", s.theme.as_str(), if s.sidebar_open { "open" } else { "folded" }, s.zoom, on(s.updates), on(s.betas), on(s.repair), on(s.clipboard), on(s.view_only));
     let _ = std::fs::write(dir.join("settings.txt"), text);
 }
 
@@ -13314,6 +13446,17 @@ fn setup_fonts(ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
+    /// Looking for new versions and betas are off unless a saved file says on: a copy that saved
+    /// its choice keeps it.
+    #[test]
+    fn updates_and_betas_are_off_unless_saved_on() {
+        let (new, saved_on, saved_off, betas) = (settings_from(""), settings_from("theme=dark\nupdates=on\n"), settings_from("updates=off\nbetas=off\n"), settings_from("updates=on\nbetas=on\n"));
+        assert_eq!((new.updates, new.betas), (false, false));
+        assert_eq!((saved_on.updates, saved_on.betas), (true, false));
+        assert_eq!((saved_off.updates, saved_off.betas), (false, false));
+        assert_eq!((betas.updates, betas.betas), (true, true));
+    }
+
     use super::*;
 
     #[test]

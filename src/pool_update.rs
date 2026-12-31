@@ -574,6 +574,10 @@ pub struct PoolView {
     /// Its channel is an offline bundle (uploaded, not fetched), or it updates otherwise (XCP-ng).
     pub bundle: bool,
     pub xcp: bool,
+    /// An XCP-ng pool's servers' packages with updates, as last read (by server reference), and
+    /// for how long it's being read again.
+    pub xcp_found: Option<Vec<HostPackages>>,
+    pub xcp_reading: Option<Duration>,
     pub status: Option<(String, Standing)>,
     pub found: Option<Result<PoolUpdates, String>>,
     /// It has never fetched from its channel.
@@ -704,7 +708,17 @@ impl PoolUpdateDialog {
                 }
             });
             if v.xcp {
-                ui.label(egui::RichText::new("XCP-ng pools update through their own tools (yum on each server, or Xen Orchestra), not from here yet.").color(pal.ink_soft));
+                ui.label(egui::RichText::new("This lists what each server has waiting. Installing is still done with XCP-ng's own tools (yum on each server, or Xen Orchestra); nothing is changed from here.").color(pal.ink_soft));
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if v.xcp_reading.is_some() {
+                            ui.label(egui::RichText::new("Asking the servers…").size(12.5).color(pal.ink_soft));
+                            ui.add(crate::shown::Spinner::new().size(13.0));
+                        } else if dialog_button(ui, pal, "rescan", "Read again", Look::Plain, !running) {
+                            action = PoolUpdateAction::Reread;
+                        }
+                    });
+                });
             } else if v.channel.is_none() {
                 ui.label(egui::RichText::new("This pool has no update channel. Set one up in XenCenter (Pool → Configure Updates) or with xe repository-introduce, then come back here.").color(pal.ink_soft));
             } else if self.form.is_none() {
@@ -749,7 +763,7 @@ impl PoolUpdateDialog {
             // (a new version isn't an update: the other way)
             if v.run.is_none() && !v.xcp && self.form.is_none() {
                 ui.add_space(2.0);
-                let link = ui.link(egui::RichText::new("A new major version (XCP-ng or XenServer)? Rolling Pool Upgrade  ›").size(12.5).color(pal.link));
+                let link = ui.link(egui::RichText::new("A new major version of XCP-ng? Rolling Pool Upgrade  ›").size(12.5).color(pal.link));
                 if link.on_hover_text("Reinstalls each server with the new version, one at a time, its VMs moved to the others meanwhile").clicked() {
                     action = PoolUpdateAction::Upgrade;
                 }
@@ -863,7 +877,11 @@ impl PoolUpdateDialog {
 
     /// The updates waiting, then each server's, then whether to restart them.
     fn lists(&mut self, ui: &mut Ui, pal: &Pal, v: &PoolView, action: &mut PoolUpdateAction) {
-        if v.channel.is_none() || v.xcp {
+        if v.xcp {
+            xcp_lists(ui, pal, v);
+            return;
+        }
+        if v.channel.is_none() {
             return;
         }
         if v.never_checked && v.found.is_none() {
@@ -968,6 +986,102 @@ impl PoolUpdateDialog {
 }
 
 /// A list's title: small, soft, in capitals.
+/// An XCP-ng pool's servers, each with the packages it has updates for (the updater plugin's
+/// answer), or why that couldn't be read. Look only.
+fn xcp_lists(ui: &mut Ui, pal: &Pal, v: &PoolView) {
+    let Some(found) = &v.xcp_found else {
+        let secs = v.xcp_reading.map_or(0, |t| t.as_secs());
+        ui.horizontal(|ui| {
+            ui.add(crate::shown::Spinner::new().size(13.0));
+            let how_long = if secs >= 5 { format!("  ({}:{:02})", secs / 60, secs % 60) } else { String::new() };
+            ui.label(egui::RichText::new(format!("Reading its updates…{}", how_long)).color(pal.ink_soft));
+        });
+        if secs >= 5 {
+            ui.label(egui::RichText::new("Each server asks its repositories what's new: that can take a minute.").size(12.0).color(pal.ink_faint));
+        }
+        return;
+    };
+    head(ui, pal, &format!("Servers ({})", v.hosts.len()));
+    egui::Frame::none().fill(pal.surface).stroke(egui::Stroke::new(1.0_f32, pal.border)).rounding(Rounding::same(8.0)).inner_margin(egui::Margin::symmetric(6.0, 4.0)).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("xcp-updates").max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (r, name, up, _) in &v.hosts {
+                let got = found.iter().find(|h| h.host == *r).map(|h| &h.result);
+                let (text, col) = match (up, got) {
+                    (false, _) => ("Off: can't be read now".to_string(), pal.red),
+                    (true, None) => ("Not read".to_string(), pal.ink_faint),
+                    (true, Some(Err(_))) => ("Couldn't be read".to_string(), pal.orange),
+                    (true, Some(Ok(p))) if p.is_empty() => ("Up to date".to_string(), pal.green),
+                    (true, Some(Ok(p))) => (format!("{} update{} · {}", p.len(), if p.len() == 1 { "" } else { "s" }, fmt_bytes(p.iter().map(|x| x.size).sum())), pal.ink_soft),
+                };
+                let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+                ui.painter().text(pos2(row.min.x + 6.0, row.center().y), Align2::LEFT_CENTER, name, FontId::proportional(13.5), pal.ink);
+                ui.painter().text(pos2(row.max.x - 8.0, row.center().y), Align2::RIGHT_CENTER, text, FontId::proportional(13.0), col);
+                match (up, got) {
+                    (true, Some(Err(why))) => {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add_space(6.0);
+                            ui.label(egui::RichText::new(why).size(12.5).color(pal.ink_soft));
+                        });
+                        ui.add_space(6.0);
+                    }
+                    (true, Some(Ok(list))) => {
+                        for (i, p) in list.iter().enumerate() {
+                            package_row(ui, pal, p, i + 1 == list.len());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+    });
+}
+
+/// A package: its name and the version it would be updated to, its size at the right; under
+/// them its one-line description and when its change log's newest entry is from. That entry under
+/// the mouse; a click opens its page.
+fn package_row(ui: &mut Ui, pal: &Pal, p: &PackageUpdate, last: bool) {
+    let w = ui.available_width();
+    let (r, resp) = ui.allocate_exact_size(vec2(w, 42.0), if p.url.is_empty() { Sense::hover() } else { Sense::click() });
+    let g = ui.painter();
+    if resp.hovered() {
+        g.rect_filled(r.shrink(2.0), Rounding::same(6.0), pal.hover);
+    }
+    let x = r.min.x + 22.0;
+    g.text(pos2(r.max.x - 10.0, r.min.y + 14.0), Align2::RIGHT_CENTER, if p.size > 0 { fmt_bytes(p.size) } else { String::new() }, FontId::proportional(12.5), pal.ink_faint);
+    let room = r.max.x - 90.0 - x;
+    let mut job = egui::text::LayoutJob::simple_singleline(format!("{}  {}", p.name, p.new_version()), FontId::proportional(13.5), pal.ink);
+    job.wrap = egui::text::TextWrapping { max_width: room, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+    let galley = g.layout_job(job);
+    g.galley(pos2(x, r.min.y + 14.0 - galley.size().y / 2.0), galley, pal.ink);
+    let mut about = vec![];
+    if !p.summary.is_empty() {
+        about.push(p.summary.clone());
+    }
+    if let Some(t) = p.changed {
+        about.push(format!("changed {}", fmt_date(t)));
+    }
+    let mut job = egui::text::LayoutJob::simple_singleline(about.join("  ·  "), FontId::proportional(12.0), pal.ink_faint);
+    job.wrap = egui::text::TextWrapping { max_width: r.max.x - 10.0 - x, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+    let galley = g.layout_job(job);
+    g.galley(pos2(x, r.min.y + 31.0 - galley.size().y / 2.0), galley, pal.ink_faint);
+    if !last {
+        g.line_segment([pos2(x, r.max.y - 0.5), pos2(r.max.x - 10.0, r.max.y - 0.5)], egui::Stroke::new(1.0_f32, pal.border.gamma_multiply(0.6)));
+    }
+    let mut tip = if p.summary.is_empty() { p.name.clone() } else { format!("{}: {}", p.name, p.summary) };
+    if !p.changed_what.is_empty() {
+        tip.push_str(&format!("\n\nIts newest change log entry{}:\n{}", if p.changed_by.is_empty() { String::new() } else { format!(" (by {})", p.changed_by) }, p.changed_what));
+    }
+    if !p.license.is_empty() {
+        tip.push_str(&format!("\n\nLicense: {}", p.license));
+    }
+    let page = crate::update::web_page(&p.url);
+    let resp = resp.on_hover_text(if page { format!("{}\n\nClick to open its page.", tip) } else { tip });
+    if resp.clicked() && page {
+        ui.ctx().open_url(egui::OpenUrl::new_tab(&p.url));
+    }
+}
+
 pub(crate) fn head(ui: &mut Ui, pal: &Pal, text: &str) {
     ui.label(egui::RichText::new(text.to_uppercase()).size(11.0).color(pal.ink_faint));
 }

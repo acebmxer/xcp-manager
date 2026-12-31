@@ -7,6 +7,22 @@ All notable changes to xcp-manager are listed here. The format follows
 
 ### Added
 
+- The app updates itself, whichever way it was installed. Settings, Updates, has "Look for a new
+  version when the app starts" and "Include beta versions", both off until turned on. A new version
+  is offered in the Update window and installed when you click Update, after its checksum is
+  checked against the signed `SHA256SUMS`; nothing unsigned is installed. The AppImage replaces
+  itself; the Windows zip's files replace the program's in its folder (and are put back if
+  anything fails, or said plainly if the folder can't be written to); the .rpm, .deb and Arch
+  packages are installed by dnf, apt or pacman after the system's own password prompt, checked
+  again as root on the very bytes installed, and nothing changes if the prompt is cancelled or the
+  install fails. A copy built from the source is sent to the release page. With betas on it goes
+  to the next beta, or to the stable version once that's out. With betas off it stays on stable
+  versions, and a beta goes back to the last stable one (or stays, if none is out yet), a
+  downgrade using the package manager's own downgrade. The version shows its beta number, like
+  0.1.0 beta 4.
+- The Updates window of an XCP-ng pool lists what each server has waiting: package,
+  version, size and its newest change log entry, read through the server's own update
+  plugin. It only looks: nothing is installed, and it also works with View only on.
 - View only: nothing that changes a server or a VM is sent, and consoles take no
   keys or clicks. It is on until turned off in Settings.
 - A Linux AppImage, packages for Fedora (`.rpm`), Debian and Ubuntu (`.deb`) and Arch
@@ -25,11 +41,11 @@ All notable changes to xcp-manager are listed here. The format follows
 
 ### Changed
 
+- Rolling Pool Upgrade's window and its "Before you start" notes speak of XCP-ng only.
 - Started from Simple VM Manager 1.33.0 by jpaferreira-git, and renamed
   xcp-manager. It keeps its own settings folder and saved passwords, so it can be
   used next to the original.
-- The app looks for new versions in this repository. It does not install them
-  itself yet.
+- Looking for a new version when the app starts is off until it's turned on in Settings.
 - Rolling Pool Upgrade's texts speak of XCP-ng as well as XenServer.
 
 ### Removed

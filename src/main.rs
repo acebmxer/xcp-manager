@@ -36,6 +36,8 @@ mod single;
 mod ssh;
 mod theme;
 mod update;
+mod update_pkg;
+mod update_zip;
 mod update_schedule;
 mod upload;
 mod vmss;
@@ -57,6 +59,17 @@ struct Args {
 }
 
 fn main() -> eframe::Result {
+    // started by an update as root (through the password prompt) to install a package: does that and ends
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(code) = update_pkg::root_entry(&args, update::signing_key()) {
+        std::process::exit(code);
+    }
+    // an update of the Windows program leaves its old .exe, which couldn't be deleted while it ran
+    if cfg!(windows) {
+        if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(std::path::Path::to_path_buf)) {
+            update_zip::clean_up(&dir);
+        }
+    }
     // asked by ssh for a password (see ssh.rs): say it, and end
     if std::env::var_os(ssh::ASKPASS).is_some() {
         if let Ok(p) = std::env::var(ssh::ASKPASS_SECRET) {
@@ -67,7 +80,7 @@ fn main() -> eframe::Result {
     // --screenshot <file.png>: start with the demo server, draw about 120 frames, save the window, exit.
     // --show home|welcome|objects|networks|storage|isos|search|logs|vm|console|add-server|confirm|about|iso|
     // iso-advanced|iso-error|iso-disconnect|iso-describe|iso-upload|
-    // iso-upload-choose|iso-upload-web|iso-upload-done|iso-delete|new-vm|new-vm-advanced|new-vm-custom|new-vm-no-start|new-vm-created|new-vm-offline|vm-delete|host-console|vm-busy|settings|update|update-progress|host-shutdown|host-restart|pool|pool-details|pool-updates|pool-updating|pool-update-stopped|pool-update-schedule|pool-update-scheduled|pool-update-missed|pool-upgrade|pool-upgrade-checked|pool-upgrade-blocked|pool-upgrading|pool-upgrade-by-hand|move-vm|move-vm-off|move-vm-local|migrate-vms|migrate-vms-ticked|migrate-vms-local|sr-shared|host-details|iso-library|vm-storage|activities-moving|close-asked|new-template|networks-sorted|delete-network|host-slow-restart|new-network|new-network-error|new-storage|new-storage-inside|new-storage-error|
+    // iso-upload-choose|iso-upload-web|iso-upload-done|iso-delete|new-vm|new-vm-advanced|new-vm-custom|new-vm-no-start|new-vm-created|new-vm-offline|vm-delete|host-console|vm-busy|settings|update|update-progress|update-installing|update-package|update-windows|update-source|update-unwritable|update-failed|host-shutdown|host-restart|pool|pool-details|pool-updates|pool-updating|pool-update-stopped|pool-update-schedule|pool-update-scheduled|pool-update-missed|pool-upgrade|pool-upgrade-checked|pool-upgrade-blocked|pool-upgrading|pool-upgrade-by-hand|move-vm|move-vm-off|move-vm-local|migrate-vms|migrate-vms-ticked|migrate-vms-local|sr-shared|host-details|iso-library|vm-storage|activities-moving|close-asked|new-template|networks-sorted|delete-network|host-slow-restart|new-network|new-network-error|new-storage|new-storage-inside|new-storage-error|
     // sr-unmounted|sr-detached|sr-auto-repair|sr-repair-failed|sr-stuck|sr-reconnect|sr-reconnect-address|sr-reconnect-steps|sr-reconnecting|sr-reconnected|sr-reconnect-held|host-down|snapshots|snapshots-picked|snapshots-failed|snapshots-unscheduled|snapshot-take|
     // snapshots-several|snapshots-delete-several|snapshots-export-several|snapshots-exporting|snapshots-deleted|
     // snapshot-revert|snapshot-delete|snapshot-taken|templates|template|new-vm-template|make-template|

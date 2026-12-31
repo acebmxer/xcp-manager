@@ -364,6 +364,33 @@ pub fn may_change() -> Result<(), ApiError> {
     Ok(())
 }
 
+/// The one plugin call that only looks, so View only lets it through: an XCP-ng server's updater
+/// plugin listing the packages it has updates for (`check_update`). The server reads its package
+/// lists and fetches the repositories' own list of packages into its cache; it installs nothing.
+fn lists_updates(method: &str, extra: &[Value]) -> bool {
+    method == "host.call_plugin" && extra.get(1).and_then(Value::as_str) == Some("updater.py") && extra.get(2).and_then(Value::as_str) == Some("check_update")
+}
+
+/// Why a server's packages couldn't be listed, in words.
+pub fn packages_error(e: &ApiError) -> String {
+    match e.code.as_str() {
+        "XENAPI_MISSING_PLUGIN" => "It has no update plugin, so its updates can't be listed from here.".into(),
+        "XENAPI_UNKNOWN_PLUGIN_FUNCTION" => "Its update plugin is too old to list updates.".into(),
+        "RBAC_PERMISSION_DENIED" => "This account isn't allowed to run the update plugin: listing a server's updates takes a pool administrator.".into(),
+        "XENAPI_PLUGIN_FAILURE" => {
+            let said: Vec<&str> = e.details.iter().map(|d| d.trim()).filter(|d| !d.is_empty()).collect();
+            let said: String = said.join(", ").chars().take(240).collect();
+            if said.is_empty() {
+                "Its update plugin failed.".into()
+            } else {
+                format!("Its update plugin failed: {}", said)
+            }
+        }
+        "HOST_OFFLINE" | "HOST_STILL_BOOTING" | "HOST_HAS_NO_MANAGEMENT_IP" => "It isn't answering.".into(),
+        _ => e.message(),
+    }
+}
+
 /// Whether a server call only reads: the API's `get_…` calls, never a task (`Async.…`). Anything
 /// else is taken to change something.
 fn only_reads(method: &str) -> bool {
@@ -596,6 +623,9 @@ pub trait Connection: Send + Sync {
     /// The updates the pool's servers lack, as last fetched from its update channel (its
     /// /updates answer).
     fn pool_updates(&self) -> Result<PoolUpdates, ApiError>;
+    /// The packages an XCP-ng server has updates for, from its updater plugin (`check_update`).
+    /// Only looks: nothing is installed.
+    fn host_packages(&self, host_ref: &str) -> Result<Vec<PackageUpdate>, ApiError>;
     /// Fetches the latest updates from the pool's update channel (pool.sync_updates): the hash to
     /// install them by.
     fn sync_updates(&self) -> Result<String, ApiError>;
@@ -939,6 +969,8 @@ pub struct Transfer {
     pub total: AtomicU64,
     /// Every byte is sent; the server is finishing the file.
     pub finishing: AtomicBool,
+    /// An update's package is being installed by the system (its password prompt may be up).
+    pub installing: AtomicBool,
     /// Set by the window to stop it.
     pub cancel: AtomicBool,
     /// How far the server's own task is, per mille plus one (0 while it hasn't said): an export,
@@ -2231,7 +2263,7 @@ impl RealConnection {
 
     /// A call straight away, not noted anywhere.
     fn call_raw(&self, method: &str, extra: Vec<Value>, timeout_ms: u64) -> Result<Value, ApiError> {
-        if !only_reads(method) {
+        if !only_reads(method) && !lists_updates(method, &extra) {
             may_change()?;
         }
         #[cfg(test)]
@@ -3820,6 +3852,16 @@ impl Connection for RealConnection {
         };
         let r = got.and_then(|text| parse_pool_updates(&text).map_err(ApiError::other));
         answered(&r.as_ref().map(|p| json!(format!("{} updates", p.updates.len()))).map_err(|e| e.clone()), began.elapsed());
+        r
+    }
+
+    fn host_packages(&self, host: &str) -> Result<Vec<PackageUpdate>, ApiError> {
+        let args = vec![json!(host), json!("updater.py"), json!("check_update"), json!({})];
+        said("host.call_plugin", &args);
+        let began = Instant::now();
+        // (it asks the repositories what's new: minutes, on a slow link)
+        let r = self.call_raw("host.call_plugin", args, 300_000).and_then(|v| parse_package_updates(&val_str(&v)).map_err(ApiError::other));
+        answered(&r.as_ref().map(|p| json!(format!("{} packages", p.len()))).map_err(|e| e.clone()), began.elapsed());
         r
     }
 
@@ -5526,7 +5568,7 @@ impl DemoConnection {
             live: true,
             unreachable: false,
             boot_time: Some(SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) - if master { 34 * 86400 + 7380 } else { 9 * 86400 + 600 }),
-            brand: "XenServer".into(),
+            brand: if std::env::var_os("SVM_DEMO_XCP").is_some() { "XCP-ng" } else { "XenServer" }.into(),
             suspend_sr: None,
             crash_dump_sr: None,
             updates_applied: String::new(),
@@ -7424,6 +7466,47 @@ impl Connection for DemoConnection {
         std::thread::sleep(Duration::from_millis(300));
         Ok(self.updates.lock().unwrap().clone())
     }
+    /// Made-up packages. SVM_DEMO_XCP makes the demo pool XCP-ng, and picks how the second server
+    /// stands: "some" it has some too,
+    /// "mixed" it's up to date, "none" neither server has any, "missing" its server has no update
+    /// plugin, "denied" the account may not run it, "unreachable" it isn't answering, "busy" the
+    /// plugin is busy with an update.
+    fn host_packages(&self, host: &str) -> Result<Vec<PackageUpdate>, ApiError> {
+        said("host.call_plugin", &[json!(host), json!("updater.py"), json!("check_update"), json!({})]);
+        let second = host == "host-b";
+        std::thread::sleep(Duration::from_millis(if second { 900 } else { 500 }));
+        let how = std::env::var("SVM_DEMO_XCP").unwrap_or_default();
+        let fail = |code: &str, details: &[&str]| Err(ApiError { code: code.into(), details: details.iter().map(|d| d.to_string()).collect() });
+        match (how.as_str(), second) {
+            ("none", _) | ("mixed", true) => Ok(vec![]),
+            ("missing", true) => fail("XENAPI_MISSING_PLUGIN", &["updater.py"]),
+            ("denied", true) => fail("RBAC_PERMISSION_DENIED", &["host.call_plugin", "pool-operator"]),
+            ("unreachable", true) => fail("HOST_OFFLINE", &["OpaqueRef:host-b"]),
+            ("busy", true) => fail("XENAPI_PLUGIN_FAILURE", &["check_update", "-1", "The updater plugin is busy (current operation: update)"]),
+            (_, second) => {
+                let pk = |name: &str, version: &str, release: &str, summary: &str, mb: f64, day: i64, what: &str| PackageUpdate {
+                    name: name.into(),
+                    version: version.into(),
+                    release: release.into(),
+                    summary: summary.into(),
+                    size: (mb * 1_048_576.0) as i64,
+                    url: String::new(),
+                    license: "GPLv2".into(),
+                    changed: Some(1_767_000_000 + day * 86_400),
+                    changed_by: "XCP-ng maintainers".into(),
+                    changed_what: what.into(),
+                };
+                let all = vec![
+                    pk("kernel", "4.19.19", "8.0.46.1.xcpng8.3", "The Linux kernel", 38.4, 2, "- Security fix for a network driver"),
+                    pk("xen-hypervisor", "4.17.5", "14.xcpng8.3", "Xen hypervisor", 1.9, 3, "- Fix a crash when a VM is migrated"),
+                    pk("xen-dom0-libs", "4.17.5", "14.xcpng8.3", "Xen libraries for dom0", 0.6, 3, "- Rebuilt for the new hypervisor"),
+                    pk("xapi-core", "24.19.2", "2.2.xcpng8.3", "The toolstack", 12.7, 5, "- Add a check before a pool join"),
+                    pk("microcode_ctl", "2.1", "47.14.xcpng8.3", "CPU microcode updates", 6.1, 6, "- Update Intel microcode"),
+                ];
+                Ok(if second { all.into_iter().skip(1).take(3).collect() } else { all })
+            }
+        }
+    }
     /// A few seconds, as if fetching from the channel.
     fn sync_updates(&self) -> Result<String, ApiError> {
         said("pool.sync_updates", &[json!("OpaqueRef:demo-pool"), json!(false)]);
@@ -8211,6 +8294,46 @@ mod tests {
         eprintln!("{} after {:.0} s; progress {:?}; {}", e.code, t.elapsed().as_secs_f32(), p.fraction(), e.message());
         assert_eq!(e.code, LOST_CONTACT);
         assert!(p.fraction().unwrap_or(0.0) > 0.0);
+    }
+
+    /// An XCP-ng server's updates are listed through its updater plugin: the call asked, what it
+    /// answers read, and what goes wrong said in words.
+    #[test]
+    fn a_servers_packages_are_listed_through_its_plugin() {
+        let c = RealConnection::new("127.0.0.1", "root", "x");
+        let asked: Arc<Mutex<Vec<(String, Vec<Value>)>>> = Default::default();
+        let a = asked.clone();
+        *c.fake.lock().unwrap() = Some(Arc::new(move |method: &str, args: &[Value]| -> Result<Value, ApiError> {
+            a.lock().unwrap().push((method.to_string(), args.to_vec()));
+            match val_str(&args[0]).as_str() {
+                "host-none" => Ok(json!("[]")),
+                "host-some" => Ok(json!(r#"[{"name": "kernel", "version": "4.19.19", "release": "8.xcpng8.3", "description": "The Linux kernel", "changelog": null, "url": "", "size": 40265318, "license": "GPLv2"}]"#)),
+                "host-garbage" => Ok(json!("<html>")),
+                "host-missing" => Err(ApiError { code: "XENAPI_MISSING_PLUGIN".into(), details: vec!["updater.py".into()] }),
+                "host-denied" => Err(ApiError { code: "RBAC_PERMISSION_DENIED".into(), details: vec!["host.call_plugin".into()] }),
+                "host-busy" => Err(ApiError { code: "XENAPI_PLUGIN_FAILURE".into(), details: vec!["check_update".into(), "-1".into(), "The updater plugin is busy (current operation: update)".into()] }),
+                _ => Err(ApiError::other("connection timed out")),
+            }
+        }));
+        assert!(c.host_packages("host-none").unwrap().is_empty());
+        let some = c.host_packages("host-some").unwrap();
+        assert_eq!((some.len(), some[0].name.as_str(), some[0].size), (1, "kernel", 40265318));
+        // (only ever the one plugin function that looks)
+        let calls = asked.lock().unwrap().clone();
+        assert!(calls.iter().all(|(m, a)| m == "host.call_plugin" && a[1] == json!("updater.py") && a[2] == json!("check_update") && lists_updates(m, a)));
+        assert!(c.host_packages("host-garbage").is_err());
+        assert_eq!(packages_error(&c.host_packages("host-missing").unwrap_err()), "It has no update plugin, so its updates can't be listed from here.");
+        assert!(packages_error(&c.host_packages("host-denied").unwrap_err()).contains("pool administrator"));
+        assert_eq!(packages_error(&c.host_packages("host-busy").unwrap_err()), "Its update plugin failed: check_update, -1, The updater plugin is busy (current operation: update)");
+        assert_eq!(packages_error(&c.host_packages("host-down").unwrap_err()), "connection timed out");
+        assert_eq!(packages_error(&ApiError { code: "HOST_OFFLINE".into(), details: vec![] }), "It isn't answering.");
+    }
+
+    #[test]
+    fn the_demo_lists_made_up_packages() {
+        let c = DemoConnection::new();
+        assert_eq!(c.host_packages("host-a").unwrap().len(), 5);
+        assert_eq!(c.host_packages("host-b").unwrap().len(), 3);
     }
 
     #[test]
@@ -9513,13 +9636,21 @@ mod tests {
 
 #[cfg(test)]
 mod view_only_tests {
-    use super::only_reads;
+    use super::{lists_updates, only_reads};
+    use serde_json::json;
 
     #[test]
     fn only_looking_is_let_through() {
         for m in ["pool.get_all", "VM.get_all_records", "host.get_servertime", "task.get_record"] {
             assert!(only_reads(m), "{}", m);
         }
+        // (the one plugin call that only lists a server's updates is let through; no other)
+        let call = |plugin: &str, func: &str| vec![json!("OpaqueRef:host"), json!(plugin), json!(func), json!({})];
+        assert!(lists_updates("host.call_plugin", &call("updater.py", "check_update")));
+        for (plugin, func) in [("updater.py", "update"), ("updater.py", "install"), ("updater.py", "set_proxies"), ("other.py", "check_update")] {
+            assert!(!lists_updates("host.call_plugin", &call(plugin, func)), "{} {}", plugin, func);
+        }
+        assert!(!lists_updates("host.shutdown", &call("updater.py", "check_update")));
         for m in ["VM.start", "Async.VM.start", "Async.VM.get_record", "PBD.plug", "VM.add_to_platform", "host.call_plugin", "task.create", "session.change_password", "SR.probe", "message.destroy"] {
             assert!(!only_reads(m), "{}", m);
         }

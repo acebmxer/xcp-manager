@@ -790,7 +790,7 @@ impl UpgradeDialog {
     /// Before it starts: what it does (and what to have ready, behind a link), the servers, how,
     /// what becomes of the VMs that can't move, and the checks.
     fn form(&mut self, ui: &mut Ui, pal: &Pal, v: &UpgradeView) {
-        ui.add(egui::Label::new(egui::RichText::new("Moves every server to a new major version (XCP-ng 8.3 to 9.0, or XenServer 8.4 to 9), one at a time, the coordinator first. Each one's VMs move to the other servers while it's reinstalled, and come back after.").color(pal.ink_soft)).wrap());
+        ui.add(egui::Label::new(egui::RichText::new("Moves every server to a new major version (XCP-ng 8.3 to 9.0), one at a time, the coordinator first. Each one's VMs move to the other servers while it's reinstalled, and come back after.").color(pal.ink_soft)).wrap());
         let text = if self.before { "Hide what to have ready" } else { "Before you start  ›" };
         if ui.link(egui::RichText::new(text).size(12.5).color(pal.link)).clicked() {
             self.before = !self.before;
@@ -898,7 +898,7 @@ fn before_you_start(ui: &mut Ui, pal: &Pal) {
         "Back up each server first (Back Up, in its Actions), so it can be put back as it was.",
         "Turn high availability off; give the VMs the latest VM Tools, and empty their DVD drives.",
         "While a server is reinstalled, its VMs run on the others: they need shared storage and room in memory there. A VM that can't move stops the upgrade, unless you choose to shut it down.",
-        "See the new version's upgrade notes and hardware list: XenServer 9, for one, installs only over 8.4, on servers that start in UEFI mode.",
+        "See the new version's upgrade notes and hardware list: they say which versions it installs over and what its servers need.",
         "By itself: copy the ISO's files out, as they are on it (the hidden .treeinfo too), to a web (HTTP), FTP or NFS server every server reaches. By hand: a USB stick, DVD or virtual media with the ISO, for each server in turn.",
         "Each server takes 20 to 40 minutes. Until all are done, don't copy, export or change VMs' disks.",
     ];

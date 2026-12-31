@@ -1255,6 +1255,97 @@ impl PoolUpdates {
     }
 }
 
+/// A package an XCP-ng server has an update for (its updater plugin's `check_update`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PackageUpdate {
+    pub name: String,
+    pub version: String,
+    pub release: String,
+    /// The package's one-line description.
+    pub summary: String,
+    /// Its size in bytes (0 when the server didn't say).
+    pub size: i64,
+    pub url: String,
+    pub license: String,
+    /// The newest entry of its change log: when, who, what.
+    pub changed: Option<i64>,
+    pub changed_by: String,
+    pub changed_what: String,
+}
+
+impl PackageUpdate {
+    /// "4.17.5-3.xcpng8.3": the version it would be updated to.
+    pub fn new_version(&self) -> String {
+        if self.release.is_empty() {
+            self.version.clone()
+        } else {
+            format!("{}-{}", self.version, self.release)
+        }
+    }
+}
+
+/// What one server of an XCP-ng pool has waiting, or why that couldn't be read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostPackages {
+    pub host: String,
+    pub result: Result<Vec<PackageUpdate>, String>,
+}
+
+/// The updater plugin's `check_update` answer: a JSON list of {"name", "version", "release",
+/// "description", "changelog": {"date", "author", "description"} or null, "url", "size",
+/// "license"}; older versions of the plugin wrapped it as {"result": [..]}.
+pub fn parse_package_updates(text: &str) -> Result<Vec<PackageUpdate>, String> {
+    use serde_json::Value;
+    let v: Value = serde_json::from_str(text).map_err(|e| format!("its answer isn't JSON ({})", e))?;
+    let list = match &v {
+        Value::Array(a) => a,
+        Value::Object(o) => match o.get("result") {
+            Some(Value::Array(a)) => a,
+            _ => return Err("its answer isn't a list of packages".into()),
+        },
+        _ => return Err("its answer isn't a list of packages".into()),
+    };
+    let st = |o: &Value, k: &str| -> String {
+        match o.get(k) {
+            Some(Value::String(x)) => x.trim().to_string(),
+            Some(Value::Null) | None => String::new(),
+            Some(x) => x.to_string(),
+        }
+    };
+    let num = |o: Option<&Value>| -> Option<i64> {
+        match o {
+            Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
+            Some(Value::String(x)) => x.trim().parse::<i64>().ok(),
+            _ => None,
+        }
+    };
+    let mut out = vec![];
+    for p in list {
+        if !p.is_object() {
+            continue;
+        }
+        let name = st(p, "name");
+        if name.is_empty() {
+            continue;
+        }
+        let log = p.get("changelog").filter(|c| c.is_object());
+        out.push(PackageUpdate {
+            name,
+            version: st(p, "version"),
+            release: st(p, "release"),
+            summary: st(p, "description"),
+            size: num(p.get("size")).unwrap_or(0).max(0),
+            url: st(p, "url"),
+            license: st(p, "license"),
+            changed: log.and_then(|c| num(c.get("date"))).filter(|t| *t > 0),
+            changed_by: log.map(|c| st(c, "author")).unwrap_or_default(),
+            changed_what: log.map(|c| st(c, "description")).unwrap_or_default(),
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
 /// A pool's /updates answer: {"hosts": [{"ref", "guidance": {"mandatory": [..], "recommended":
 /// [..], …}, "RPMS": [..], "updates": [ids], "livepatches": [..]}], "updates": [{"id", "summary",
 /// "description", "type", "severity", "issued", "URL", "guidance"…}], "hash"}; older servers'
@@ -2604,6 +2695,25 @@ mod iso_tests {
         assert_eq!(p.times, vec![105, 110]);
         assert!((p.cpu[0] - 0.05).abs() < 1e-9 && (p.cpu[1] - 0.4).abs() < 1e-9);
         assert_eq!(rrd_end(quoted), Some(110));
+    }
+
+    #[test]
+    fn package_updates_read() {
+        let json = r#"[{"name": "xen-hypervisor", "version": "4.17.5", "release": "3.xcpng8.3", "description": "Xen hypervisor", "changelog": {"date": 1767052800, "author": "A <a@b>", "description": "- Fix a thing"}, "url": "https://xen.org", "size": 1048576, "license": "GPLv2"},
+            {"name": "alpha", "version": "1", "release": "", "description": null, "changelog": null, "url": "", "size": "2048", "license": ""},
+            {"version": "no name"}]"#;
+        let p = parse_package_updates(json).unwrap();
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[0].name, "alpha"); // by name
+        assert_eq!((p[0].size, p[0].changed, p[0].new_version().as_str()), (2048, None, "1"));
+        assert_eq!(p[1].new_version(), "4.17.5-3.xcpng8.3");
+        assert_eq!((p[1].size, p[1].changed), (1048576, Some(1767052800)));
+        assert_eq!(p[1].changed_what, "- Fix a thing");
+        // (older plugins wrapped the list)
+        assert_eq!(parse_package_updates(r#"{"result": []}"#).unwrap(), vec![]);
+        assert!(parse_package_updates("[]").unwrap().is_empty());
+        assert!(parse_package_updates("<html>").is_err());
+        assert!(parse_package_updates(r#"{"x": 1}"#).is_err());
     }
 
     #[test]
