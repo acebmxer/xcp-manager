@@ -1,6 +1,6 @@
 # svm-helper
 
-A small Linux VM that looks after your XenServer or XCP-ng pool from outside it, through the
+A small Linux VM that looks after your XCP-ng pool from outside it, through the
 pool's own API. Nothing is installed on the servers.
 
 It is the Helper VM of [xcp-manager](../README.md). It was adapted from the helper that comes

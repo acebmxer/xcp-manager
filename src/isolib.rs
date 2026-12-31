@@ -371,7 +371,7 @@ pub(crate) fn mount_trouble(e: &ApiError) -> Option<MountTrouble> {
 
 fn explain(e: &ApiError, lib: &IsoLibrary) -> (String, String) {
     if e.code == "CONNECTION" {
-        return ("Couldn't reach your XenServer".into(), e.message());
+        return ("Couldn't reach your XCP-ng server".into(), e.message());
     }
     if e.code == "RBAC_PERMISSION_DENIED" {
         return ("Your account isn't allowed to add storage".into(), "Sign in with an account that has the Pool Admin role.".into());
@@ -379,7 +379,7 @@ fn explain(e: &ApiError, lib: &IsoLibrary) -> (String, String) {
     let trouble = mount_trouble(e);
     if trouble == Some(MountTrouble::Refused) {
         let hint = if lib.nfs {
-            "The NFS server refused your XenServer hosts: check that the export allows their addresses."
+            "The NFS server refused your XCP-ng hosts: check that the export allows their addresses."
         } else if lib.username.is_empty() {
             "The share doesn't let guests in: type a user name and password."
         } else {
@@ -392,8 +392,8 @@ fn explain(e: &ApiError, lib: &IsoLibrary) -> (String, String) {
     }
     if trouble == Some(MountTrouble::Unreachable) {
         return (
-            "Your XenServer hosts couldn't reach that address".into(),
-            "Check the address, and that the share's server is on and reachable from the XenServer hosts themselves (not only from this computer).".into(),
+            "Your XCP-ng hosts couldn't reach that address".into(),
+            "Check the address, and that the share's server is on and reachable from the XCP-ng hosts themselves (not only from this computer).".into(),
         );
     }
     if trouble == Some(MountTrouble::Unsupported) {
@@ -403,7 +403,7 @@ fn explain(e: &ApiError, lib: &IsoLibrary) -> (String, String) {
             (format!("The share doesn't speak SMB {}", lib.smb_version), "Very old servers only do SMB 1.0: you can choose it under Advanced.".into())
         };
     }
-    ("Couldn't create the ISO library".into(), "Your XenServer couldn't use the share. Its answer is below.".into())
+    ("Couldn't create the ISO library".into(), "Your XCP-ng server couldn't use the share. Its answer is below.".into())
 }
 
 /// A VM with an ISO in a DVD drive: what the Mounted ISOs list and the rolling pool update's
@@ -472,7 +472,7 @@ mod tests {
         let smb = IsoLibrary { username: "joao".into(), smb_version: "3.0".into(), ..Default::default() };
         assert_eq!(explain(&err("mount error(13): Permission denied"), &smb).0, "The share refused the connection");
         assert_eq!(explain(&err("mount error(2): No such file or directory"), &smb).0, "The share or folder wasn't found");
-        assert_eq!(explain(&err("mount error(113): No route to host"), &smb).0, "Your XenServer hosts couldn't reach that address");
+        assert_eq!(explain(&err("mount error(113): No route to host"), &smb).0, "Your XCP-ng hosts couldn't reach that address");
         assert_eq!(explain(&err("mount error(95): Operation not supported"), &smb).0, "The share doesn't speak SMB 3.0");
         assert_eq!(explain(&err("something else"), &smb).0, "Couldn't create the ISO library");
     }

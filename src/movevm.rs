@@ -359,7 +359,7 @@ impl MoveDialog {
                     ui.label(egui::RichText::new(text).size(12.5).color(pal.ink_soft));
                     if m.running && !m.disks.is_empty() && !self.gone.is_empty() {
                         let what = self.gone.join("; ");
-                        alert(ui, pal, false, "This will fail.", &format!("{}: storage that no longer exists, which XenServer uses when moving a running VM's disks. Make another storage the pool's default first (Make Default, on its page).", what), None);
+                        alert(ui, pal, false, "This will fail.", &format!("{}: storage that no longer exists, which XCP-ng uses when moving a running VM's disks. Make another storage the pool's default first (Make Default, on its page).", what), None);
                     }
                     if m.eject.is_some() {
                         let disc = self.dvd.as_ref().map_or("", |d| d.1.as_str());
@@ -760,7 +760,7 @@ impl MoveManyDialog {
                     ui.label(egui::RichText::new(text).size(12.5).color(pal.ink_soft));
                     if !copied.is_empty() && !self.gone.is_empty() {
                         let what = self.gone.join("; ");
-                        alert(ui, pal, false, "Those with disks to copy will fail.", &format!("{}: storage that no longer exists, which XenServer uses when moving a running VM's disks. Make another storage the pool's default first (Make Default, on its page).", what), None);
+                        alert(ui, pal, false, "Those with disks to copy will fail.", &format!("{}: storage that no longer exists, which XCP-ng uses when moving a running VM's disks. Make another storage the pool's default first (Make Default, on its page).", what), None);
                     }
                 }
                 Err(why) if !self.vms.is_empty() && !self.hosts.is_empty() => {

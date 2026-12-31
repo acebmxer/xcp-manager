@@ -575,7 +575,7 @@ impl VmInfo {
 
 /// Why a VM with a server's whole disk can't be snapshotted, copied, exported or made a template
 /// (the tip on what's greyed out for it).
-pub const WHOLE_DISK_TIP: &str = "It has a server's whole disk, which XenServer can't snapshot or copy. Take that disk off it first (its data stays)";
+pub const WHOLE_DISK_TIP: &str = "It has a server's whole disk, which XCP-ng can't snapshot or copy. Take that disk off it first (its data stays)";
 
 #[derive(Clone, Debug, Default)]
 pub struct HostInfo {

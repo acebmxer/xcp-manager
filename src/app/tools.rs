@@ -147,7 +147,7 @@ impl App {
         };
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let filter = ("XenServer backup (.xbk)", &["xbk", "XBK"][..]);
+            let filter = ("XCP-ng backup (.xbk)", &["xbk", "XBK"][..]);
             let path = match pick {
                 Pick::Save(dir, name) => pollster::block_on(rfd::AsyncFileDialog::new().set_title("Back up to").add_filter(filter.0, filter.1).set_directory(dir).set_file_name(name).save_file()),
                 Pick::Open(dir) => pollster::block_on(rfd::AsyncFileDialog::new().set_title("The backup to restore").add_filter(filter.0, filter.1).add_filter("Any file", &["*"]).set_directory(dir).pick_file()),
@@ -322,7 +322,7 @@ impl App {
                     }
                     ToolThen::Restored(name) => {
                         if matches!(self.dialog, Dialog::None) {
-                            let text = format!("The backup is on the backup partition of '{}'. To finish:\n\n1. Start {} from the XenServer installer (a USB stick or its ISO, the same version).\n2. Choose to restore from the backup when it offers to.\n3. Once it starts again, it's as it was when backed up.", name, name);
+                            let text = format!("The backup is on the backup partition of '{}'. To finish:\n\n1. Start {} from the XCP-ng installer (a USB stick or its ISO, the same version).\n2. Choose to restore from the backup when it offers to.\n3. Once it starts again, it's as it was when backed up.", name, name);
                             self.dialog = Dialog::Message { title: "Restore From Backup".into(), text };
                         }
                     }

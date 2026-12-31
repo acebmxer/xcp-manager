@@ -811,7 +811,7 @@ impl App {
                     }
                 })
                 .response
-                .on_hover_text("The template it's made from: XenServer's settings for its system");
+                .on_hover_text("The template it's made from: XCP-ng's settings for its system");
                 ui.label(egui::RichText::new(boot_words(&v.vm)).size(12.5).color(pal.ink));
                 ui.label(egui::RichText::new(size_words(&v.vm)).size(12.5).color(pal.ink_soft));
             });
@@ -819,7 +819,7 @@ impl App {
                 ui.label(egui::RichText::new(n.as_str()).size(12.0).color(pal.orange));
             }
         }
-        ui.label(egui::RichText::new("The template gives XenServer the right settings for the VM's system; it's picked from what the file says it runs. Its CPUs, memory, boot mode (UEFI or BIOS) and the order of its disks stay as they were.").size(12.0).color(pal.ink_soft));
+        ui.label(egui::RichText::new("The template gives XCP-ng the right settings for the VM's system; it's picked from what the file says it runs. Its CPUs, memory, boot mode (UEFI or BIOS) and the order of its disks stay as they were.").size(12.0).color(pal.ink_soft));
     }
 
     /// Makes the jobs and starts them (one after another, in the background), and shows them.
@@ -1079,7 +1079,7 @@ fn wizard_prepare(ui: &mut Ui, pal: &Pal, w: &mut Wizard, conv: &ConvView, mark:
     ui.label(egui::RichText::new("PREPARE EACH ONE").size(11.0).color(pal.ink_faint));
     ui.add(
         egui::Label::new(
-            egui::RichText::new("So it starts on XenServer. Windows needs the disk drivers XenServer shows it turned on, or it stops at a blue screen (0x7B). Linux needs Xen's drivers in its boot image, and its cards keep their names so its network settings still fit.")
+            egui::RichText::new("So it starts on XCP-ng. Windows needs the disk drivers XCP-ng shows it turned on, or it stops at a blue screen (0x7B). Linux needs Xen's drivers in its boot image, and its cards keep their names so its network settings still fit.")
                 .size(12.5)
                 .color(pal.ink_soft),
         )

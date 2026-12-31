@@ -1,6 +1,6 @@
-//! What's run in a VM before it leaves its old hypervisor, so it starts on XenServer.
+//! What's run in a VM before it leaves its old hypervisor, so it starts on XCP-ng.
 //!
-//! - **Windows** starts from a disk that XenServer shows it as an IDE (or NVMe) drive until its
+//! - **Windows** starts from a disk that XCP-ng shows it as an IDE (or NVMe) drive until its
 //!   XenServer VM Tools are in. A Windows installed on VMware's SCSI or Proxmox's VirtIO has
 //!   those drivers set to load only when asked, and stops at a blue screen
 //!   (INACCESSIBLE_BOOT_DEVICE, 0x7B). The command sets them to load at boot. Nothing else
@@ -9,7 +9,7 @@
 //!   are /dev/xvd* there, and a boot image made just for VMware's or KVM's hardware has no
 //!   driver for them. Its network cards also get new names on Xen (ens192 → enX0), and the
 //!   network settings written for the old names would no longer fit. So the script pins each
-//!   card's name to its MAC (kept on XenServer), adds the drivers and rebuilds the boot image,
+//!   card's name to its MAC (kept on XCP-ng), adds the drivers and rebuilds the boot image,
 //!   and warns about disks named /dev/sd* in /etc/fstab.
 
 /// What both print at the end when all went well.
@@ -36,11 +36,11 @@ pub fn windows_command() -> String {
 
 /// The Linux script (POSIX sh, run as root).
 pub const LINUX_SCRIPT: &str = r#"#!/bin/sh
-# xcp-manager: makes this Linux ready to start on XenServer.
+# xcp-manager: makes this Linux ready to start on XCP-ng.
 [ "$(id -u)" = 0 ] || { echo "Run it as root (with sudo)."; exit 1; }
 warn() { echo "WARNING: $*"; }
 
-# 1. Each network card keeps its name on XenServer (its MAC stays the same).
+# 1. Each network card keeps its name on XCP-ng (its MAC stays the same).
 if [ -d /run/systemd/system ]; then
   mkdir -p /etc/systemd/network
   for d in /sys/class/net/*; do
@@ -78,7 +78,7 @@ else
 fi
 echo "drivers in the boot image:${mods:- (built into the kernel)}"
 
-# 3. Disks named by device change name on XenServer (/dev/sda becomes /dev/xvda).
+# 3. Disks named by device change name on XCP-ng (/dev/sda becomes /dev/xvda).
 if grep -Eq '^[[:space:]]*/dev/(sd|vd|hd|nvme)' /etc/fstab 2>/dev/null; then
   warn "/etc/fstab names disks by device (/dev/sd...): change those lines to UUID=... (see blkid) or it may not start"
 fi

@@ -118,6 +118,9 @@ All notable changes to xcp-manager are listed here. The format follows
 
 ### Changed
 
+- The app's texts, the package descriptions and the Helper VM's name its product XCP-ng, where
+  they said XenServer or XenServer / XCP-ng: messages, file-dialog names, the About text, the
+  consoles' server labels. Names that are really XenServer's, like XenServer VM Tools, stay.
 - Rolling Pool Upgrade's window and its "Before you start" notes speak of XCP-ng only.
 - Started from Simple VM Manager 1.33.0 by jpaferreira-git, and renamed
   xcp-manager. It keeps its own settings folder and saved passwords, so it can be

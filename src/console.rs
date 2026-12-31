@@ -1,6 +1,6 @@
 //! The Console tab: a VM's screen, keyboard and mouse.
 //!
-//! XenServer / XCP-ng serve each running VM's screen as VNC (the RFB protocol), reached through an
+//! XCP-ng serves each running VM's screen as VNC (the RFB protocol), reached through an
 //! HTTP CONNECT tunnel on the server's HTTPS port, as the original console does (conn.rs opens the
 //! tunnel). This module is a small RFB 3.3 to 3.8 client: it draws the screen into a picture the
 //! window shows, and sends keys and mouse moves back. Keys go as PC scancodes when the server takes
@@ -1831,7 +1831,7 @@ impl ConsoleView {
             was_connected: false,
             last_pass: 0,
             wake_pending: true,
-            host: os.starts_with("XenServer "), // what the app passes for a server's console
+            host: os.starts_with("XCP-ng "), // what the app passes for a server's console
             share_clipboard: true,
             wheel: 0.0,
             vm_tools: false,
@@ -1847,7 +1847,7 @@ impl ConsoleView {
             rel_buttons: 0,
             ctrl_alt: false,
             usb_tablet: true,
-            text_history: !os.starts_with("XenServer ") && !os.to_lowercase().contains("windows"),
+            text_history: !os.starts_with("XCP-ng ") && !os.to_lowercase().contains("windows"),
             back: 0,
             back_rest: 0.0,
             back_tex: None,

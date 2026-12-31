@@ -402,7 +402,7 @@ pub fn run(conn: &dyn Connection, plan: &Plan, r: &UpdateRun, restarting: &dyn F
             match conn.enable_host(&h.rref) {
                 Ok(()) => r.end(i, StepState::Done, ""),
                 Err(e) if e.code == "HOST_DISABLED_UNTIL_REBOOT" => {
-                    r.end(i, StepState::Failed, "XenServer lets it take VMs again only once it restarts");
+                    r.end(i, StepState::Failed, "XCP-ng lets it take VMs again only once it restarts");
                     r.leave(format!("restart {}: it takes VMs again after that", h.name));
                 }
                 Err(e) => {

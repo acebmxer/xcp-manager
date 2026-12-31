@@ -192,12 +192,12 @@ impl NetworkDialog {
     pub fn edit_failed(&mut self, x: &NetworkEdit, e: &ApiError) {
         self.busy = None;
         let (title, hint) = match e.code.as_str() {
-            "CONNECTION" => ("Couldn't reach your XenServer".to_string(), e.message()),
+            "CONNECTION" => ("Couldn't reach your XCP-ng server".to_string(), e.message()),
             "RBAC_PERMISSION_DENIED" => ("Your account isn't allowed to change networks".into(), "Sign in with an account that has the Pool Admin role.".into()),
             "PIF_VLAN_EXISTS" => ("That card has that VLAN already".into(), "Choose another tag. The network is back on its old VLAN.".into()),
             "VLAN_TAG_INVALID" => ("The server doesn't take that VLAN tag".into(), "A tag goes from 1 to 4094. The network is back on its old VLAN.".into()),
             "PIF_IN_USE" | "PIF_DOES_NOT_ALLOW_UNPLUG" => ("Its VLAN is in use on a server".into(), "Something on the servers uses it (storage, or their management): it stays as it was.".into()),
-            _ => ("Couldn't change the network".into(), "Your XenServer turned it down. Its answer is below.".into()),
+            _ => ("Couldn't change the network".into(), "Your XCP-ng server turned it down. Its answer is below.".into()),
         };
         let quote = |v: &str| if v.is_empty() || v.contains(|c: char| c.is_whitespace() || c == '"') { format!("\"{}\"", v.replace('"', "\\\"")) } else { v.to_string() };
         let mut transcript = format!("$ xe network-param-set uuid=(the network) name-label={} name-description={}\n", quote(&x.name), quote(&x.description));
@@ -219,12 +219,12 @@ impl NetworkDialog {
     pub fn failed(&mut self, nw: &NewNetwork, e: &ApiError) {
         self.busy = None;
         let (title, hint) = match e.code.as_str() {
-            "CONNECTION" => ("Couldn't reach your XenServer".to_string(), e.message()),
+            "CONNECTION" => ("Couldn't reach your XCP-ng server".to_string(), e.message()),
             "RBAC_PERMISSION_DENIED" => ("Your account isn't allowed to add networks".into(), "Sign in with an account that has the Pool Admin role.".into()),
             "PIF_VLAN_EXISTS" => ("That card has that VLAN already".into(), "Choose another tag, or use the network that has it.".into()),
             "VLAN_TAG_INVALID" => ("The server doesn't take that VLAN tag".into(), "A tag goes from 1 to 4094.".into()),
             "PIF_IS_VLAN" | "PIF_IS_NOT_PHYSICAL" | "CANNOT_ADD_VLAN_TO_BOND_SLAVE" => ("A VLAN can't go on that card".into(), "Choose a physical card or a bond.".into()),
-            _ => ("Couldn't make the network".into(), "Your XenServer turned it down. Its answer is below.".into()),
+            _ => ("Couldn't make the network".into(), "Your XCP-ng server turned it down. Its answer is below.".into()),
         };
         let quote = |v: &str| if v.is_empty() || v.contains(|c: char| c.is_whitespace() || c == '"') { format!("\"{}\"", v.replace('"', "\\\"")) } else { v.to_string() };
         let mut transcript = format!("$ xe network-create name-label={} MTU={}\n", quote(&nw.name), nw.mtu);

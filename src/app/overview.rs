@@ -1027,7 +1027,7 @@ fn tiles(ui: &mut Ui, pal: &Pal, w: f32, v: &VmInfo, at: &Around, perf: Option<&
         Tile { title: "Memory", figs: vec![Fig::Big(fmt_bytes(last(&p.mem_used) as i64)), Fig::Soft(format!("of {}", fmt_bytes(mem_total as i64)))], lines: vec![(&p.mem_used, pal.green, "")], max: mem_top, note: None, tone: None }
     } else {
         let note = if v.tools_installed { "Its guest tools don't say how much of it is in use" } else { "No guest tools to say how much of it is in use" };
-        let tip = "XenServer only knows how much memory a VM uses when the guest tools inside it report it, and this VM's don't.";
+        let tip = "XCP-ng only knows how much memory a VM uses when the guest tools inside it report it, and this VM's don't.";
         Tile { title: "Memory", figs: vec![Fig::Big(fmt_bytes(mem_total as i64)), Fig::Soft("given".into())], lines: vec![], max: mem_top, note: Some((note, tip)), tone: None }
     };
     let tiles = [

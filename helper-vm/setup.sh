@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Prepares a Linux machine (a small VM is ideal) as svm-helper, a helper VM for Simple VM
-# Manager: it looks after your XenServer / XCP-ng pool from outside it, through the pool's API.
+# Manager: it looks after your XCP-ng pool from outside it, through the pool's API.
 # Nothing is installed on the servers.
 #
 # Adapted from helper-vm/setup.sh of Simple VM Manager 1.33.0
@@ -136,7 +136,7 @@ ask_yes() { # ask_yes "question" default(y/n)
 
 trap 'echo; fail "Stopped."; exit 130' INT
 
-banner "svm-helper" "looks after your XenServer pool from this machine"
+banner "svm-helper" "looks after your XCP-ng pool from this machine"
 note "This prepares this machine: a few packages, the helper and its service. Then it asks about your pool, where alerts go and Claude. Enter takes what's in [brackets]."
 
 # ---------------------------------------------------------------- 1. this machine

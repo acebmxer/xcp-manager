@@ -6,7 +6,7 @@
 # Up to version 0.2.0 it was called svm-vmhelper; setup.sh moves such an install over.
 # Copyright (c) 2026 The Simple VM Manager authors. MIT license (see LICENSE), no warranty.
 #
-# It runs on a small Linux VM and looks after a XenServer / XCP-ng pool from outside it, through
+# It runs on a small Linux VM and looks after an XCP-ng pool from outside it, through
 # the pool's own API (XAPI over HTTPS, the servers' certificates pinned at setup). Nothing is
 # installed on the servers.
 #
@@ -1152,18 +1152,18 @@ class Claude:
 
     def explain(self, title, text, name, facts):
         system = (
-            "You help the owner of a small XenServer pool at home understand its alerts, which reach "
+            "You help the owner of a small XCP-ng pool at home understand its alerts, which reach "
             "them on the phone. You get one alert and a few facts about the pool. Answer in %s with "
             "two or three short sentences of plain text (no markdown, no lists): what it means in "
             "everyday words, and the first thing worth checking. If it needs nothing, say so. Don't "
             "invent anything the facts don't show." % self.language
         )
-        prompt = "Alert: %s\n%s\n(XenServer's name for it: %s)\n\nThe pool now:\n%s" % (title, text, name, json.dumps(facts, ensure_ascii=False))
+        prompt = "Alert: %s\n%s\n(XCP-ng's name for it: %s)\n\nThe pool now:\n%s" % (title, text, name, json.dumps(facts, ensure_ascii=False))
         return self.write(system, prompt, effort="low", max_tokens=4000)
 
     def review(self, snapshot):
         system = (
-            "You look after a small XenServer pool at someone's home, and write its weekly health "
+            "You look after a small XCP-ng pool at someone's home, and write its weekly health "
             "review for the owner, who reads it on the phone. You get a JSON snapshot of the pool "
             "as it is now and how its week went. Write in %s, as plain text (no markdown; a few "
             "emoji as bullets are fine). Start with a one-line verdict. Then only what needs "
@@ -1178,14 +1178,14 @@ class Claude:
         """Its words for the Advisor's checklist: JSON, as text (see worded). `notes`: what the
         owner said about earlier checks (see notes_of)."""
         system = (
-            "You are an experienced XenServer administrator checking a small pool at someone's home "
+            "You are an experienced XCP-ng administrator checking a small pool at someone's home "
             "against good practice, for the Advisor page of xcp-manager, the app they manage it "
             "with. You get the checks the pool's helper made (JSON: an id, a topic, a status of ok, "
             "warn or bad, an English title and note, and the objects involved) and a detailed "
             "snapshot of the pool: its servers, storage, networks and every VM (its system, VM Tools, "
             "disks and where they are, ISO in its drive, snapshots, schedule, and its processors' and "
             "memory's use over the last week). Write in %s, in plain words for someone who knows "
-            "their pool but not every XenServer term.\n\n"
+            "their pool but not every XCP-ng term.\n\n"
             "1. For every check: a short title (under 70 characters; keep the names of servers, VMs "
             "and storage as they are) and, when it isn't ok, a note of one to three sentences: why it "
             "matters here, and what to do. Keep each status as the helper set it.\n"
@@ -1196,7 +1196,7 @@ class Claude:
             "older than the others; a VM whose disks sit on storage that's nearly full, or on a "
             "different server's storage than where it runs; a server much busier than another; "
             "important VMs (by their names) without a schedule or not starting by themselves; old "
-            "or unused things that take room; a XenServer version near the end of its support. "
+            "or unused things that take room; an XCP-ng version near the end of its support. "
             "Include what you checked and found right too (status ok), so the owner sees it was "
             "looked at. Each has a topic (backups, storage, servers, vms or security), a status, a "
             "title and a note (none for ok). Don't repeat the helper's checks, and don't invent what "
@@ -3386,7 +3386,7 @@ def cmd_setup(args):
     base = 2 if from_installer else 0
     total = base + 4
     if not from_installer:
-        ui.banner("Helper VM %s · setup" % VERSION, "xcp-manager's helper for your XenServer pool")
+        ui.banner("Helper VM %s · setup" % VERSION, "xcp-manager's helper for your XCP-ng pool")
         ui.note("Enter keeps what's in brackets. Run it again any time to change an answer.")
     conf, sec = load_config(), load_secrets()
     session = None
@@ -3654,7 +3654,7 @@ def main(argv):
     os.umask(0o077)
     cmd = argv[1] if len(argv) > 1 else "help"
     if cmd in ("help", "-h", "--help") or cmd not in COMMANDS:
-        ui.banner("Helper VM %s" % VERSION, "xcp-manager's helper for your XenServer pool")
+        ui.banner("Helper VM %s" % VERSION, "xcp-manager's helper for your XCP-ng pool")
         print()
         for k, (_, what) in COMMANDS.items():
             if what:

@@ -1,7 +1,7 @@
-# svm-helper: looks after a XenServer / XCP-ng pool through its API.
+# svm-helper: looks after an XCP-ng pool through its API.
 # Installed by setup.sh; settings in /etc/svm-helper (sudo svm-helper setup).
 [Unit]
-Description=svm-helper (looks after a XenServer pool)
+Description=svm-helper (looks after an XCP-ng pool)
 Documentation=https://github.com/acebmxer/xcp-manager/tree/main/helper-vm
 Wants=network-online.target
 After=network-online.target time-sync.target remote-fs.target

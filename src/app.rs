@@ -1526,7 +1526,7 @@ impl App {
         // a share mounted as files (NFS, SMB, ISO libraries) is let go of by hand on a server (as
         // root: only for a uuid that is one, never other text typed on its shell)
         let command = (matches!(x.kind.as_str(), "nfs" | "iso" | "smb" | "cifs") && crate::reconnect::is_uuid(&x.uuid)).then(|| format!("umount -f -l /run/sr-mount/{}", x.uuid));
-        let consoles = d.hosts.iter().filter(|h| !h.control_domain.is_empty()).map(|h| (h.rref.clone(), (h.control_domain.clone(), format!("XenServer {}", h.version)))).collect();
+        let consoles = d.hosts.iter().filter(|h| !h.control_domain.is_empty()).map(|h| (h.rref.clone(), (h.control_domain.clone(), format!("XCP-ng {}", h.version)))).collect();
         let conn = self.server(dl.sid).map(|s| s.conn.clone());
         ReconnectView { found: true, users, stuck, order, busy: self.sr_busy.contains(&x.rref) && !self.reconnects.contains_key(&x.rref), command, consoles, conn }
     }
@@ -1561,7 +1561,7 @@ impl App {
             found: true,
             vm_name: v.name.clone(),
             host_name: h.name.clone(),
-            console: (!h.control_domain.is_empty()).then(|| (h.control_domain.clone(), format!("XenServer {}", h.version))),
+            console: (!h.control_domain.is_empty()).then(|| (h.control_domain.clone(), format!("XCP-ng {}", h.version))),
             conn: Some(s.conn.clone()),
             disks: d.whole_disks.iter().filter(|w| w.host == dl.host).map(|w| (w.clone(), d.whole_taken(w, &dl.vm), d.seen_of(w))).collect(),
             used: d.used_disks(&dl.host),
@@ -2895,7 +2895,7 @@ impl App {
     fn pick_export_path(&mut self, dir: PathBuf, name: String, ctx: &egui::Context) {
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let dialog = rfd::AsyncFileDialog::new().set_title("Export to a file").add_filter("XenServer VM (.xva)", &["xva"]).set_directory(dir).set_file_name(name);
+            let dialog = rfd::AsyncFileDialog::new().set_title("Export to a file").add_filter("XCP-ng VM (.xva)", &["xva"]).set_directory(dir).set_file_name(name);
             let path = pollster::block_on(dialog.save_file()).map(|f| f.path().to_path_buf());
             let _ = tx.send(Msg::ExportPicked(path));
             ctx.request_repaint();
@@ -2917,7 +2917,7 @@ impl App {
     fn pick_xva(&mut self, ctx: &egui::Context) {
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let mut dialog = rfd::AsyncFileDialog::new().set_title("Import a VM").add_filter("XenServer VM (.xva)", &["xva", "XVA"]);
+            let mut dialog = rfd::AsyncFileDialog::new().set_title("Import a VM").add_filter("XCP-ng VM (.xva)", &["xva", "XVA"]);
             let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
             if let Some(dir) = home.map(|h| h.join("Downloads")).filter(|d| d.is_dir()) {
                 dialog = dialog.set_directory(dir);
@@ -4619,14 +4619,14 @@ impl App {
                                         format!("{} can't send a disk away while its VM runs (its kind of storage doesn't support live storage migration). Shut the VM down to move its disks.", sr)
                                     }
                                 }
-                                "STORAGE_GONE" => format!("{} is storage that no longer exists, and XenServer uses it when moving a VM's disks. Make another storage the pool's default (Make Default, on its page), then move it again.", e.details.first().cloned().unwrap_or_default()),
+                                "STORAGE_GONE" => format!("{} is storage that no longer exists, and XCP-ng uses it when moving a VM's disks. Make another storage the pool's default (Make Default, on its page), then move it again.", e.details.first().cloned().unwrap_or_default()),
                                 // a setting pointing to storage that's gone (the pool's default storage…)
                                 "HANDLE_INVALID" if e.details.first().map_or(false, |c| c == "SR") => {
                                     let r = e.details.get(1).cloned().unwrap_or_default();
                                     let what = self.server(sid).and_then(|s| s.data.as_ref()).and_then(|d| d.gone_storage().into_iter().find(|g| g.1 == r)).map(|g| g.0);
                                     match what {
-                                        Some(w) => format!("{} is storage that no longer exists, and XenServer uses it when moving a VM's disks (for its snapshots and saved memory). Set another in XenCenter (the pool's or the server's Properties), or with xe, then move it again.", w),
-                                        None => "XenServer was pointed to storage that no longer exists (the pool's default storage, a server's storage for suspended VMs, or one of the VM's snapshots). Check those in XenCenter, then move it again.".to_string(),
+                                        Some(w) => format!("{} is storage that no longer exists, and XCP-ng uses it when moving a VM's disks (for its snapshots and saved memory). Set another in XenCenter (the pool's or the server's Properties), or with xe, then move it again.", w),
+                                        None => "XCP-ng was pointed to storage that no longer exists (the pool's default storage, a server's storage for suspended VMs, or one of the VM's snapshots). Check those in XenCenter, then move it again.".to_string(),
                                     }
                                 }
                                 _ => e.message(),
@@ -5035,7 +5035,7 @@ impl App {
             return Some((s.id, vm.rref.clone(), vm.name.clone(), vm.os.clone(), vm.power));
         }
         let (s, h) = self.host_of(node)?;
-        Some((s.id, h.control_domain.clone(), h.name.clone(), format!("XenServer {}", h.version), PowerState::Running))
+        Some((s.id, h.control_domain.clone(), h.name.clone(), format!("XCP-ng {}", h.version), PowerState::Running))
     }
 
     /// Whether a VM can be exported now: off or suspended as it is, running from a snapshot.
@@ -7556,7 +7556,7 @@ impl App {
         ui.add_space(12.0);
         ui.label(egui::RichText::new("Welcome to xcp-manager").font(FontId::new(20.0, FontFamily::Name("bold".into()))).color(pal.ink));
         ui.add_space(8.0);
-        ui.label(egui::RichText::new("Connect to a XenServer or XCP-ng server to see its pools, servers, virtual machines, storage and networks, and to use your VMs' consoles.").color(pal.ink_soft));
+        ui.label(egui::RichText::new("Connect to an XCP-ng server to see its pools, servers, virtual machines, storage and networks, and to use your VMs' consoles.").color(pal.ink_soft));
         ui.add_space(20.0);
         if dialog_button(ui, &pal, "connect", "Connect to a server", Look::Primary, true) {
             out.push(Intent::AddServer);
@@ -12906,10 +12906,10 @@ fn sr_status(d: &PoolData, x: &SrInfo) -> String {
 /// one, then the server's own words.
 fn mount_problem(e: &ApiError, nfs: bool) -> String {
     let plain = match mount_trouble(e) {
-        Some(MountTrouble::Refused) if nfs => "The NFS server refused the XenServer hosts: check that its export still allows their addresses.",
+        Some(MountTrouble::Refused) if nfs => "The NFS server refused the XCP-ng hosts: check that its export still allows their addresses.",
         Some(MountTrouble::Refused) => "The share refused the user name and password the pool has for it. If they changed, disconnect the library and add it again with New ISO Library (on the ISO Library page).",
         Some(MountTrouble::NotFound) => "The share or its folder isn't there any more.",
-        Some(MountTrouble::Unreachable) => "The XenServer hosts couldn't reach the share's address. It answering this computer isn't enough: the hosts have to reach it themselves.",
+        Some(MountTrouble::Unreachable) => "The XCP-ng hosts couldn't reach the share's address. It answering this computer isn't enough: the hosts have to reach it themselves.",
         Some(MountTrouble::Unsupported) => "The share no longer speaks the protocol version set for it.",
         None => return e.message(),
     };
@@ -13683,7 +13683,7 @@ fn export_problem(e: &ApiError) -> String {
     match e.code.as_str() {
         "VM_BAD_POWER_STATE" => "The VM's state changed meanwhile: try again.".into(),
         "SR_FULL" | "SR_BACKEND_FAILURE_44" => "There isn't room for its disks on that storage.".into(),
-        "IMPORT_INCOMPATIBLE_VERSION" => "It was exported from a newer XenServer than this pool's.".into(),
+        "IMPORT_INCOMPATIBLE_VERSION" => "It was exported from a newer XCP-ng than this pool's.".into(),
         "IMPORT_ERROR" => format!("The server couldn't read the file ({}). Is it whole?", e.details.join(" ").trim()),
         "OTHER_OPERATION_IN_PROGRESS" => "Something else is being done with it right now: try again when it's finished.".into(),
         LOST_CONTACT => "The server stopped answering.".into(),

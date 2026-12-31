@@ -305,9 +305,9 @@ impl StorageDialog {
 /// Why Browse found no folders, in a few words.
 fn why_no_folders(e: &ApiError) -> String {
     match mount_trouble(e) {
-        Some(MountTrouble::Unreachable) => "your XenServer hosts couldn't reach it.".into(),
-        Some(MountTrouble::Refused) => "it refused your XenServer hosts.".into(),
-        _ if e.code == "CONNECTION" => "your XenServer didn't answer.".into(),
+        Some(MountTrouble::Unreachable) => "your XCP-ng hosts couldn't reach it.".into(),
+        Some(MountTrouble::Refused) => "it refused your XCP-ng hosts.".into(),
+        _ if e.code == "CONNECTION" => "your XCP-ng server didn't answer.".into(),
         _ => e.message(),
     }
 }
@@ -315,23 +315,23 @@ fn why_no_folders(e: &ApiError) -> String {
 /// A plain-words title and advice for the server's error.
 fn explain(e: &ApiError, version: &str) -> (String, String) {
     if e.code == "CONNECTION" {
-        return ("Couldn't reach your XenServer".into(), e.message());
+        return ("Couldn't reach your XCP-ng server".into(), e.message());
     }
     if e.code == "RBAC_PERMISSION_DENIED" {
         return ("Your account isn't allowed to add storage".into(), "Sign in with an account that has the Pool Admin role.".into());
     }
     match mount_trouble(e) {
         Some(MountTrouble::Refused) => (
-            "The NFS server refused your XenServer hosts".into(),
+            "The NFS server refused your XCP-ng hosts".into(),
             "Check that the share lets their addresses in, with root access (no_root_squash; in TrueNAS, Maproot User root).".into(),
         ),
         Some(MountTrouble::NotFound) => ("The folder wasn't found".into(), "Check the folder after the colon: Browse lists the ones the server shares.".into()),
         Some(MountTrouble::Unreachable) => (
-            "Your XenServer hosts couldn't reach that address".into(),
-            "Check the address, and that the NFS server is on and reachable from the XenServer hosts themselves (not only from this computer).".into(),
+            "Your XCP-ng hosts couldn't reach that address".into(),
+            "Check the address, and that the NFS server is on and reachable from the XCP-ng hosts themselves (not only from this computer).".into(),
         ),
         Some(MountTrouble::Unsupported) => (format!("The share doesn't speak NFS version {}", version), "Try another NFS version under Advanced.".into()),
-        None => ("Couldn't create the storage".into(), "Your XenServer couldn't use the folder. Its answer is below.".into()),
+        None => ("Couldn't create the storage".into(), "Your XCP-ng server couldn't use the folder. Its answer is below.".into()),
     }
 }
 
@@ -345,8 +345,8 @@ mod tests {
 
     #[test]
     fn plain_words_for_nfs_errors() {
-        assert_eq!(explain(&err("SR_BACKEND_FAILURE_108", "Unable to detect an NFS service on this target."), "3").0, "Your XenServer hosts couldn't reach that address");
-        assert_eq!(explain(&err("SR_BACKEND_FAILURE_73", "NFS mount error [opterr=mount failed with return code 32] mount.nfs: access denied by server while mounting nas:/x"), "3").0, "The NFS server refused your XenServer hosts");
+        assert_eq!(explain(&err("SR_BACKEND_FAILURE_108", "Unable to detect an NFS service on this target."), "3").0, "Your XCP-ng hosts couldn't reach that address");
+        assert_eq!(explain(&err("SR_BACKEND_FAILURE_73", "NFS mount error [opterr=mount failed with return code 32] mount.nfs: access denied by server while mounting nas:/x"), "3").0, "The NFS server refused your XCP-ng hosts");
         assert_eq!(explain(&err("SR_BACKEND_FAILURE_73", "mount.nfs: mounting nas:/nope failed, reason given by server: No such file or directory"), "3").0, "The folder wasn't found");
         assert_eq!(explain(&err("SR_BACKEND_FAILURE_73", "mount.nfs: requested NFS version or transport protocol is not supported"), "4.1").0, "The share doesn't speak NFS version 4.1");
     }

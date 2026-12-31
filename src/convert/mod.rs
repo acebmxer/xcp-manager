@@ -4,7 +4,7 @@
 //! `files` reads a file as `SourceVm`s: their CPUs, memory, boot mode, disks and network cards,
 //! and why one can't be brought over. `run` makes each one on the pool, copies its disks into it
 //! through this computer, and starts it. `prep` holds what's run in a VM before it's exported, so
-//! it starts on XenServer.
+//! it starts on XCP-ng.
 
 pub mod demo;
 pub mod disk;
@@ -19,7 +19,7 @@ use std::path::PathBuf;
 pub const FROM: &str = "Disk files";
 pub const FILES_KEY: &str = "files:disk files";
 
-/// VMs marked as prepared (their system made ready for XenServer), one a line: where it's
+/// VMs marked as prepared (their system made ready for XCP-ng), one a line: where it's
 /// from, the VM's id, when (seconds since 1970).
 pub fn parse_prepared(text: &str) -> Vec<(String, String, i64)> {
     text.lines()

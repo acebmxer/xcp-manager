@@ -2,7 +2,7 @@
 name = "xcp-manager"
 version = "0.1.0"
 edition = "2021"
-description = "A simple desktop console for XenServer / XCP-ng pools and their VMs' screens (Linux, Windows, macOS)"
+description = "A simple desktop console for XCP-ng pools and their VMs' screens (Linux, Windows, macOS)"
 license = "MIT"
 readme = "README.md"
 keywords = ["xen", "xcp-ng", "virtualization", "egui", "desktop"]

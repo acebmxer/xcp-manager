@@ -1,6 +1,6 @@
 //! The servers' certificates, pinned as first seen (as ssh does with a server's key).
 //!
-//! XenServer and XCP-ng make certificates of their own, which no authority signs,
+//! XCP-ng makes certificates of their own, which no authority signs,
 //! so they can't be checked as a browser checks a web site's. Instead, the first certificate an
 //! address shows is kept (its SHA-256, in certificates.txt in the settings folder), and from then
 //! on that address must show the same one: a different certificate stops the connection before
