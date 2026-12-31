@@ -1501,7 +1501,7 @@ fn whole_disks(ui: &mut Ui, pal: &Pal, v: &VmInfo, at: &Around, out: &mut Vec<In
                     }
                 }
                 let text = if *looked { "Look for its disks again…" } else { "Look for its disks…" };
-                if link_row(ui, pal, text).on_hover_text("Logs in to the server over SSH with the pool's own login, and looks. Nothing on its disks changes").clicked() {
+                if link_row(ui, pal, text).on_hover_text("Logs in to the server over SSH with the pool's own login (switching SSH on for it, and off again, if it's off), and looks. Nothing on its disks changes").clicked() {
                     out.push(Intent::AskWholeDisk(at.sid, v.rref.clone(), host.clone(), None));
                     close_popover(ui);
                 }

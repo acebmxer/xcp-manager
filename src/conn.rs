@@ -548,6 +548,15 @@ pub trait Connection: Send + Sync {
     fn delete_network(&self, net: &str) -> Result<(), ApiError>;
     /// Changes a network as Edit Network says (see model.rs's NetworkEdit).
     fn edit_network(&self, e: &NetworkEdit) -> Result<(), ApiError>;
+    /// Whether server `host`'s SSH is on (host.get_ssh_enabled). None when the app can't switch it
+    /// through the API: a version without that, or a login that isn't root.
+    fn ssh_enabled(&self, host: &str) -> Option<bool>;
+    /// Its SSH timeout, in seconds (0: none): the time after which the server switches SSH off
+    /// again by itself.
+    fn ssh_timeout(&self, host: &str) -> Result<i64, ApiError>;
+    /// Switches its SSH on (after setting the timeout to `timeout` seconds) or off (then puts the
+    /// timeout back to `timeout`). See sshswitch.rs.
+    fn ssh_set(&self, host: &str, on: bool, timeout: i64) -> Result<(), ApiError>;
     /// Runs the command that looks at the disks of server `host` (see wholedisk.rs) on it, over
     /// SSH, with the pool's own login; its report is marked with `token` (`find_disks` reads it).
     /// Or why it can't be done so: it's then for the user to run, on the server's console.
@@ -1254,6 +1263,11 @@ impl RealConnection {
         let password = self.password.lock().unwrap().clone();
         said("ssh", &[json!(format!("root@{}", address)), json!(what)]);
         crate::ssh::run_for(&address, "root", &password, command, SSH_KNOWN, &|| false, limit).map_err(ApiError::other)
+    }
+
+    /// Whether the app uses SSH as this login: it does as root only.
+    fn ssh_switchable(&self) -> bool {
+        self.user == "root"
     }
 
     /// Gives a VM a server's whole disk (its VDI): a drive on it, plugged in now if the VM runs.
@@ -2893,6 +2907,7 @@ impl Connection for RealConnection {
                 pending_guidance: list(&r, "pending_guidances").into_iter().chain(list(&r, "pending_guidances_recommended")).collect(),
                 last_update: parse_xen_time(&s(&r, "last_software_update")),
                 nics: vec![], // filled in from the PIFs below
+                ssh: self.ssh_switchable().then(|| r.get("ssh_enabled").and_then(Value::as_bool)).flatten(),
                 power_on_mode: s(&r, "power_on_mode"),
                 maintenance: s(&other, MAINT).eq_ignore_ascii_case("true"),
                 maint_moved: uuids(MAINT_MOVED),
@@ -3430,6 +3445,31 @@ impl Connection for RealConnection {
                 }
             }
         }
+    }
+
+    fn ssh_enabled(&self, host: &str) -> Option<bool> {
+        if !self.ssh_switchable() {
+            return None;
+        }
+        self.call("host.get_ssh_enabled", vec![json!(host)], 30_000).ok().and_then(|v| v.as_bool())
+    }
+
+    fn ssh_timeout(&self, host: &str) -> Result<i64, ApiError> {
+        let t = self.call("host.get_ssh_enabled_timeout", vec![json!(host)], 30_000)?;
+        // (a number, or text holding one)
+        t.as_i64().or_else(|| t.as_str().and_then(|x| x.trim().parse().ok())).ok_or_else(|| ApiError::other("Its SSH timeout isn't a number."))
+    }
+
+    fn ssh_set(&self, host: &str, on: bool, timeout: i64) -> Result<(), ApiError> {
+        let t = 60_000;
+        if on {
+            self.call("host.set_ssh_enabled_timeout", vec![json!(host), json!(timeout)], t)?;
+            self.call("host.enable_ssh", vec![json!(host)], t)?;
+        } else {
+            self.call("host.disable_ssh", vec![json!(host)], t)?;
+            self.call("host.set_ssh_enabled_timeout", vec![json!(host), json!(timeout)], t)?;
+        }
+        Ok(())
     }
 
     fn look_at_disks(&self, host: &str, token: &str, stop: &dyn Fn() -> bool) -> Result<(), String> {
@@ -5658,6 +5698,30 @@ const DEMO_NEW_VERSION: &str = "9.0.0";
 /// Their pretend license agreement.
 const DEMO_EUA: &str = "END USER LICENSE AGREEMENT (demo)\n\nThis is the demo server's stand-in for the license agreement that comes with a new version's installation files. A real pool shows the agreement from the files you point it to, and it must be accepted before the upgrade starts.\n\n1. Nothing here binds anyone: it only shows where the real text goes.\n\n2. The real agreement is usually several pages long, so it's shown in a box that scrolls.\n\n3. Accepting it here is what the installer's own question (Accept EULA) would otherwise ask on each server's console.";
 
+impl DemoConnection {
+    /// Whether SSH can't be used on a server now: made to fail (tests), off, or something the app
+    /// can't switch.
+    fn ssh_down(&self, host: &str) -> bool {
+        self.fail_ssh.lock().unwrap().iter().any(|h| h == host) || self.data.lock().unwrap().host(host).map_or(true, |h| h.ssh != Some(true))
+    }
+    /// How a server's SSH stands (tests): Some(on), or None when it can't be switched.
+    #[cfg(test)]
+    pub fn set_demo_ssh(&self, host: &str, ssh: Option<bool>) {
+        if let Some(h) = self.data.lock().unwrap().hosts.iter_mut().find(|h| h.rref == host) {
+            h.ssh = ssh;
+        }
+    }
+    #[cfg(test)]
+    pub fn ssh_log(&self) -> Vec<String> {
+        self.ssh_log.lock().unwrap().clone()
+    }
+    /// Makes a server refuse to have its SSH switched "on" or "off" (tests).
+    #[cfg(test)]
+    pub fn ssh_refuse(&self, host: &str, word: &str) {
+        self.ssh_refuse.lock().unwrap().push((host.into(), word.into()));
+    }
+}
+
 pub struct DemoConnection {
     data: Mutex<PoolData>,
     /// Its pretend Helper VM.
@@ -5689,6 +5753,10 @@ pub struct DemoConnection {
     /// code), and VMs that can't be shut down cleanly (demo and tests).
     pub stuck_extra: Mutex<Vec<(String, String)>>,
     pub no_clean: Mutex<Vec<String>>,
+    /// What was done to the servers' SSH, in order ("host-b on 360": switched on, with that timeout).
+    pub ssh_log: Mutex<Vec<String>>,
+    /// Servers whose SSH refuses to be switched, "on" or "off" (tests).
+    pub ssh_refuse: Mutex<Vec<(String, String)>>,
     /// Servers that had their updates installed through SSH, beta ones included.
     pub beta_installed: Mutex<Vec<String>>,
 }
@@ -5920,6 +5988,12 @@ impl DemoConnection {
             suspend_sr: None,
             crash_dump_sr: None,
             updates_applied: String::new(),
+            // (SVM_DEMO_NO_SSH: SSH is off. "switch": the app can switch it; any other: it can't, as on a version without that)
+            ssh: match std::env::var("SVM_DEMO_NO_SSH").ok().as_deref() {
+                None => Some(true),
+                Some("switch") => Some(false),
+                Some(_) => None,
+            },
             pending_guidance: vec![],
             last_update: None,
             nics: vec![
@@ -6239,7 +6313,7 @@ impl DemoConnection {
         let advice = if helped { demo_advice(&d, 0, "") } else { String::new() };
         let version = if std::env::var("SVM_DEMO_HELPER_OLD").is_ok() { "2.2.0".to_string() } else { crate::helper::LATEST.to_string() };
         let helper = DemoHelper { vm: helped, version, settings: helper_settings, advice, test: None, notes: String::new(), checking: None };
-        DemoConnection { data: Mutex::new(d), helper: Mutex::new(helper), updates: Mutex::new(found), alerts: Mutex::new(alerts), upgrade_ready: Mutex::new(vec![]), late: Mutex::new(vec![]), installed: Mutex::new(vec![]), fail_install: Mutex::new(vec![]), fail_eject: Mutex::new(vec![]), fail_ssh: Mutex::new(vec![]), lose_ssh: Mutex::new(vec![]), ha_on: Mutex::new(std::env::var("SVM_DEMO_HA").is_ok()), ha_log: Mutex::new(vec![]), fail_ha_enable: Mutex::new(false), stuck_extra: Mutex::new(vec![]), no_clean: Mutex::new(vec![]), beta_installed: Mutex::new(vec![]) }
+        DemoConnection { data: Mutex::new(d), helper: Mutex::new(helper), updates: Mutex::new(found), alerts: Mutex::new(alerts), upgrade_ready: Mutex::new(vec![]), late: Mutex::new(vec![]), installed: Mutex::new(vec![]), fail_install: Mutex::new(vec![]), fail_eject: Mutex::new(vec![]), fail_ssh: Mutex::new(vec![]), lose_ssh: Mutex::new(vec![]), ha_on: Mutex::new(std::env::var("SVM_DEMO_HA").is_ok()), ha_log: Mutex::new(vec![]), fail_ha_enable: Mutex::new(false), stuck_extra: Mutex::new(vec![]), no_clean: Mutex::new(vec![]), beta_installed: Mutex::new(vec![]), ssh_log: Mutex::new(vec![]), ssh_refuse: Mutex::new(vec![]) }
     }
 
     /// New VM from one of the user's templates: the calls a real server gets, with made-up answers.
@@ -6787,7 +6861,7 @@ fn demo_records(d: &PoolData, kind: &str, rref: &str) -> Option<Vec<(String, Val
                 "ssl_legacy": false, "guest_VCPUs_params": {}, "display": "enabled", "virtual_hardware_platform_versions": ["0", "1", "2"], "control_domain": h.control_domain,
                 "updates_requiring_reboot": [], "features": [], "iscsi_iqn": format!("iqn.2026-11.com.example:{}", &h.uuid[..8.min(h.uuid.len())]), "multipathing": false, "uefi_certificates": "",
                 "certificates": [], "editions": ["xcp-ng"], "pending_guidances": h.pending_guidance, "tls_verification_enabled": true, "last_software_update": xt(h.last_update),
-                "https_only": false, "latest_synced_updates_applied": or(&h.updates_applied, "unknown"), "numa_affinity_policy": "default_policy", "ssh_enabled": true, "ssh_enabled_timeout": "0", "console_idle_timeout": "0",
+                "https_only": false, "latest_synced_updates_applied": or(&h.updates_applied, "unknown"), "numa_affinity_policy": "default_policy", "ssh_enabled": h.ssh.unwrap_or(true), "ssh_enabled_timeout": "0", "console_idle_timeout": "0",
             });
             let metrics = json!({ "uuid": format!("{}-metrics", h.uuid), "memory_total": h.mem_total.to_string(), "memory_free": h.mem_free.to_string(), "live": h.live, "last_updated": xt(Some(now - 5)), "other_config": {} });
             Some(vec![("Server".into(), host), ("Server metrics".into(), metrics)])
@@ -7068,7 +7142,25 @@ impl Connection for DemoConnection {
         }
         Ok(())
     }
-    /// (SVM_DEMO_NO_SSH: as with a server that has SSH turned off)
+    fn ssh_enabled(&self, host: &str) -> Option<bool> {
+        self.data.lock().unwrap().host(host).and_then(|h| h.ssh)
+    }
+    fn ssh_timeout(&self, _host: &str) -> Result<i64, ApiError> {
+        Ok(0)
+    }
+    fn ssh_set(&self, host: &str, on: bool, timeout: i64) -> Result<(), ApiError> {
+        let word = if on { "on" } else { "off" };
+        if self.ssh_refuse.lock().unwrap().iter().any(|(h, w)| h == host && w == word) {
+            return Err(ApiError { code: "RBAC_PERMISSION_DENIED".into(), details: vec![format!("host.{}_ssh", if on { "enable" } else { "disable" })] });
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        if let Some(h) = self.data.lock().unwrap().hosts.iter_mut().find(|h| h.rref == host) {
+            h.ssh = Some(on);
+        }
+        self.ssh_log.lock().unwrap().push(format!("{} {} {}", host, word, timeout));
+        Ok(())
+    }
+    /// (SVM_DEMO_NO_SSH: as with a server that has SSH turned off, "switch" or not)
     fn look_at_disks(&self, host: &str, token: &str, stop: &dyn Fn() -> bool) -> Result<(), String> {
         for _ in 0..10 {
             if stop() {
@@ -7076,7 +7168,7 @@ impl Connection for DemoConnection {
             }
             std::thread::sleep(Duration::from_millis(150));
         }
-        if std::env::var_os("SVM_DEMO_NO_SSH").is_some() {
+        if self.ssh_down(host) {
             return Err("SSH is turned off on it.".into());
         }
         let dom0 = self.data.lock().unwrap().host(host).map(|h| h.control_domain.clone()).unwrap_or_default();
@@ -7872,7 +7964,7 @@ impl Connection for DemoConnection {
     fn beta_packages(&self, host: &str) -> Result<Vec<PackageUpdate>, ApiError> {
         said("ssh", &[json!(format!("root@{}", host)), json!("reading the beta updates")]);
         std::thread::sleep(Duration::from_millis(500));
-        if self.fail_ssh.lock().unwrap().iter().any(|h| h == host) {
+        if self.ssh_down(host) {
             return Err(ApiError::other("SSH is turned off on it."));
         }
         if self.installed.lock().unwrap().iter().any(|h| h == host) {
@@ -7884,7 +7976,7 @@ impl Connection for DemoConnection {
 
     fn check_beta_access(&self, host: &str) -> Result<(), String> {
         said("ssh", &[json!(format!("root@{}", host)), json!("checking it can log in as root")]);
-        if self.fail_ssh.lock().unwrap().iter().any(|h| h == host) {
+        if self.ssh_down(host) {
             return Err("SSH is turned off on it.".into());
         }
         Ok(())
@@ -7893,6 +7985,9 @@ impl Connection for DemoConnection {
     fn install_host_beta(&self, host: &str) -> Result<String, ApiError> {
         said("ssh", &[json!(format!("root@{}", host)), json!("installing the updates, beta ones included")]);
         std::thread::sleep(Duration::from_millis(1500));
+        if self.ssh_down(host) {
+            return Err(ApiError::other("SSH is turned off on it."));
+        }
         if self.lose_ssh.lock().unwrap().iter().any(|h| h == host) {
             return Err(lost_install());
         }
@@ -8944,6 +9039,36 @@ mod tests {
             _ => Err(ApiError { code: "HANDLE_INVALID".into(), details: vec!["host".into(), "OpaqueRef:h".into()] }),
         }));
         assert!(c.restart_host_and_wait("OpaqueRef:h", Duration::ZERO, &|| true).unwrap_err().message().contains("isn't in the pool"));
+    }
+
+    #[test]
+    fn ssh_is_switched_through_the_api_in_the_order_that_ends_with_the_old_timeout() {
+        let c = RealConnection::new("127.0.0.1", "root", "x");
+        let calls: Arc<Mutex<Vec<String>>> = Default::default();
+        let k = calls.clone();
+        *c.fake.lock().unwrap() = Some(Arc::new(move |method: &str, args: &[Value]| -> Result<Value, ApiError> {
+            k.lock().unwrap().push(if args.len() > 1 { format!("{} {}", method, args[1]) } else { method.to_string() });
+            Ok(match method {
+                "host.get_ssh_enabled" => json!(false),
+                "host.get_ssh_enabled_timeout" => json!("600"),
+                _ => Value::Null,
+            })
+        }));
+        assert_eq!(c.ssh_enabled("OpaqueRef:h"), Some(false));
+        assert_eq!(c.ssh_timeout("OpaqueRef:h").unwrap(), 600);
+        c.ssh_set("OpaqueRef:h", true, 900).unwrap();
+        c.ssh_set("OpaqueRef:h", false, 600).unwrap();
+        assert_eq!(calls.lock().unwrap()[2..], ["host.set_ssh_enabled_timeout 900", "host.enable_ssh", "host.disable_ssh", "host.set_ssh_enabled_timeout 600"]);
+        // (SSH is used as root only: for another login nothing is switched)
+        let other = RealConnection::new("127.0.0.1", "operator", "x");
+        assert_eq!(other.ssh_enabled("OpaqueRef:h"), None);
+    }
+
+    #[test]
+    fn a_version_without_the_ssh_calls_says_so_by_having_no_answer() {
+        let c = RealConnection::new("127.0.0.1", "root", "x");
+        *c.fake.lock().unwrap() = Some(Arc::new(|_: &str, _: &[Value]| Err(ApiError { code: "MESSAGE_METHOD_UNKNOWN".into(), details: vec!["host.get_ssh_enabled".into()] })));
+        assert_eq!(c.ssh_enabled("OpaqueRef:h"), None);
     }
 
     #[test]

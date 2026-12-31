@@ -8,13 +8,16 @@
 //! links are named after each disk's maker, model and serial number: a disk keeps its link (and
 //! the VM keeps its disk) when the server names it otherwise after a restart (sda, sdb…).
 //!
-//! The pool's API can't list a server's disks, nor make those links. So, once for each server
+//! The pool's API can't list a server's disks safely (XCP-ng's host plugins list them, but not
+//! what is on them: an unused RAID, ZFS or multipath member looks free), nor make those links. So, once for each server
 //! (and again when a disk is put in), a command does, on the server (see `look_command`): it
 //! looks at each disk, links the ones the server doesn't use itself, and leaves what it saw in the
 //! server's other_config (REPORT_KEY), where the app finds it. It writes nothing on any disk. The
-//! app runs it over SSH with the pool's own login (`Connection::look_at_disks`); where it can't
-//! (SSH turned off, a login that isn't root), the user logs in as root on the server's console,
-//! in this dialog, and a button types it there.
+//! app runs it over SSH with the pool's own login (`Connection::look_at_disks`). Where SSH is off,
+//! it's switched on through the pool's API for the look (once the user agreed) and off again
+//! (`sshswitch::with_ssh`). Where that can't be (a version without it, a login that isn't root,
+//! the user said no), the user logs in as root on the server's console, in this dialog, and a
+//! button types it there.
 
 use crate::app::{dialog_button, dialog_buttons, dialog_window, flat_button, Look};
 use crate::conn::Connection;
@@ -279,6 +282,8 @@ pub struct WholeDialog {
     /// The command is for the user to run, on the server's console: why the app couldn't itself
     /// ("" when they asked for the console). None while it's looking.
     pub by_hand: Arc<Mutex<Option<String>>>,
+    /// SSH was switched on for the look and couldn't be switched off again: what to tell.
+    pub ssh_left: Arc<Mutex<Option<String>>>,
     stage: Stage,
     /// Why the look failed, when it did.
     failed: Option<String>,
@@ -323,7 +328,7 @@ impl Drop for WholeDialog {
 impl WholeDialog {
     /// Giving a disk of server `host` to `vm`: `picked` (its VDI).
     pub fn give(sid: u32, vm: String, host: String, picked: String) -> WholeDialog {
-        WholeDialog { sid, vm, host, token: new_token(), stop: Default::default(), by_hand: Default::default(), stage: Stage::Choose, failed: None, picked, console: None, typed: false }
+        WholeDialog { sid, vm, host, token: new_token(), stop: Default::default(), by_hand: Default::default(), ssh_left: Default::default(), stage: Stage::Choose, failed: None, picked, console: None, typed: false }
     }
 
     /// Finding the disks of server `host` first.
@@ -351,6 +356,9 @@ impl WholeDialog {
         dialog_window(ctx, "Give a Whole Disk").show(ctx, |ui| {
             ui.set_width(if by_hand.is_some() { 620.0 } else { 460.0 });
             ui.spacing_mut().item_spacing.y = 6.0;
+            if let Some(left) = self.ssh_left.lock().unwrap().clone() {
+                alert(ui, pal, true, "SSH wasn't switched off again", &left, None);
+            }
             match (self.stage, &by_hand) {
                 (Stage::Look, None) => self.looking_ui(ui, pal, v, &mut act),
                 (Stage::Look, Some(why)) => self.by_hand_ui(ui, pal, v, why, &mut act),
@@ -366,7 +374,7 @@ impl WholeDialog {
             ui.add(crate::shown::Spinner::new().size(15.0).color(pal.ink_soft));
             ui.label(egui::RichText::new(format!("Finding the disks in {}…", v.host_name)).size(15.0).strong());
         });
-        soft(ui, pal, "Over SSH, with this pool's login. Nothing on the disks changes.");
+        soft(ui, pal, "Over SSH, with this pool's login (switched on for the look if it's off, and off again). Nothing on the disks changes.");
         if ui.link(egui::RichText::new("Use its console instead  ›").size(12.5).color(pal.link)).clicked() {
             self.by_hand.lock().unwrap().get_or_insert_with(String::new);
         }

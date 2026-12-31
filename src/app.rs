@@ -570,30 +570,34 @@ impl Tab {
     }
 }
 
-/// What each server (reference, whether it's on) of an XCP-ng pool has waiting, all asked at once
-/// (so the slowest decides); the beta ones too, over SSH, when `beta`. Nothing is installed.
-fn read_xcp_hosts(conn: &dyn Connection, hosts: &[(String, bool)], beta: bool) -> Vec<HostPackages> {
+/// What each server (reference, name, whether it's on) of an XCP-ng pool has waiting, all asked at
+/// once (so the slowest decides); the beta ones too, over SSH (switched on for it where it's off),
+/// when `beta`. Nothing is installed.
+fn read_xcp_hosts(conn: &dyn Connection, hosts: &[(String, String, bool)], beta: bool) -> Vec<HostPackages> {
     std::thread::scope(|sc| {
         let jobs: Vec<_> = hosts
             .iter()
-            .map(|(r, up)| {
-                sc.spawn(move || HostPackages {
-                    host: r.clone(),
-                    result: if *up {
+            .map(|(r, name, up)| {
+                sc.spawn(move || {
+                    let mut warn = None;
+                    let result = if *up {
                         conn.host_packages(r).map_err(|e| crate::conn::packages_error(&e)).and_then(|normal| {
                             if !beta {
                                 return Ok(normal);
                             }
                             // (the beta ones are only seen over SSH)
-                            conn.beta_packages(r).map(|b| crate::beta::merge(normal, b)).map_err(|e| format!("The beta updates couldn't be read: {}", e.message()))
+                            let (b, left) = crate::sshswitch::with_ssh(conn, r, name, Duration::from_secs(900), || conn.beta_packages(r));
+                            warn = left;
+                            b.map(|b| crate::beta::merge(normal, b)).map_err(|e| format!("The beta updates couldn't be read: {}", e.message()))
                         })
                     } else {
                         Err("It's off.".into())
-                    },
+                    };
+                    HostPackages { host: r.clone(), result, warn }
                 })
             })
             .collect();
-        jobs.into_iter().zip(hosts).map(|(j, (r, _))| j.join().unwrap_or_else(|_| HostPackages { host: r.clone(), result: Err("Reading it failed.".into()) })).collect()
+        jobs.into_iter().zip(hosts).map(|(j, (r, _, _))| j.join().unwrap_or_else(|_| HostPackages { host: r.clone(), result: Err("Reading it failed.".into()), warn: None })).collect()
     })
 }
 
@@ -622,6 +626,9 @@ enum Dialog {
     AlertRules(Box<RulesDialog>),
     AddServer { server: String, user: String, password: String, error: String, remember: bool },
     Confirm { action: usize, sid: u32, vm: String, title: String, text: String },
+    /// Before looking for a server's disks while its SSH is off: whether the app may switch it on
+    /// for the look (and off again). (pool, VM, server, the server's name)
+    SshAsk { sid: u32, vm: String, host: String, name: String },
     Message { title: String, text: String },
     /// Eject all the ISOs: the VMs (server, VM, name) and what to say first.
     ConfirmEjectIsos { vms: Vec<(u32, String, String)>, text: String },
@@ -1323,6 +1330,8 @@ impl App {
                 }
                 "sr-detached" => std::env::set_var("SVM_DEMO_DETACHED", "sr-iso"),
                 "whole-disk-look" => std::env::set_var("SVM_DEMO_NO_SSH", "1"),
+                // SSH off, and the app may switch it: asked first
+                "whole-disk-ask" => std::env::set_var("SVM_DEMO_NO_SSH", "switch"),
                 "vm-whole-disk" | "whole-disk-add" | "whole-disk-give" | "whole-disk-delete" => std::env::set_var("SVM_DEMO_WHOLE_DISKS", "1"),
                 // the NFS storage not answering (a rescan waiting for it for eleven minutes); with
                 // its VMs off for Reconnect to go ahead, and held by the coordinator for -held
@@ -1528,14 +1537,35 @@ impl App {
     /// Opens the dialog that finds a server's disks, to give one to a VM: in the background the app
     /// looks at them itself (over SSH) or, when it can't, waits for what the command typed on the
     /// server's console reports.
-    fn look_for_disks(&mut self, sid: u32, vm: String, host: String, ctx: &egui::Context) {
+    ///
+    /// With SSH off on the server, the user is asked first whether it may be switched on for the
+    /// look and off again; no sends them to its console.
+    fn ask_look_for_disks(&mut self, sid: u32, vm: String, host: String, ctx: &egui::Context) {
+        let off = self.server(sid).and_then(|s| s.data.as_ref()).and_then(|d| d.host(&host)).filter(|h| h.ssh == Some(false) && !crate::conn::view_only()).map(|h| h.name.clone());
+        match off {
+            Some(name) => self.dialog = Dialog::SshAsk { sid, vm, host, name },
+            None => self.look_for_disks(sid, vm, host, false, ctx),
+        }
+    }
+
+    /// Looks, `switch`ing SSH on for it where it's off.
+    fn look_for_disks(&mut self, sid: u32, vm: String, host: String, switch: bool, ctx: &egui::Context) {
         let Some(s) = self.server(sid) else { return };
+        let name = s.data.as_ref().and_then(|d| d.host(&host)).map(|h| h.name.clone()).unwrap_or_default();
         let dl = WholeDialog::look(sid, vm, host.clone());
-        let (conn, tx, ctx, token, stop, by_hand) = (s.conn.clone(), self.tx.clone(), ctx.clone(), dl.token.clone(), dl.stop.clone(), dl.by_hand.clone());
+        let (conn, tx, ctx, token, stop, by_hand, ssh_left) = (s.conn.clone(), self.tx.clone(), ctx.clone(), dl.token.clone(), dl.stop.clone(), dl.by_hand.clone(), dl.ssh_left.clone());
         std::thread::spawn(move || {
             // (given up on once the dialog's closed, or its console asked for)
             let quit = || stop.load(std::sync::atomic::Ordering::Relaxed) || by_hand.lock().unwrap().is_some();
-            if let Err(why) = conn.look_at_disks(&host, &token, &quit) {
+            let look = || conn.look_at_disks(&host, &token, &quit);
+            let looked = if switch {
+                let (r, left) = crate::sshswitch::with_ssh(conn.as_ref(), &host, &name, Duration::from_secs(600), look);
+                *ssh_left.lock().unwrap() = left;
+                r
+            } else {
+                look()
+            };
+            if let Err(why) = looked {
                 by_hand.lock().unwrap().get_or_insert(why);
                 ctx.request_repaint();
             }
@@ -5494,7 +5524,7 @@ impl App {
                 Intent::ShowLog(index) => self.dialog = Dialog::LogDetail { index, copied: None },
                 Intent::EditVm(sid, vm, change) => self.edit_vm(sid, vm, change, ctx),
                 Intent::AskWholeDisk(sid, vm, host, Some(vdi)) => self.dialog = Dialog::WholeDisk(Box::new(WholeDialog::give(sid, vm, host, vdi))),
-                Intent::AskWholeDisk(sid, vm, host, None) => self.look_for_disks(sid, vm, host, ctx),
+                Intent::AskWholeDisk(sid, vm, host, None) => self.ask_look_for_disks(sid, vm, host, ctx),
                 Intent::AskEditVm(sid, vm, change, title, text) => self.dialog = Dialog::ConfirmEditVm { sid, vm, change, title, text },
                 i @ (Intent::AskToolstack(..) | Intent::AskRenewCert(..) | Intent::BackupHost(..) | Intent::StatusReport(..) | Intent::ChangePassword(..)) => self.open_tool(i),
                 Intent::NewVmFromSnapshot(sid, snap) => {
@@ -9647,6 +9677,7 @@ impl App {
         let mut upload: Option<(u32, String, Option<(Source, String)>)> = None;
         let (keychain, saved) = (self.keychain, self.saved.clone());
         let mut confirm: Option<(usize, u32, String)> = None;
+        let mut ssh_look: Option<(u32, String, String, bool)> = None;
         let hosts = self.known_hosts.clone();
         let red = self.pal.red;
         let pal = self.pal;
@@ -9951,6 +9982,23 @@ impl App {
                         }
                         if dialog_button(ui, &pal, "check", "Yes", Look::Primary, true) {
                             confirm = Some((*action, *sid, vm.clone()));
+                        }
+                    });
+                });
+            }
+            Dialog::SshAsk { sid, vm, host, name } => {
+                dialog_window(ctx, "Switch SSH on?").show(ctx, |ui| {
+                    ui.set_max_width(440.0);
+                    ui.label(format!("SSH is turned off on {}. Finding its disks needs it: the app can switch it on just for that, and off again when it has looked. Nothing on the disks changes.", name));
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new("If you'd rather not, its console is used instead: you log in as root there and the app types the command.").size(12.5).color(pal.ink_soft));
+                    ui.add_space(12.0);
+                    dialog_buttons(ui, |ui| {
+                        if dialog_button(ui, &pal, "close", "Use its console", Look::Plain, true) {
+                            ssh_look = Some((*sid, vm.clone(), host.clone(), false));
+                        }
+                        if dialog_button(ui, &pal, "check", "Switch SSH on", Look::Primary, true) {
+                            ssh_look = Some((*sid, vm.clone(), host.clone(), true));
                         }
                     });
                 });
@@ -10991,7 +11039,7 @@ impl App {
             WholeAction::Look => {
                 if let Dialog::WholeDisk(d) = &self.dialog {
                     let (sid, vm, host) = (d.sid, d.vm.clone(), d.host.clone());
-                    self.look_for_disks(sid, vm, host, ctx);
+                    self.ask_look_for_disks(sid, vm, host, ctx);
                 }
             }
             WholeAction::Give(vdi, name) => {
@@ -11397,6 +11445,10 @@ impl App {
             self.dialog = Dialog::None;
             self.run_action(a, sid, vm);
         }
+        if let Some((sid, vm, host, switch)) = ssh_look {
+            self.dialog = Dialog::None;
+            self.look_for_disks(sid, vm, host, switch, ctx);
+        }
     }
 
     fn shortcuts(&self, ctx: &egui::Context, sel: &Node) -> Vec<Intent> {
@@ -11619,7 +11671,7 @@ impl eframe::App for App {
                 // Database's Add disk open on demo-host-01's whole disks; finding them on its console;
                 // giving one
                 "whole-disk-add" => ctx.data_mut(|d| d.insert_temp(egui::Id::new(overview::SHOT_WHOLE_ADD), true)),
-                "whole-disk-look" => out.extend(sel.sid.map(|sid| Intent::AskWholeDisk(sid, "vm-web".into(), "host-a".into(), None))),
+                "whole-disk-look" | "whole-disk-ask" => out.extend(sel.sid.map(|sid| Intent::AskWholeDisk(sid, "vm-web".into(), "host-a".into(), None))),
                 "whole-disk-give" => out.extend(sel.sid.map(|sid| Intent::AskWholeDisk(sid, "vm-web".into(), "host-a".into(), Some("sr-whole-host-a-1".into())))),
                 "whole-disk-delete" => out.extend(sel.sid.map(|sid| Intent::AskDeleteVm(sid, "vm-db".into()))),
                 "vm-usb-add" => ctx.data_mut(|d| d.insert_temp(egui::Id::new(overview::SHOT_USB_ADD), true)),
@@ -11752,7 +11804,7 @@ impl eframe::App for App {
                         self.dialog = Dialog::PoolUpdate(Box::new(PoolUpdateDialog::new(sid, None)));
                         // (what the servers have waiting, as the Updates window would have read it)
                         if let Some((conn, hosts)) = self.server(sid).map(|s| (s.conn.clone(), s.data.iter().flat_map(|d| d.hosts.iter().map(|h| h.rref.clone())).collect::<Vec<_>>())) {
-                            let found = hosts.into_iter().map(|h| HostPackages { result: conn.host_packages(&h).map_err(|e| e.message()), host: h }).collect();
+                            let found = hosts.into_iter().map(|h| HostPackages { result: conn.host_packages(&h).map_err(|e| e.message()), host: h, warn: None }).collect();
                             self.xcp_updates.insert(sid, (Instant::now(), found));
                         }
                         self.ask_xcp_update(sid, XcpAsk::Schedule { at: unix_now() + 16 * 3600, awake: true, eject: true });

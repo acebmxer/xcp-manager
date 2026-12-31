@@ -619,6 +619,9 @@ pub struct HostInfo {
     pub last_update: Option<i64>,
     /// Its network cards: the physical ones and bonds (a bond's members and VLANs are in those).
     pub nics: Vec<HostNic>,
+    /// Whether its SSH is on (ssh_enabled). None when the app can't switch it through the API: a
+    /// version without that, or a login that isn't root (SSH is only used as root).
+    pub ssh: Option<bool>,
     /// How the pool turns it on when it's off (host.power_on_mode): "wake-on-lan", "iLO",
     /// "DRAC"…; empty when it can't.
     pub power_on_mode: String,
@@ -1293,6 +1296,8 @@ impl PackageUpdate {
 pub struct HostPackages {
     pub host: String,
     pub result: Result<Vec<PackageUpdate>, String>,
+    /// Said plainly when its SSH, switched on to read the beta updates, couldn't be switched off.
+    pub warn: Option<String>,
 }
 
 /// The updater plugin's `check_update` answer: a JSON list of {"name", "version", "release",
@@ -1634,9 +1639,9 @@ impl PoolData {
         hosts
     }
 
-    /// Their references and whether each is on, in that order.
-    pub fn hosts_on(&self) -> Vec<(String, bool)> {
-        self.hosts_master_first().iter().map(|h| (h.rref.clone(), h.is_up())).collect()
+    /// Their references, names and whether each is on, in that order.
+    pub fn hosts_on(&self) -> Vec<(String, String, bool)> {
+        self.hosts_master_first().iter().map(|h| (h.rref.clone(), h.name.clone(), h.is_up())).collect()
     }
 
     /// How far this computer's clock is ahead of the pool's (seconds), when the pool's is known:

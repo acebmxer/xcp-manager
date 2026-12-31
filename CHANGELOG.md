@@ -55,7 +55,7 @@ All notable changes to xcp-manager are listed here. The format follows
   through SSH as root with yum (those two repositories turned on for that one command, the
   server's own files untouched) in place of the updater plugin; maintenance mode, the coordinator
   first, the restart, the VMs coming back and stopping at the first failure are the same. SSH
-  that is off, a wrong password or a login that isn't root is said before any server goes into
+  that is off and can't be switched on, a wrong password or a login that isn't root is said before any server goes into
   maintenance mode. A connection that drops during the install is not taken for a finished one:
   nothing is restarted or put back, and it says what's left to do. It needs ssh on this computer
   (on Windows, the OpenSSH Client feature) and is off while View only is on.
@@ -118,6 +118,17 @@ All notable changes to xcp-manager are listed here. The format follows
 
 ### Changed
 
+- Whole disks and beta updates work on a server with SSH turned off, as XCP-ng 9 has it by
+  default: the app switches SSH on through the pool's own API (host.enable_ssh) just for the look
+  or the update, and off again after, however it ends. Finding a server's disks asks once first,
+  and No uses the server's console as before; beta updates are covered by the warning accepted
+  when ticking Include beta updates (the confirmations say so). SSH that was on stays on. While
+  it's on the server's own SSH timeout is set a little past the job, so a server the app lost
+  switches it off itself, and the old timeout is put back. If it can't be switched off the app
+  says so with the server's name. A version without these calls, or a login that isn't root,
+  gets the console way and the message it got before. Nothing is switched on while View only is
+  on. The pool's API still can't say what is on a disk (XCP-ng's plugins list disks without their
+  signatures), so the checks that keep a server's own disks from being offered are unchanged.
 - The Linux command of Make Template installs XCP-ng's guest agent as XCP-ng's docs and the
   author's other tools do, in place of downloading XenServer's from xenserver.com: from the
   guest tools ISO in the VM's DVD drive (its installer, else the archive on it), else from the

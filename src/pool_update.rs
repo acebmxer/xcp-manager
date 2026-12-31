@@ -713,10 +713,20 @@ fn ha_restore(conn: &dyn Connection, r: &UpdateRun) -> Option<String> {
     stay_off(format!("turning it on failed: {}", last))
 }
 
+/// Runs what uses SSH on a server (the beta updates) with SSH switched on where it's off (see
+/// sshswitch.rs). When it can't be switched off again, that's said among what's left to do.
+fn over_ssh<T>(conn: &dyn Connection, r: &UpdateRun, host: &str, name: &str, limit: Duration, work: impl FnOnce() -> T) -> T {
+    let (out, left) = crate::sshswitch::with_ssh(conn, host, name, limit, work);
+    if let Some(said) = left {
+        r.leave(said);
+    }
+    out
+}
+
 /// What a server's Update will do, for the question before it starts: only the lines that apply.
 pub fn confirm_host(name: &str, updates: usize, beta: bool, ha: bool) -> Vec<String> {
     let mut l = vec![];
-    let with_beta = if beta { ", the beta ones included (over SSH, as root)" } else { "" };
+    let with_beta = if beta { ", the beta ones included (over SSH, as root; SSH is switched on for it where it's off, and off again)" } else { "" };
     l.push(match updates {
         0 => "It has no updates waiting: it only restarts.".to_string(),
         1 => format!("1 update is installed{}.", with_beta),
@@ -738,7 +748,7 @@ pub fn confirm_pool(plan: &XcpPoolPlan, ha: bool) -> Vec<String> {
     let n: usize = plan.hosts.iter().map(|h| h.updates).sum();
     let beta = plan.hosts.iter().any(|h| h.beta);
     if n > 0 {
-        l.push(format!("{} update{} installed in all{}.", n, if n == 1 { " is" } else { "s are" }, if beta { ", the beta ones included (over SSH, as root)" } else { "" }));
+        l.push(format!("{} update{} installed in all{}.", n, if n == 1 { " is" } else { "s are" }, if beta { ", the beta ones included (over SSH, as root; SSH is switched on for it where it's off, and off again)" } else { "" }));
     }
     if plan.eject && !plan.isos.is_empty() {
         l.push(format!("The ISOs mounted in {} running VM{} are ejected first, and aren't mounted again.", plan.isos.len(), if plan.isos.len() == 1 { "" } else { "s" }));
@@ -881,7 +891,7 @@ fn run_host_inner(conn: &dyn Connection, p: &HostPlan, r: &UpdateRun, restarting
     }
     // beta updates go through SSH as root: known to work before anything changes
     if p.beta {
-        if let Err(why) = conn.check_beta_access(&p.rref) {
+        if let Err(why) = over_ssh(conn, r, &p.rref, &p.name, Duration::from_secs(120), || conn.check_beta_access(&p.rref)) {
             return fail(i, format!("beta updates need SSH as root, and it doesn't work: {}", why));
         }
     }
@@ -995,7 +1005,8 @@ fn run_host_inner(conn: &dyn Connection, p: &HostPlan, r: &UpdateRun, restarting
     // (a server with nothing waiting but a restart owed only restarts)
     if p.updates > 0 {
         let i = r.begin(format!("{}: installing {} update{}", p.name, p.updates, if p.updates == 1 { "" } else { "s" }));
-        let installed = if p.beta { conn.install_host_beta(&p.rref) } else { conn.install_host_packages(&p.rref) };
+        // (SSH is off again before the server restarts)
+        let installed = if p.beta { over_ssh(conn, r, &p.rref, &p.name, Duration::from_secs(7200), || conn.install_host_beta(&p.rref)) } else { conn.install_host_packages(&p.rref) };
         match installed {
             Ok(said) => r.end(i, StepState::Done, said),
             // (the connection stopped: yum may still be installing, so nothing is touched now)
@@ -1138,7 +1149,7 @@ fn run_pool_inner(conn: &dyn Connection, plan: &XcpPoolPlan, r: &UpdateRun, rest
     }
     // beta updates go through SSH as root: known to work on every server before the first changes
     for h in plan.hosts.iter().filter(|h| h.beta) {
-        if let Err(why) = conn.check_beta_access(&h.rref) {
+        if let Err(why) = over_ssh(conn, r, &h.rref, &h.name, Duration::from_secs(120), || conn.check_beta_access(&h.rref)) {
             let why = format!("{}: beta updates need SSH as root, and it doesn't work: {}", h.name, why);
             r.end(i, StepState::Failed, why.clone());
             return Err(format!("nothing was changed: {}", why));
@@ -1753,7 +1764,7 @@ impl PoolUpdateDialog {
             ui.spacing_mut().item_spacing.y = 6.0;
             let view_only = crate::conn::view_only();
             let mut on = v.beta;
-            let tip = if view_only { "View only is on (Settings): beta updates are read over SSH, which it doesn't allow." } else { "Also offers the packages XCP-ng is still testing, from its testing and candidates repositories. They are read and installed on each server over SSH, as root." };
+            let tip = if view_only { "View only is on (Settings): beta updates are read over SSH, which it doesn't allow." } else { "Also offers the packages XCP-ng is still testing, from its testing and candidates repositories. They are read and installed on each server over SSH, as root (switched on for that where it's off)." };
             let was = on;
             ui.add_enabled_ui(!view_only, |ui| ui.checkbox(&mut on, "Include beta updates")).inner.on_hover_text(tip).on_disabled_hover_text(tip);
             if on != was {
@@ -1764,7 +1775,7 @@ impl PoolUpdateDialog {
                 }
             }
             if self.beta_warning && !v.beta {
-                alert(ui, pal, true, "Only for test systems and home labs", "Beta updates are not finished: never use them on a production system. They can break a server or the pool, and there is no easy way back to the released versions. They are installed through SSH, with the login's password, as root, on every server.", None);
+                alert(ui, pal, true, "Only for test systems and home labs", "Beta updates are not finished: never use them on a production system. They can break a server or the pool, and there is no easy way back to the released versions. They are installed through SSH, with the login's password, as root, on every server. Where SSH is turned off on a server, the app switches it on for that and off again afterwards.", None);
                 ui.horizontal(|ui| {
                     if dialog_button(ui, pal, "download", "I understand: include beta updates", Look::Danger, true) {
                         self.beta_warning = false;
@@ -1775,7 +1786,7 @@ impl PoolUpdateDialog {
                     }
                 });
             } else if v.beta {
-                ui.label(egui::RichText::new("Beta updates are included, for the list and for every Update below. Test systems and home labs only. They are read and installed over SSH as root, by yum with the testing and candidates repositories turned on for that one command.").size(12.5).color(pal.ink_soft));
+                ui.label(egui::RichText::new("Beta updates are included, for the list and for every Update below. Test systems and home labs only. They are read and installed over SSH as root, by yum with the testing and candidates repositories turned on for that one command. SSH is switched on for it where it's off, and off again after.").size(12.5).color(pal.ink_soft));
             }
         });
         ui.add_space(4.0);
@@ -1985,6 +1996,13 @@ fn xcp_lists(ui: &mut Ui, pal: &Pal, v: &PoolView, action: &mut PoolUpdateAction
                     if ok && resp.clicked() {
                         *action = PoolUpdateAction::UpdateHost(r.clone());
                     }
+                }
+                if let Some(left) = found.iter().find(|h| h.host == *r).and_then(|h| h.warn.as_ref()) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(left).size(12.5).color(pal.red));
+                    });
+                    ui.add_space(6.0);
                 }
                 match (up, got) {
                     (true, Some(Err(why))) => {
@@ -2743,6 +2761,44 @@ mod tests {
 
     /// SSH that doesn't work is said before the server goes into maintenance mode.
     #[test]
+    fn a_beta_update_switches_ssh_on_where_its_off_and_off_again() {
+        let conn = crate::conn::DemoConnection::new();
+        conn.set_demo_ssh("host-a", Some(false));
+        let plan = beta_plan(&conn, "host-a");
+        let r = UpdateRun::new(Arc::new(Trace::default()));
+        run_host(&conn, &plan, &r, &|_, _| {}).unwrap();
+        assert_eq!(*conn.beta_installed.lock().unwrap(), vec!["host-a".to_string()]);
+        // (once to check it, once to install: off in between, and off before it restarts)
+        let log = conn.ssh_log();
+        assert_eq!(log.iter().map(|l| l.split(' ').nth(1).unwrap()).collect::<Vec<_>>(), ["on", "off", "on", "off"], "{:?}", log);
+        assert_eq!(conn.ssh_enabled("host-a"), Some(false));
+        assert!(r.left().is_empty(), "{:?}", r.left());
+    }
+
+    #[test]
+    fn ssh_that_wont_switch_off_is_said_among_what_is_left() {
+        let conn = crate::conn::DemoConnection::new();
+        conn.set_demo_ssh("host-a", Some(false));
+        conn.ssh_refuse("host-a", "off");
+        let plan = beta_plan(&conn, "host-a");
+        let r = UpdateRun::new(Arc::new(Trace::default()));
+        run_host(&conn, &plan, &r, &|_, _| {}).unwrap();
+        assert!(r.left().iter().any(|l| l.starts_with("SSH is still switched on on demo-host-01")), "{:?}", r.left());
+    }
+
+    #[test]
+    fn ssh_that_cant_be_switched_leaves_todays_message() {
+        let conn = crate::conn::DemoConnection::new();
+        conn.set_demo_ssh("host-a", None);
+        conn.fail_ssh.lock().unwrap().push("host-a".into());
+        let plan = beta_plan(&conn, "host-a");
+        let r = UpdateRun::new(Arc::new(Trace::default()));
+        let why = run_host(&conn, &plan, &r, &|_, _| {}).unwrap_err();
+        assert!(why.contains("beta updates need SSH as root"), "{}", why);
+        assert!(conn.ssh_log().is_empty());
+    }
+
+    #[test]
     fn beta_without_working_ssh_stops_before_anything_changes() {
         let conn = crate::conn::DemoConnection::new();
         conn.fail_ssh.lock().unwrap().push("host-a".into());
@@ -2786,7 +2842,7 @@ mod tests {
     fn the_plan_follows_the_beta_tick() {
         let mut v = PoolView { xcp: true, hosts: vec![("host-a".into(), "tico".into(), true, false)], ..Default::default() };
         let pk = |beta: bool| PackageUpdate { name: "xapi-core".into(), beta, ..Default::default() };
-        v.xcp_found = Some(vec![HostPackages { host: "host-a".into(), result: Ok(vec![pk(true)]) }]);
+        v.xcp_found = Some(vec![HostPackages { host: "host-a".into(), result: Ok(vec![pk(true)]), warn: None }]);
         assert!(v.xcp_pool_plan(false).unwrap().hosts.iter().all(|h| !h.beta));
         v.beta = true;
         assert!(v.xcp_pool_plan(false).unwrap().hosts.iter().all(|h| h.beta));
@@ -2813,7 +2869,7 @@ mod tests {
     #[test]
     fn the_coordinator_is_updated_first() {
         let pk = |n: &str| PackageUpdate { name: n.into(), ..Default::default() };
-        let found = |m: usize, b: usize| vec![HostPackages { host: "host-a".into(), result: Ok((0..m).map(|i| pk(&format!("p{}", i))).collect()) }, HostPackages { host: "host-b".into(), result: Ok((0..b).map(|i| pk(&format!("q{}", i))).collect()) }];
+        let found = |m: usize, b: usize| vec![HostPackages { host: "host-a".into(), result: Ok((0..m).map(|i| pk(&format!("p{}", i))).collect()), warn: None }, HostPackages { host: "host-b".into(), result: Ok((0..b).map(|i| pk(&format!("q{}", i))).collect()), warn: None }];
         let view = |found: Vec<HostPackages>, master_restart: bool| {
             let mut v = PoolView { hosts: vec![("host-a".into(), "tico".into(), true, master_restart), ("host-b".into(), "pico".into(), true, false)], xcp_found: Some(found), ..PoolView::default() };
             v.xcp = true;
@@ -2952,7 +3008,7 @@ mod tests {
     #[test]
     fn the_pool_update_starts_only_when_every_server_is_known() {
         let pk = |n: &str| PackageUpdate { name: n.into(), ..Default::default() };
-        let found = |a: usize, b: usize| vec![HostPackages { host: "host-a".into(), result: Ok((0..a).map(|i| pk(&format!("p{}", i))).collect()) }, HostPackages { host: "host-b".into(), result: Ok((0..b).map(|i| pk(&format!("q{}", i))).collect()) }];
+        let found = |a: usize, b: usize| vec![HostPackages { host: "host-a".into(), result: Ok((0..a).map(|i| pk(&format!("p{}", i))).collect()), warn: None }, HostPackages { host: "host-b".into(), result: Ok((0..b).map(|i| pk(&format!("q{}", i))).collect()), warn: None }];
         let view = |f: Option<Vec<HostPackages>>| PoolView { xcp: true, hosts: vec![("host-a".into(), "tico".into(), true, false), ("host-b".into(), "pico".into(), true, false)], xcp_found: f, ..PoolView::default() };
         // both waiting: both, coordinator first
         let p = view(Some(found(2, 3))).xcp_pool_plan(true).unwrap();
