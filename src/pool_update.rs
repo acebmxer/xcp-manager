@@ -768,17 +768,25 @@ impl PoolView {
     /// Why server `host` can't be updated yet, when the pool's coordinator (always the first of
     /// `hosts`) still has updates waiting or still has to restart for ones installed: it comes
     /// first, as a member running newer software than its coordinator loses its connection to the pool.
-    /// None for the coordinator itself, and when nothing is waiting there.
+    /// None for the coordinator itself, and once it is read, on, with nothing waiting and no restart pending.
     pub fn master_first(&self, host: &str) -> Option<String> {
-        let (master, name, _, pending_restart) = self.hosts.first()?;
+        let (master, name, up, pending_restart) = self.hosts.first()?;
         if master == host {
             return None;
         }
-        let waiting = self.xcp_found.as_ref().and_then(|f| f.iter().find(|h| h.host == *master)).and_then(|h| h.result.as_ref().ok()).map_or(0, |p| p.len());
-        match (waiting, *pending_restart) {
-            (0, false) => None,
-            (0, true) => Some(format!("{} is the pool's coordinator and has to restart first, for updates already installed: restart it, then update this server.", name)),
-            (_, _) => Some(format!("{} is the pool's coordinator and has updates waiting: update it first, then this server.", name)),
+        // (never a guess: the other servers wait until the coordinator is known to be up to date)
+        let read = match self.xcp_found.as_ref().and_then(|f| f.iter().find(|h| h.host == *master)) {
+            None => return Some(format!("{}'s updates haven't been read yet: the other servers wait until the pool's coordinator is known to be up to date.", name)),
+            Some(h) => &h.result,
+        };
+        if !*up {
+            return Some(format!("{} is the pool's coordinator and is off: it must be on, and updated first, before this server.", name));
+        }
+        match read {
+            Err(_) => Some(format!("{}'s updates couldn't be read: the other servers wait until the pool's coordinator is known to be up to date.", name)),
+            Ok(p) if !p.is_empty() => Some(format!("{} is the pool's coordinator and has updates waiting: update it first, then this server.", name)),
+            Ok(_) if *pending_restart => Some(format!("{} is the pool's coordinator and has to restart first, for updates already installed: restart it, then update this server.", name)),
+            Ok(_) => None,
         }
     }
 
@@ -1624,9 +1632,17 @@ mod tests {
         assert!(v.master_first("host-b").unwrap().contains("has to restart first"));
         // it's done: the others can go
         assert_eq!(view(found(0, 3), false).master_first("host-b"), None);
-        // not read yet: nothing is held back on a guess
+        // never on a guess: not read yet, couldn't be read, or off: the others wait
         let mut v = view(found(2, 3), false);
         v.xcp_found = None;
-        assert_eq!(v.master_first("host-b"), None);
+        assert!(v.master_first("host-b").unwrap().contains("haven't been read yet"));
+        let mut v = view(found(0, 3), false);
+        v.xcp_found.as_mut().unwrap()[0].result = Err("It isn't answering.".into());
+        assert!(v.master_first("host-b").unwrap().contains("couldn't be read"));
+        let mut v = view(found(0, 3), false);
+        v.hosts[0].2 = false;
+        assert!(v.master_first("host-b").unwrap().contains("is off"));
+        // (and the coordinator's own button is never held by this)
+        assert_eq!(v.master_first("host-a"), None);
     }
 }

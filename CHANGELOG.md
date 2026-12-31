@@ -28,8 +28,8 @@ All notable changes to xcp-manager are listed here. The format follows
   its updates through the server's updater plugin, always restarts it, then takes it out of
   maintenance mode if it still is in it and brings its VMs back. It stops before changing
   anything if a VM can't move, if high availability is on, or if the server is already in
-  maintenance mode. The pool's coordinator always goes first: while it has updates waiting or has
-  to restart for ones installed, the other servers' Update buttons are off and say so; a failed install puts the server back as it was. It is off while View only is on.
+  maintenance mode. The pool's coordinator always goes first: the other servers' Update buttons stay off, and say
+  why, until it has been read, is on, has no updates waiting and no restart pending; a failed install puts the server back as it was. It is off while View only is on.
 - View only: nothing that changes a server or a VM is sent, and consoles take no
   keys or clicks. It is on until turned off in Settings.
 - A Linux AppImage, packages for Fedora (`.rpm`), Debian and Ubuntu (`.deb`) and Arch
