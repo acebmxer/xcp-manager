@@ -41,12 +41,39 @@ pub struct UpdateRun {
     end: Mutex<Option<Result<String, String>>>,
     /// What's left to do by hand though it went on (VMs that didn't start again…).
     left: Mutex<Vec<String>>,
+    /// Who is asked about VMs that can't move (none: the update refuses), and what was answered.
+    asker: Mutex<Option<Asker>>,
+    decided: Mutex<Decisions>,
     pub trace: Arc<Trace>,
 }
 
 impl UpdateRun {
     pub fn new(trace: Arc<Trace>) -> UpdateRun {
-        UpdateRun { steps: Mutex::new(vec![]), end: Mutex::new(None), left: Mutex::new(vec![]), trace }
+        UpdateRun { steps: Mutex::new(vec![]), end: Mutex::new(None), left: Mutex::new(vec![]), asker: Mutex::new(None), decided: Mutex::new(Decisions::new()), trace }
+    }
+    pub fn set_asker(&self, a: Asker) {
+        *self.asker.lock().unwrap() = Some(a);
+    }
+    fn can_ask(&self) -> bool {
+        self.asker.lock().unwrap().is_some()
+    }
+    /// Puts the VMs that haven't been answered for to the asker (the update waits for the answer).
+    fn ask(&self, vms: &[StuckVm]) -> Result<(), String> {
+        let new: Vec<StuckVm> = vms.iter().filter(|v| !self.decided.lock().unwrap().contains_key(&v.vm)).cloned().collect();
+        if new.is_empty() {
+            return Ok(());
+        }
+        let asker = self.asker.lock().unwrap().clone().ok_or("nobody to ask")?;
+        match asker(new) {
+            Some(d) => {
+                self.decided.lock().unwrap().extend(d);
+                Ok(())
+            }
+            None => Err("you cancelled the update".into()),
+        }
+    }
+    fn choice(&self, vm: &str) -> Option<Choice> {
+        self.decided.lock().unwrap().get(vm).copied()
     }
     pub(crate) fn leave(&self, text: impl Into<String>) {
         self.left.lock().unwrap().push(text.into());
@@ -95,6 +122,64 @@ pub enum Stuck {
     Keep,
     Carry,
     ShutDown,
+}
+
+/// A running VM of an XCP-ng server that can't move off it, for the question put to you: what it
+/// is, where, why (in words), whether it can go with its disks to another server's storage, and
+/// whether it can be shut down cleanly (its guest tools answer).
+#[derive(Clone, Debug, PartialEq)]
+pub struct StuckVm {
+    pub vm: String,
+    pub name: String,
+    pub host: String,
+    pub host_name: String,
+    pub why: String,
+    pub carryable: bool,
+    pub clean: bool,
+}
+
+/// What is to become of a VM that can't move: shut down (started again after its server is back),
+/// or moved with its disks to another server's storage (and back after).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Choice {
+    ShutDown,
+    Carry,
+}
+
+pub type Decisions = std::collections::HashMap<String, Choice>;
+
+/// Asks you about VMs that can't move: what to do with each; none when the update is cancelled.
+pub type Asker = Arc<dyn Fn(Vec<StuckVm>) -> Option<Decisions> + Send + Sync>;
+
+/// What a carried VM needs: the running VMs (memory, disks), the storage, each server's free
+/// memory, and the servers' names.
+#[derive(Clone, Default)]
+pub struct MoveData {
+    pub vms: Vec<PlanVm>,
+    pub srs: Vec<PlanSr>,
+    pub room: Vec<(String, i64)>,
+    pub hosts: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for MoveData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "MoveData({} VMs)", self.vms.len())
+    }
+}
+
+impl MoveData {
+    fn plan(&self) -> Plan {
+        Plan {
+            hash: String::new(),
+            restart: false,
+            stuck: Stuck::Keep,
+            hosts: self.hosts.iter().map(|(r, n)| PlanHost { rref: r.clone(), name: n.clone(), updates: 0, restart: false, pending_restart: false }).collect(),
+            vm_names: vec![],
+            vms: self.vms.clone(),
+            srs: self.srs.clone(),
+            room: self.room.clone(),
+        }
+    }
 }
 
 /// A running VM, for carrying it off with its disks: its memory, and each disk's position, size and
@@ -212,7 +297,8 @@ pub(crate) fn why_stuck(reason: &str) -> String {
         "NO_HOSTS_AVAILABLE" => "no other server can take it".into(),
         "VM_REQUIRES_NETWORK" => "its network isn't on the other servers".into(),
         "VM_LACKS_FEATURE" | "VM_LACKS_FEATURE_SUSPEND" | "VM_MISSING_PV_DRIVERS" | "VM_OLD_PV_DRIVERS" => "it hasn't the guest tools to move".into(),
-        "VM_HAS_PCI_ATTACHED" | "VM_REQUIRES_GPU" | "VM_HAS_VGPU" | "VGPU_TYPE_NOT_SUPPORTED" | "VM_HAS_SRIOV_VIF" => "it uses a device of this server".into(),
+        "VM_HAS_PCI_ATTACHED" | "VM_REQUIRES_GPU" | "VM_HAS_VGPU" | "VGPU_TYPE_NOT_SUPPORTED" | "VM_HAS_SRIOV_VIF" => "it uses a device of this server (PCI passthrough)".into(),
+        "VM_MIGRATE_BLOCKED" | "OPERATION_BLOCKED" => "it is set not to be migrated (the do-not-migrate flag)".into(),
         "" => "the server didn't say why".into(),
         "NO_ROOM" => "no other server has the memory, and storage that takes running VMs' disks, for it".into(),
         c => c.to_lowercase().replace('_', " "),
@@ -533,6 +619,74 @@ pub struct HostPlan {
     pub vm_names: Vec<(String, String)>,
     /// Install through SSH, from the beta (test) repositories too (see beta.rs).
     pub beta: bool,
+    /// What carrying a VM that can't move needs.
+    pub moves: Arc<MoveData>,
+}
+
+/// The running VMs that can't move off a server, as the question to you puts them.
+fn stuck_vms(conn: &dyn Connection, p: &HostPlan) -> Result<Vec<StuckVm>, crate::conn::ApiError> {
+    let name = |vm: &str| p.vm_names.iter().find(|v| v.0 == vm).map_or(vm.to_string(), |v| v.1.clone());
+    Ok(conn
+        .vms_blocking_evacuation(&p.rref)?
+        .into_iter()
+        .map(|(vm, why)| StuckVm {
+            name: name(&vm),
+            host: p.rref.clone(),
+            host_name: p.name.clone(),
+            why: why_stuck(&why),
+            carryable: carryable(&why) && p.moves.vms.iter().any(|v| v.rref == vm),
+            clean: conn.can_shut_down_cleanly(&vm),
+            vm,
+        })
+        .collect())
+}
+
+/// A VM that can't move, moved with its disks to another server's storage (running all along):
+/// where it went and where its disks were. `used` is what earlier ones took there.
+fn carry_vm(conn: &dyn Connection, p: &HostPlan, r: &UpdateRun, sv: &StuckVm, used: &mut Vec<(String, i64)>) -> Result<Vec<(String, String)>, String> {
+    let i = r.begin(format!("{}: moving {} with its disks to another server", p.name, sv.name));
+    let fail = |e: String| -> Result<Vec<(String, String)>, String> {
+        r.end(i, StepState::Failed, e.clone());
+        Err(format!("{}: {}", p.name, e))
+    };
+    let plan = p.moves.plan();
+    let Some(v) = p.moves.vms.iter().find(|v| v.rref == sv.vm) else { return fail(format!("{} can't be moved with its disks: it isn't known to be running", sv.name)) };
+    let Some((t, moves)) = plan.place(&p.rref, v, used) else { return fail(format!("no other server has the memory and storage for {}", sv.name)) };
+    let size: i64 = moves.iter().filter_map(|(dev, _)| v.disks.iter().find(|d| d.0 == *dev)).map(|d| d.1).sum();
+    r.rename(i, format!("{}: moving {} with its disks ({}) to {}", p.name, sv.name, fmt_bytes(size), plan.host_name(&t)));
+    let now = match conn.vm_disks(&sv.vm) {
+        Ok((_, now)) => now,
+        Err(e) => return fail(e.message()),
+    };
+    let disks: Vec<(String, String)> = moves.iter().filter_map(|(dev, sr)| now.iter().find(|d| d.0 == *dev).map(|d| (d.1.clone(), sr.clone()))).collect();
+    if let Err(e) = conn.move_vm(&MoveVm { vm: sv.vm.clone(), host: t.clone(), disks, eject: None, running: true }) {
+        return fail(e.message());
+    }
+    r.end(i, StepState::Done, "Running all along; it comes back after the restart");
+    used.push((t, v.mem));
+    for (dev, sr) in &moves {
+        used.push((sr.clone(), v.disks.iter().find(|d| d.0 == *dev).map_or(0, |d| d.1)));
+    }
+    Ok(v.disks.iter().map(|(dev, _, sr)| (dev.clone(), sr.clone())).collect())
+}
+
+/// Brings carried VMs back to their server with their disks where they were; what couldn't is
+/// left to you.
+fn bring_back(conn: &dyn Connection, p: &HostPlan, r: &UpdateRun, carried: &[(StuckVm, Vec<(String, String)>)]) {
+    for (sv, home) in carried {
+        let i = r.begin(format!("{}: bringing {} back with its disks", p.name, sv.name));
+        let back = conn.vm_disks(&sv.vm).and_then(|(running, now)| {
+            let disks = now.iter().filter_map(|(dev, vdi, sr)| home.iter().find(|d| d.0 == *dev && d.1 != *sr).map(|d| (vdi.clone(), d.1.clone()))).collect();
+            conn.move_vm(&MoveVm { vm: sv.vm.clone(), host: p.rref.clone(), disks, eject: None, running })
+        });
+        match back {
+            Ok(()) => r.end(i, StepState::Done, ""),
+            Err(e) => {
+                r.end(i, StepState::Failed, e.message());
+                r.leave(format!("move {} back to {} with its disks (Move, on its page)", sv.name, p.name));
+            }
+        }
+    }
 }
 
 /// Updates one XCP-ng server, step by step into `r`: it goes into maintenance mode (marked as
@@ -573,20 +727,65 @@ pub fn run_host(conn: &dyn Connection, p: &HostPlan, r: &UpdateRun, restarting: 
         Ok(true) => return fail(i, "it is already in maintenance mode: take it out first (Exit Maintenance Mode, on its page), so the VMs it moved come back".into()),
         Err(e) => return fail(i, e.message()),
     }
+    // VMs that can't move: you are asked (the update waits), then each is shut down or carried off
+    let mut shut: Vec<(String, bool)> = vec![];
+    let mut carried: Vec<(StuckVm, Vec<(String, String)>)> = vec![];
+    if r.can_ask() {
+        let i = r.begin(format!("Checking {}'s VMs can move", p.name));
+        let stuck = match stuck_vms(conn, p) {
+            Ok(s) => s,
+            Err(e) => return fail(i, e.message()),
+        };
+        if stuck.is_empty() {
+            r.end(i, StepState::Done, "");
+        } else {
+            r.rename(i, format!("Waiting for your answer: {} can't move off {}", stuck.iter().map(|v| v.name.as_str()).collect::<Vec<_>>().join(", "), p.name));
+            if let Err(e) = r.ask(&stuck) {
+                return fail(i, format!("{}: nothing was changed, nothing shut down", e));
+            }
+            r.end(i, StepState::Done, stuck.iter().map(|v| format!("{}: {}", v.name, if r.choice(&v.vm) == Some(Choice::Carry) { "moved with its disks" } else { "shut down" })).collect::<Vec<_>>().join("; "));
+            let mut used = vec![];
+            for sv in &stuck {
+                match r.choice(&sv.vm) {
+                    Some(Choice::Carry) if sv.carryable => match carry_vm(conn, p, r, sv, &mut used) {
+                        Ok(home) => carried.push((sv.clone(), home)),
+                        Err(e) => {
+                            bring_back(conn, p, r, &carried);
+                            return Err(e);
+                        }
+                    },
+                    Some(Choice::Carry) => {
+                        bring_back(conn, p, r, &carried);
+                        let i = r.begin(format!("{}: {}", p.name, sv.name));
+                        return fail(i, format!("{} can't be moved with its disks ({}): nothing was shut down", sv.name, sv.why));
+                    }
+                    // (turned off only when it can't be shut down cleanly and you chose it so)
+                    _ => shut.push((sv.vm.clone(), !sv.clean)),
+                }
+            }
+        }
+    }
     // maintenance mode, as the app's own does it (see Connection::enter_maintenance)
     let i = r.begin(format!("{}: entering maintenance mode (its VMs move to the other servers)", p.name));
-    match conn.enter_maintenance(&p.rref, false) {
-        Ok((stopped, moved)) if stopped.is_empty() => r.end(
-            i,
-            StepState::Done,
-            match moved {
+    let entered = if shut.is_empty() { conn.enter_maintenance(&p.rref, false) } else { conn.enter_maintenance_with(&p.rref, &shut) };
+    match entered {
+        Ok((stopped, moved)) if stopped.iter().all(|v| shut.iter().any(|x| x.0 == *v)) => {
+            let mut said = match moved {
                 0 => "No VM was running there".to_string(),
                 1 => "1 VM moved to another server, running all along".to_string(),
                 n => format!("{} VMs moved to the other servers, running all along", n),
-            },
-        ),
-        Ok(_) => return fail(i, "a VM was shut down, which isn't asked for".into()),
+            };
+            if !stopped.is_empty() {
+                said += &format!("; shut down as you chose (started again after the restart): {}", stopped.iter().map(|v| named(v)).collect::<Vec<_>>().join(", "));
+            }
+            r.end(i, StepState::Done, said)
+        }
+        Ok(_) => {
+            bring_back(conn, p, r, &carried);
+            return fail(i, "a VM was shut down that wasn't asked for".into());
+        }
         Err(e) if e.code == "VMS_CANT_MOVE" => {
+            bring_back(conn, p, r, &carried);
             let stuck = conn.vms_blocking_evacuation(&p.rref).unwrap_or_default();
             let names = if stuck.is_empty() {
                 e.details.iter().map(|v| named(v)).collect::<Vec<_>>().join(", ")
@@ -595,7 +794,10 @@ pub fn run_host(conn: &dyn Connection, p: &HostPlan, r: &UpdateRun, restarting: 
             };
             return fail(i, format!("nothing was changed, nothing shut down: {} can't move", names));
         }
-        Err(e) => return fail(i, e.message()),
+        Err(e) => {
+            bring_back(conn, p, r, &carried);
+            return fail(i, e.message());
+        }
     }
     // back out of maintenance mode, VMs back, after a failure that leaves the server as it was
     let undo = |why: &str| {
@@ -611,6 +813,13 @@ pub fn run_host(conn: &dyn Connection, p: &HostPlan, r: &UpdateRun, restarting: 
                 r.leave(format!("take {} out of maintenance mode (Exit Maintenance Mode, on its page): its VMs come back with that", p.name));
             }
         }
+        bring_back(conn, p, r, &carried);
+    };
+    // the VMs carried off with their disks stay where they are when it stops half way
+    let leave_carried = || {
+        for (sv, _) in &carried {
+            r.leave(format!("move {} back to {} with its disks (Move, on its page)", sv.name, p.name));
+        }
     };
     // (a server with nothing waiting but a restart owed only restarts)
     if p.updates > 0 {
@@ -621,6 +830,7 @@ pub fn run_host(conn: &dyn Connection, p: &HostPlan, r: &UpdateRun, restarting: 
             // (the connection stopped: yum may still be installing, so nothing is touched now)
             Err(e) if e.code == "SSH_LOST" => {
                 let out = fail(i, e.message());
+                leave_carried();
                 r.leave(format!("once yum is done on {} (look at it over SSH), restart it and take it out of maintenance mode (Exit Maintenance Mode, on its page): its VMs come back with that", p.name));
                 return out;
             }
@@ -643,6 +853,7 @@ pub fn run_host(conn: &dyn Connection, p: &HostPlan, r: &UpdateRun, restarting: 
         since.elapsed() < GIVE_UP_AFTER
     };
     if let Err(e) = conn.restart_host_and_wait(&p.rref, BACK_WITHIN, &wait_on) {
+        leave_carried();
         r.leave(format!("once {} is back, take it out of maintenance mode (Exit Maintenance Mode, on its page): its VMs come back with that", p.name));
         return fail(i, e.message());
     }
@@ -674,6 +885,7 @@ pub fn run_host(conn: &dyn Connection, p: &HostPlan, r: &UpdateRun, restarting: 
                 Err(e) => {
                     r.end(i, StepState::Failed, named(&e.message()));
                     r.leave(format!("take {} out of maintenance mode (Exit Maintenance Mode, on its page): its VMs come back with that", p.name));
+                    leave_carried();
                     return Err(format!("{} is updated and back, but is still in maintenance mode: {}", p.name, named(&e.message())));
                 }
             }
@@ -686,9 +898,11 @@ pub fn run_host(conn: &dyn Connection, p: &HostPlan, r: &UpdateRun, restarting: 
             let i = r.begin(format!("{}: leaving maintenance mode", p.name));
             r.end(i, StepState::Failed, named(&e.message()));
             r.leave(format!("take {} out of maintenance mode if it still is (Exit Maintenance Mode, on its page)", p.name));
+            leave_carried();
             return Err(format!("{} is updated and back, but whether it is still in maintenance mode couldn't be read: {}", p.name, named(&e.message())));
         }
     }
+    bring_back(conn, p, r, &carried);
     if p.updates == 0 {
         return Ok(format!("Restarted {} and brought it back", p.name));
     }
@@ -783,7 +997,16 @@ pub fn run_pool(conn: &dyn Connection, plan: &XcpPoolPlan, r: &UpdateRun, restar
     // every server's VMs can move, before the first is emptied
     let i = r.begin("Checking every VM can move while its server updates");
     let mut cant: Vec<String> = vec![];
+    // (asked once for the whole pool, before the first server is touched; one that turns up later is asked then)
+    let mut to_ask: Vec<StuckVm> = vec![];
     for h in &plan.hosts {
+        if r.can_ask() {
+            match stuck_vms(conn, h) {
+                Ok(s) => to_ask.extend(s),
+                Err(e) => cant.push(format!("{} couldn't say ({})", h.name, e.message())),
+            }
+            continue;
+        }
         match conn.vms_blocking_evacuation(&h.rref) {
             Ok(stuck) => {
                 for (vm, why) in stuck {
@@ -799,6 +1022,14 @@ pub fn run_pool(conn: &dyn Connection, plan: &XcpPoolPlan, r: &UpdateRun, restar
     if !cant.is_empty() {
         r.end(i, StepState::Failed, format!("Can't move: {}", cant.join("; ")));
         return Err(format!("no server was touched, nothing shut down: {}", if plan.eject && !plan.isos.is_empty() { format!("{} (the ISOs were ejected)", cant.join("; ")) } else { cant.join("; ") }));
+    }
+    if !to_ask.is_empty() {
+        r.rename(i, format!("Waiting for your answer: {} can't move off {}", to_ask.iter().map(|v| v.name.as_str()).collect::<Vec<_>>().join(", "), if to_ask.iter().all(|v| v.host == to_ask[0].host) { to_ask[0].host_name.as_str() } else { "their servers" }));
+        if let Err(e) = r.ask(&to_ask) {
+            let why = format!("{}: no server was touched, nothing shut down{}", e, if plan.eject && !plan.isos.is_empty() { " (the ISOs were ejected)" } else { "" });
+            r.end(i, StepState::Failed, why.clone());
+            return Err(why);
+        }
     }
     r.end(i, StepState::Done, "");
     // one at a time
@@ -931,7 +1162,7 @@ impl PoolView {
                 return Err(format!("{} is in maintenance mode: take it out first (Exit Maintenance Mode, on its page), so the VMs it moved come back.", name));
             }
             if waiting > 0 || *pending {
-                hosts.push(HostPlan { rref: r.clone(), name: name.clone(), updates: waiting, vm_names: self.vm_names.clone(), beta: self.beta });
+                hosts.push(HostPlan { rref: r.clone(), name: name.clone(), updates: waiting, vm_names: self.vm_names.clone(), beta: self.beta, moves: self.move_data() });
             } else {
                 skipped.push(name.clone());
             }
@@ -976,6 +1207,11 @@ impl PoolView {
     /// no server to restart).
     /// The running VMs that can't move off a server that restarts ("Mail Relay (on demo-host-02)"),
     /// as the pool's data says (their disks on their server's own storage).
+    /// What carrying a VM off with its disks needs (the running VMs, the storage, the room).
+    pub fn move_data(&self) -> Arc<MoveData> {
+        Arc::new(MoveData { vms: self.vms.clone(), srs: self.srs.clone(), room: self.room.clone(), hosts: self.hosts.iter().map(|h| (h.0.clone(), h.1.clone())).collect() })
+    }
+
     pub fn stuck_now(&self) -> Vec<String> {
         let Some(Ok(found)) = &self.found else { return vec![] };
         let restarting = |h: &str| found.hosts.iter().any(|x| x.host == h && x.needs_restart()) || self.hosts.iter().any(|x| x.0 == h && x.3);
@@ -1021,6 +1257,60 @@ pub enum PoolUpdateAction {
     Unschedule,
     /// Open its Rolling Pool Upgrade, to a new version.
     Upgrade,
+}
+
+/// The question put to you when VMs can't move off a server that updates: for each, shut down or
+/// carried off with its disks; the update waits for the answer.
+pub struct StuckDialog {
+    pub sid: u32,
+    vms: Vec<StuckVm>,
+    choice: Vec<Choice>,
+    answer: Option<std::sync::mpsc::Sender<Option<Decisions>>>,
+}
+
+impl StuckDialog {
+    pub fn new(sid: u32, vms: Vec<StuckVm>, answer: std::sync::mpsc::Sender<Option<Decisions>>) -> StuckDialog {
+        // (shutting down is the choice that is always there; carrying it is the one that keeps it running)
+        let choice = vms.iter().map(|_| Choice::ShutDown).collect();
+        StuckDialog { sid, vms, choice, answer: Some(answer) }
+    }
+
+    /// Answers the update: the choices, or none to cancel it.
+    pub fn answer(&mut self, yes: bool) {
+        if let Some(a) = self.answer.take() {
+            let _ = a.send(yes.then(|| self.vms.iter().zip(&self.choice).map(|(v, c)| (v.vm.clone(), *c)).collect()));
+        }
+    }
+
+    /// Some(true): go on with these choices; Some(false): cancel the update.
+    pub fn ui(&mut self, ctx: &egui::Context, pal: &Pal) -> Option<bool> {
+        let mut out = None;
+        dialog_window(ctx, "Some VMs can't move").show(ctx, |ui| {
+            ui.set_max_width(520.0);
+            ui.add(egui::Label::new("These VMs can't move to another server while theirs updates. The update waits for you: choose what becomes of each, or cancel it (nothing is changed or shut down before you go on).").wrap());
+            ui.add_space(8.0);
+            for (v, c) in self.vms.iter().zip(self.choice.iter_mut()) {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(format!("{}  ·  on {}", v.name, v.host_name)).strong().color(pal.ink));
+                ui.label(egui::RichText::new(format!("Can't move because {}.", v.why)).size(12.5).color(pal.ink_soft));
+                let shut = if v.clean { "Shut it down (started again after its server is back)" } else { "Turn it off, like pulling the plug: it can't be shut down cleanly (no guest tools), and its server's update goes on once it is off (started again after)" };
+                ui.radio_value(c, Choice::ShutDown, shut);
+                if v.carryable {
+                    ui.radio_value(c, Choice::Carry, "Move it with its disks to another server's storage, running (moved back after, slow: the disks are copied twice)");
+                }
+            }
+            ui.add_space(12.0);
+            dialog_buttons(ui, |ui| {
+                if dialog_button(ui, pal, "download", "Go on with the update", Look::Primary, true) {
+                    out = Some(true);
+                }
+                if dialog_button(ui, pal, "close", "Cancel the update", Look::Plain, true) || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    out = Some(false);
+                }
+            });
+        });
+        out
+    }
 }
 
 pub struct PoolUpdateDialog {
@@ -1794,7 +2084,7 @@ mod tests {
     fn host_plan(conn: &crate::conn::DemoConnection, host: &str) -> HostPlan {
         let d = conn.fetch(0).unwrap();
         let h = d.hosts.iter().find(|h| h.rref == host).unwrap();
-        HostPlan { beta: false, rref: h.rref.clone(), name: h.name.clone(), updates: 5, vm_names: d.vms.iter().map(|v| (v.rref.clone(), v.name.clone())).collect() }
+        HostPlan { beta: false, moves: Default::default(), rref: h.rref.clone(), name: h.name.clone(), updates: 5, vm_names: d.vms.iter().map(|v| (v.rref.clone(), v.name.clone())).collect() }
     }
 
     fn step_names(r: &UpdateRun) -> Vec<String> {
@@ -1845,6 +2135,200 @@ mod tests {
         assert!(conn.host_enabled("host-b").unwrap());
         assert!(!step_names(&r).iter().any(|s| s.contains("installing")));
         assert!(!conn.host_packages("host-b").unwrap().is_empty());
+    }
+
+    const GB: i64 = 1 << 30;
+    type Calls = Arc<Mutex<Vec<Vec<StuckVm>>>>;
+
+    /// An asker that answers every VM with `choice` (none: cancels), noting what it was asked.
+    fn answering(choice: Option<Choice>) -> (Asker, Calls) {
+        let calls: Calls = Default::default();
+        let seen = calls.clone();
+        (
+            Arc::new(move |vms: Vec<StuckVm>| {
+                let d = choice.map(|c| vms.iter().map(|v| (v.vm.clone(), c)).collect());
+                seen.lock().unwrap().push(vms);
+                d
+            }),
+            calls,
+        )
+    }
+
+    /// What carrying Mail Relay off its server needs: it's on host-b's own storage; the shared
+    /// storage is seen by both servers.
+    fn mail_moves(conn: &crate::conn::DemoConnection) -> Arc<MoveData> {
+        let d = conn.fetch(0).unwrap();
+        let v = d.vm("vm-mail").unwrap();
+        let disk = v.disks.iter().find(|k| k.kind == "Disk").unwrap();
+        Arc::new(MoveData {
+            vms: vec![PlanVm { rref: "vm-mail".into(), mem: 2 * GB, disks: vec![(disk.device.clone(), disk.size, disk.sr.clone())] }],
+            srs: vec![
+                PlanSr { rref: "sr-nfs".into(), free: 500 * GB, seen_by: vec!["host-a".into(), "host-b".into()], live_out: true, live_in: true },
+                PlanSr { rref: disk.sr.clone(), free: 100 * GB, seen_by: vec!["host-b".into()], live_out: true, live_in: false },
+            ],
+            room: vec![("host-a".into(), 20 * GB), ("host-b".into(), 20 * GB)],
+            hosts: vec![("host-a".into(), "demo-host-01".into()), ("host-b".into(), "demo-host-02".into())],
+        })
+    }
+
+    fn asked_plan(conn: &crate::conn::DemoConnection, host: &str) -> HostPlan {
+        HostPlan { moves: mail_moves(conn), ..host_plan(conn, host) }
+    }
+
+    fn vm_state(conn: &crate::conn::DemoConnection, vm: &str) -> (PowerState, Option<String>) {
+        let d = conn.fetch(0).unwrap();
+        let v = d.vm(vm).unwrap();
+        (v.power.clone(), v.host.clone())
+    }
+
+    /// A VM that can't move is put to you, with where it is and why; shutting it down halts
+    /// nothing else, and it starts again once its server is back.
+    #[test]
+    fn a_vm_that_cant_move_can_be_shut_down_and_starts_again() {
+        let conn = crate::conn::DemoConnection::new();
+        let (ask, calls) = answering(Some(Choice::ShutDown));
+        let r = UpdateRun::new(Arc::new(Trace::default()));
+        r.set_asker(ask);
+        run_host(&conn, &asked_plan(&conn, "host-b"), &r, &|_, _| {}).unwrap();
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let v = &calls[0][0];
+        assert_eq!((v.name.as_str(), v.host_name.as_str(), v.carryable, v.clean), ("Mail Relay", "demo-host-02", true, true));
+        assert!(v.why.contains("own storage"), "{}", v.why);
+        assert_eq!(vm_state(&conn, "vm-mail"), (PowerState::Running, Some("host-b".to_string())));
+        assert!(!conn.host_in_maintenance("host-b").unwrap());
+        assert!(step_names(&r).iter().any(|s| s.contains("Waiting for your answer") && s.contains("Mail Relay")), "{:?}", step_names(&r));
+    }
+
+    /// Carried off with its disks: it runs elsewhere while its server updates, then goes back with
+    /// its disks where they were.
+    #[test]
+    fn a_vm_that_cant_move_can_be_carried_with_its_disks_and_comes_back() {
+        let conn = crate::conn::DemoConnection::new();
+        let home = conn.fetch(0).unwrap().vm("vm-mail").unwrap().disks.iter().find(|k| k.kind == "Disk").unwrap().sr.clone();
+        let (ask, _) = answering(Some(Choice::Carry));
+        let r = UpdateRun::new(Arc::new(Trace::default()));
+        r.set_asker(ask);
+        let seen_away = Mutex::new(None);
+        run_host(&conn, &asked_plan(&conn, "host-b"), &r, &|_, back| {
+            if !back {
+                *seen_away.lock().unwrap() = Some(vm_state(&conn, "vm-mail"));
+            }
+        })
+        .unwrap();
+        assert_eq!(*seen_away.lock().unwrap(), Some((PowerState::Running, Some("host-a".to_string()))), "it ran on the other server meanwhile");
+        assert_eq!(vm_state(&conn, "vm-mail"), (PowerState::Running, Some("host-b".to_string())));
+        assert_eq!(conn.fetch(0).unwrap().vm("vm-mail").unwrap().disks.iter().find(|k| k.kind == "Disk").unwrap().sr, home);
+        let steps = step_names(&r);
+        assert!(steps.iter().any(|s| s.contains("moving Mail Relay with its disks")) && steps.iter().any(|s| s.contains("bringing Mail Relay back")), "{:?}", steps);
+        assert!(r.left().is_empty(), "{:?}", r.left());
+    }
+
+    /// Cancelling from the question changes nothing.
+    #[test]
+    fn cancelling_the_question_changes_nothing() {
+        let conn = crate::conn::DemoConnection::new();
+        let (ask, _) = answering(None);
+        let r = UpdateRun::new(Arc::new(Trace::default()));
+        r.set_asker(ask);
+        let why = run_host(&conn, &asked_plan(&conn, "host-b"), &r, &|_, _| panic!("it must not restart")).unwrap_err();
+        assert!(why.contains("you cancelled") && why.contains("nothing was changed"), "{}", why);
+        assert!(!conn.host_in_maintenance("host-b").unwrap());
+        assert_eq!(vm_state(&conn, "vm-mail"), (PowerState::Running, Some("host-b".to_string())));
+    }
+
+    /// The other reasons are in the question too: the do-not-migrate flag, a passed-through PCI
+    /// device; neither can go with its disks. One that can't be shut down cleanly says so, and
+    /// is turned off only because it was chosen.
+    #[test]
+    fn other_reasons_are_asked_too() {
+        let conn = crate::conn::DemoConnection::new();
+        conn.stuck_extra.lock().unwrap().extend([("vm-web".to_string(), "VM_MIGRATE_BLOCKED".to_string()), ("vm-db".to_string(), "VM_HAS_PCI_ATTACHED".to_string())]);
+        conn.no_clean.lock().unwrap().push("vm-db".into());
+        let (ask, calls) = answering(Some(Choice::ShutDown));
+        let r = UpdateRun::new(Arc::new(Trace::default()));
+        r.set_asker(ask);
+        let before = conn.fetch(0).unwrap();
+        run_host(&conn, &asked_plan(&conn, "host-a"), &r, &|_, _| {}).unwrap();
+        let calls = calls.lock().unwrap();
+        let by = |vm: &str| calls[0].iter().find(|v| v.vm == vm).unwrap().clone();
+        assert!(by("vm-web").why.contains("do-not-migrate") && !by("vm-web").carryable && by("vm-web").clean);
+        assert!(by("vm-db").why.contains("PCI passthrough") && !by("vm-db").carryable && !by("vm-db").clean);
+        // (both are back, on their server)
+        for vm in ["vm-web", "vm-db"] {
+            assert!(before.vm(vm).is_some());
+            assert_eq!(vm_state(&conn, vm), (PowerState::Running, Some("host-a".to_string())), "{}", vm);
+        }
+    }
+
+    /// A VM flagged not to migrate is only ever shut down, even when its disks are on its server's
+    /// own storage too: it isn't offered the move, and asking for it anyway moves nothing.
+    #[test]
+    fn a_vm_flagged_not_to_migrate_is_never_moved() {
+        let conn = crate::conn::DemoConnection::new();
+        conn.stuck_extra.lock().unwrap().push(("vm-mail".into(), "VM_MIGRATE_BLOCKED".into()));
+        let (ask, calls) = answering(Some(Choice::Carry));
+        let r = UpdateRun::new(Arc::new(Trace::default()));
+        r.set_asker(ask);
+        let why = run_host(&conn, &asked_plan(&conn, "host-b"), &r, &|_, _| panic!("it must not restart")).unwrap_err();
+        assert!(!calls.lock().unwrap()[0][0].carryable && calls.lock().unwrap()[0][0].why.contains("do-not-migrate"));
+        assert!(why.contains("can't be moved with its disks"), "{}", why);
+        assert_eq!(vm_state(&conn, "vm-mail"), (PowerState::Running, Some("host-b".to_string())));
+        assert!(!step_names(&r).iter().any(|s| s.contains("moving Mail Relay")), "{:?}", step_names(&r));
+        // (shutting it down works)
+        let (ask, _) = answering(Some(Choice::ShutDown));
+        let r = UpdateRun::new(Arc::new(Trace::default()));
+        r.set_asker(ask);
+        run_host(&conn, &asked_plan(&conn, "host-b"), &r, &|_, _| {}).unwrap();
+        assert_eq!(vm_state(&conn, "vm-mail"), (PowerState::Running, Some("host-b".to_string())));
+    }
+
+    /// For the whole pool, one question up front, before any server is touched; cancelled, none is.
+    #[test]
+    fn a_pool_asks_once_up_front_and_cancelling_touches_no_server() {
+        let conn = crate::conn::DemoConnection::new();
+        conn.stuck_extra.lock().unwrap().push(("vm-web".into(), "VM_MIGRATE_BLOCKED".into()));
+        let plan = XcpPoolPlan { hosts: ["host-a", "host-b"].iter().map(|h| asked_plan(&conn, h)).collect(), skipped: vec![], eject: false, isos: vec![] };
+        let (ask, calls) = answering(None);
+        let r = UpdateRun::new(Arc::new(Trace::default()));
+        r.set_asker(ask);
+        let why = run_pool(&conn, &plan, &r, &|_, _| panic!("it must not restart")).unwrap_err();
+        assert!(why.contains("you cancelled") && why.contains("no server was touched"), "{}", why);
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(calls.lock().unwrap()[0].iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), vec!["Web Server", "Mail Relay"]);
+        assert!(!conn.host_in_maintenance("host-a").unwrap() && !conn.host_in_maintenance("host-b").unwrap());
+        assert!(!conn.host_packages("host-a").unwrap().is_empty());
+        // answered: both go through, each VM as chosen
+        let (ask, calls) = answering(Some(Choice::ShutDown));
+        let r = UpdateRun::new(Arc::new(Trace::default()));
+        r.set_asker(ask);
+        run_pool(&conn, &plan, &r, &|_, _| {}).unwrap();
+        assert_eq!(calls.lock().unwrap().len(), 1, "asked once, not again for each server");
+        assert!(conn.host_packages("host-a").unwrap().is_empty() && conn.host_packages("host-b").unwrap().is_empty());
+        assert_eq!(vm_state(&conn, "vm-mail"), (PowerState::Running, Some("host-b".to_string())));
+    }
+
+    /// One that turns up stuck only later in the run halts it there and asks then.
+    #[test]
+    fn a_vm_that_gets_stuck_later_is_asked_when_its_server_comes_up() {
+        let conn = crate::conn::DemoConnection::new();
+        let plan = XcpPoolPlan { hosts: ["host-a", "host-b"].iter().map(|h| asked_plan(&conn, h)).collect(), skipped: vec![], eject: false, isos: vec![] };
+        let (ask, calls) = answering(Some(Choice::ShutDown));
+        let r = UpdateRun::new(Arc::new(Trace::default()));
+        r.set_asker(ask);
+        // (once the first server is done, the Test Desktop is started on the second, set not to move)
+        run_pool(&conn, &plan, &r, &|h, back| {
+            if h == "host-a" && back {
+                conn.start_vm_on("vm-desk", "host-b").unwrap();
+                conn.stuck_extra.lock().unwrap().push(("vm-desk".into(), "VM_MIGRATE_BLOCKED".into()));
+            }
+        })
+        .unwrap();
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2, "asked at the start (Mail Relay), then again for the one that came up later");
+        assert_eq!(calls[0].iter().map(|v| v.vm.as_str()).collect::<Vec<_>>(), vec!["vm-mail"]);
+        assert_eq!(calls[1].iter().map(|v| v.vm.as_str()).collect::<Vec<_>>(), vec!["vm-desk"]);
+        assert_eq!(vm_state(&conn, "vm-desk"), (PowerState::Running, Some("host-b".to_string())));
     }
 
     /// An install that fails puts the server back out of maintenance mode with its VMs.

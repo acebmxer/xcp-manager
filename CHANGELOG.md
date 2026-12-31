@@ -27,17 +27,17 @@ All notable changes to xcp-manager are listed here. The format follows
   maintenance mode (marked as XenCenter does, its VMs moved to the other servers), installs
   its updates through the server's updater plugin, always restarts it, then takes it out of
   maintenance mode if it still is in it and brings its VMs back. It stops before changing
-  anything if a VM can't move, if high availability is on, or if the server is already in
+  anything if high availability is on, or if the server is already in
   maintenance mode. The pool's coordinator always goes first: the other servers' Update buttons stay off, and say
   why, until it has been read, is on, has no updates waiting and no restart pending; a failed install puts the server back as it was. It is off while View only is on.
 - A rolling pool update for XCP-ng: one button in the Updates window updates the whole pool, the
   coordinator first, then each other server with updates waiting (or a restart owed), one at a
   time, each as its own Update button does it. Everything is checked before the first server is
-  touched (high availability, maintenance mode, VMs that can't move). It stops at the first
+  touched (high availability, maintenance mode). It stops at the first
   failure, leaves the servers after it alone and says which are done and which aren't. The window
   lists the running VMs that have an ISO mounted, and a tick, on by default and can be unticked, ejects them right
   before the first server goes into maintenance mode (one that can't be ejected stops it before any
-  server is touched); with it off, a VM that can't move says if an ISO is the likely cause. It is off
+  server is touched). It is off
   while View only is on.
 - Mounted ISOs, on the ISO Library page, above the files: every VM with an ISO in its DVD drive, on
   or off (templates and snapshots aren't listed), with the server it runs on, or Off, and the
@@ -56,6 +56,16 @@ All notable changes to xcp-manager are listed here. The format follows
   maintenance mode. A connection that drops during the install is not taken for a finished one:
   nothing is restarted or put back, and it says what's left to do. It needs ssh on this computer
   (on Windows, the OpenSSH Client feature) and is off while View only is on.
+- XCP-ng updates (one server or the whole pool, with or without beta updates) halt and ask when a
+  VM can't move to another server, instead of only refusing. A window names each such VM, its
+  server and why (its disks on the server's own storage, the do-not-migrate flag, a PCI device
+  passed through, no room elsewhere, or whatever else the server says), and for each you choose:
+  shut it down (started again once its server is back; a VM that can't be shut down cleanly says
+  so, and is turned off only because you chose it), or, when its disks are on the server's own
+  storage, move it with its disks to another server's storage while its server updates (moved
+  back with its disks after). A VM flagged not to migrate is only ever shut down, never moved,
+  even when its disks are on the server's own storage too. Cancelling changes nothing. For a pool it asks once, before any
+  server is touched; a VM that can't move only later in the run is asked about then.
 - View only: nothing that changes a server or a VM is sent, and consoles take no
   keys or clicks. It is on until turned off in Settings.
 - A Linux AppImage, packages for Fedora (`.rpm`), Debian and Ubuntu (`.deb`) and Arch

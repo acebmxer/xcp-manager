@@ -215,6 +215,8 @@ enum Msg {
     XcpUpdatesRead { sid: u32, hosts: Vec<HostPackages> },
     PoolSynced { sid: u32, log: usize, result: Result<String, ApiError> },
     PoolUpdated { sid: u32, log: usize, result: Result<String, String> },
+    /// An update waits to be told what to do with VMs that can't move.
+    AskStuck { sid: u32, vms: Vec<crate::pool_update::StuckVm>, answer: std::sync::mpsc::Sender<Option<crate::pool_update::Decisions>> },
     /// A pool's Rolling Pool Upgrade ended.
     PoolUpgraded { sid: u32, log: usize, result: Result<String, String> },
     /// A server is restarting for an update, or is back from it.
@@ -595,6 +597,8 @@ enum Dialog {
     ExportMany(Box<ExportManyDialog>),
     /// A pool's updates: what's waiting, fetching, installing.
     PoolUpdate(Box<PoolUpdateDialog>),
+    /// VMs that can't move while their server updates: what to do with each (the update waits).
+    StuckVms(Box<crate::pool_update::StuckDialog>),
     /// A pool's Rolling Pool Upgrade, to a new version (pool_upgrade.rs).
     PoolUpgrade(Box<UpgradeDialog>),
     /// Moving a VM to another server or storage.
@@ -2261,6 +2265,18 @@ impl App {
         });
     }
 
+    /// Who an XCP-ng update asks about VMs that can't move: the question comes up in a window, the
+    /// update's thread waits for the answer (none: cancelled, also when the window is dropped).
+    fn stuck_asker(&self, sid: u32, ctx: &egui::Context) -> crate::pool_update::Asker {
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        Arc::new(move |vms| {
+            let (answer, wait) = std::sync::mpsc::channel();
+            tx.send(Msg::AskStuck { sid, vms, answer }).ok()?;
+            ctx.request_repaint();
+            wait.recv().ok().flatten()
+        })
+    }
+
     /// Updates a pool as `plan` says, in the background: its steps in the Updates dialog, the
     /// calls in Activities.
     fn update_pool(&mut self, sid: u32, plan: crate::pool_update::Plan, ctx: &egui::Context) {
@@ -2305,11 +2321,12 @@ impl App {
             return;
         }
         let Some(conn) = self.server(sid).map(|s| s.conn.clone()) else { return };
-        let plan = crate::pool_update::HostPlan { rref: host.to_string(), name: name.clone(), updates, vm_names: view.vm_names.clone(), beta: view.beta };
+        let plan = crate::pool_update::HostPlan { rref: host.to_string(), name: name.clone(), updates, vm_names: view.vm_names.clone(), beta: view.beta, moves: view.move_data() };
         let log = self.add_log(sid, &name, None, &name, &format!("Updating {}", name), "In progress");
         self.if_closed(log, "It stops after the step under way: the server may be left in maintenance mode, with its VMs on the other servers (Exit Maintenance Mode, on its page, brings them back).".into());
         let prog = self.progress(log);
         let run = Arc::new(UpdateRun::new(prog.trace.clone()));
+        run.set_asker(self.stuck_asker(sid, ctx));
         self.pool_runs.insert(sid, run.clone());
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
@@ -2336,6 +2353,7 @@ impl App {
         self.if_closed(log, "It stops after the step under way: the servers after it aren't updated, and the one under way may be left in maintenance mode with its VMs on the other servers (Exit Maintenance Mode, on its page, brings them back).".into());
         let prog = self.progress(log);
         let run = Arc::new(UpdateRun::new(prog.trace.clone()));
+        run.set_asker(self.stuck_asker(sid, ctx));
         self.pool_runs.insert(sid, run.clone());
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
@@ -3943,6 +3961,9 @@ impl App {
                         s.next_refresh = Instant::now();
                     }
                 }
+                Msg::AskStuck { sid, vms, answer } => {
+                    self.dialog = Dialog::StuckVms(Box::new(crate::pool_update::StuckDialog::new(sid, vms, answer)));
+                }
                 Msg::IsosEjected { sid, vms, done, failed } => {
                     for v in &vms {
                         self.iso_ejecting.remove(v);
@@ -4728,7 +4749,7 @@ impl App {
                     if shot && is_demo {
                         match self.shot_show.as_str() {
                             "home" | "iso-library" | "vm-storage" | "new-storage" | "new-storage-inside" | "new-storage-error" => self.select("root".into()),
-                            "storage" | "pool" | "pool-details" | "pool-updates" | "pool-updates-xcp" | "pool-updates-beta" | "pool-updating" | "pool-update-stopped" | "pool-update-schedule" | "pool-update-scheduled" | "pool-update-missed" | "pool-upgrade" | "pool-upgrade-checked" | "pool-upgrade-blocked" | "pool-upgrading" | "pool-upgrade-by-hand" | "status-report" | "root-password" | "pool-actions" | "helper" => self.select(format!("srv:{}", id)),
+                            "storage" | "pool" | "pool-details" | "pool-updates" | "pool-updates-xcp" | "pool-updates-beta" | "pool-stuck-vms" | "pool-updating" | "pool-update-stopped" | "pool-update-schedule" | "pool-update-scheduled" | "pool-update-missed" | "pool-upgrade" | "pool-upgrade-checked" | "pool-upgrade-blocked" | "pool-upgrading" | "pool-upgrade-by-hand" | "status-report" | "root-password" | "pool-actions" | "helper" => self.select(format!("srv:{}", id)),
                             "isos" | "iso-disconnect" | "iso-delete" | "iso-describe" | "iso-upload" | "iso-upload-choose" | "iso-upload-web" | "iso-upload-done" | "sr-unmounted" | "sr-detached" | "sr-auto-repair" | "sr-repair-failed" => self.select(format!("sr:{}:sr-iso", id)),
                             "search" | "logs" => self.select("root".into()),
                             "host-down" => self.select(format!("host:{}:host-b", id)),
@@ -9458,6 +9479,7 @@ impl App {
         let mut forget_sr: Option<(u32, String)> = None;
         let mut delete_iso: Option<(u32, String, String, String)> = None;
         let mut eject_all: Option<Vec<(u32, String, String)>> = None;
+        let mut stuck_answer: Option<bool> = None;
         // from the Delete VM question: server, VM, its name, whether its disks go too
         let mut delete_vm: Option<(u32, String, String, bool)> = None;
         // from the snapshot dialogs: take one (server, VM, name, description, memory), revert to
@@ -9671,6 +9693,9 @@ impl App {
                 if let Some(v) = &pool_view {
                     pool_action = d.ui(ctx, &pal, v);
                 }
+            }
+            Dialog::StuckVms(d) => {
+                stuck_answer = d.ui(ctx, &pal);
             }
             Dialog::PoolUpgrade(d) => {
                 if let Some(v) = &upgrade_view {
@@ -11060,6 +11085,13 @@ impl App {
         for (sid, sr, host) in checks {
             self.check_sr(sid, sr, host, ctx);
         }
+        if let Some(yes) = stuck_answer {
+            if let Dialog::StuckVms(d) = &mut self.dialog {
+                d.answer(yes);
+                let sid = d.sid;
+                self.dialog = Dialog::PoolUpdate(Box::new(PoolUpdateDialog::new(sid, self.schedule_of(sid))));
+            }
+        }
         if let Some(vms) = eject_all {
             self.dialog = Dialog::None;
             self.eject_isos(vms, ctx);
@@ -11535,6 +11567,18 @@ impl eframe::App for App {
                     self.details_search = "memory".into();
                 }
                 "pool-updates" | "pool-updating" | "pool-update-stopped" | "pool-updates-xcp" => out.push(Intent::PoolUpdates(sel.sid)),
+                // the question about VMs that can't move
+                "pool-stuck-vms" => {
+                    use crate::pool_update::StuckVm;
+                    let v = |vm: &str, name: &str, why: &str, carryable: bool, clean: bool| StuckVm { vm: vm.into(), name: name.into(), host: "host-b".into(), host_name: "demo-host-02".into(), why: why.into(), carryable, clean };
+                    let vms = vec![
+                        v("vm-mail", "Mail Relay", "its disks are on this server's own storage", true, true),
+                        v("vm-web", "Web Server", "it is set not to be migrated (the do-not-migrate flag)", false, true),
+                        v("vm-db", "Database", "it uses a device of this server (PCI passthrough)", false, false),
+                    ];
+                    let (answer, _) = std::sync::mpsc::channel();
+                    self.dialog = Dialog::StuckVms(Box::new(crate::pool_update::StuckDialog::new(sel.sid.unwrap_or_default(), vms, answer)));
+                }
                 // (the beta tick on, as after its warning)
                 "pool-updates-beta" => {
                     self.xcp_beta.extend(sel.sid);

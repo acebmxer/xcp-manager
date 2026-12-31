@@ -740,6 +740,12 @@ pub trait Connection: Send + Sync {
     /// marks it, with the VMs moved off and shut down, to bring back later. It takes VMs again if
     /// a step fails. The VMs it shut down, and how many it moved.
     fn enter_maintenance(&self, host_ref: &str, stop: bool) -> Result<(Vec<String>, usize), ApiError>;
+    /// Like `enter_maintenance`, shutting down only the VMs in `shut` (each with whether it may be
+    /// turned off when it can't be shut down cleanly): any other VM that can't move fails it
+    /// first (VMS_CANT_MOVE, naming them).
+    fn enter_maintenance_with(&self, host_ref: &str, shut: &[(String, bool)]) -> Result<(Vec<String>, usize), ApiError>;
+    /// Whether a running VM can be shut down cleanly (its guest tools answer).
+    fn can_shut_down_cleanly(&self, vm_ref: &str) -> bool;
     /// Takes a server out of maintenance mode: it takes VMs again, its mark gone; with `back`, the
     /// VMs maintenance moved off it come back (live) and those it shut down start on it again.
     /// Those that couldn't, each with why.
@@ -1192,6 +1198,21 @@ type FakeServer = dyn Fn(&str, &[Value]) -> Result<Value, ApiError> + Send + Syn
 const SILENT_LOOKS: u32 = 2;
 
 impl RealConnection {
+    /// Empties a server and marks it as in maintenance mode, as XenCenter does (see
+    /// `enter_maintenance_with` for `only`).
+    fn entered(&self, host: &str, stop: bool, only: Option<&[(String, bool)]>) -> Result<(Vec<String>, usize), ApiError> {
+        let t = 60_000;
+        let (stopped, moved) = self.emptied(host, stop, true, only)?;
+        // marked as XenCenter marks it, with the VMs to bring back (by uuid)
+        let uuids = |refs: &[String]| refs.iter().filter_map(|r| self.call("VM.get_uuid", vec![json!(r)], t).ok().map(|u| val_str(&u))).collect::<Vec<_>>().join(",");
+        let marks = [(MAINT, "true".to_string()), (MAINT_MOVED, uuids(&moved)), (MAINT_STOPPED, uuids(&stopped))];
+        for (k, v) in &marks {
+            let _ = self.call_raw("host.remove_from_other_config", vec![json!(host), json!(k)], t);
+            self.call("host.add_to_other_config", vec![json!(host), json!(k), json!(v)], t)?;
+        }
+        Ok((stopped, moved.len()))
+    }
+
     /// Runs a command on a server over SSH as root, with the login's password (never in the
     /// command or in what's logged). What it printed.
     fn beta_ssh(&self, host: &str, what: &str, command: &str, limit: Duration) -> Result<String, ApiError> {
@@ -2084,7 +2105,7 @@ impl RealConnection {
     fn host_off(&self, host: &str, reboot: bool) -> Result<(), ApiError> {
         let maintenance = self.call_raw("host.get_other_config", vec![json!(host)], 30_000).map_or(false, |o| s(&o, MAINT).eq_ignore_ascii_case("true"));
         let was_enabled = self.call_raw("host.get_enabled", vec![json!(host)], 30_000).ok().and_then(|v| v.as_bool()).unwrap_or(true);
-        self.emptied(host, true, maintenance)?;
+        self.emptied(host, true, maintenance, None)?;
         let done = self.call(if reboot { "host.reboot" } else { "host.shutdown" }, vec![json!(host)], ACTION_TIMEOUT_MS).map(|_| ());
         if done.is_err() && was_enabled {
             let _ = self.call("host.enable", vec![json!(host)], 60_000);
@@ -2101,6 +2122,24 @@ impl RealConnection {
             if matches!(self.call("VM.get_power_state", vec![json!(vm)], t)?.as_str(), Some("Running") | Some("Paused")) {
                 let why = why.as_array().map(|a| a.iter().map(val_str).collect::<Vec<_>>().join(" ")).unwrap_or_else(|| val_str(&why));
                 out.push((vm, why));
+            }
+        }
+        // the ones the server's own check may not name: set not to be migrated (blocked
+        // operations), or with a PCI device of this server passed through
+        for vm in self.call("host.get_resident_VMs", vec![json!(host)], t)?.as_array().cloned().unwrap_or_default().iter().map(val_str) {
+            if self.call("VM.get_is_control_domain", vec![json!(vm)], t)?.as_bool().unwrap_or(true) {
+                continue;
+            }
+            // (the flag is the reason that counts, even when its disks are also on local storage:
+            // such a VM is never moved, only shut down)
+            let blocked = self.call("VM.get_blocked_operations", vec![json!(vm)], t)?;
+            if blocked.as_object().map_or(false, |o| o.contains_key("pool_migrate") || o.contains_key("migrate_send")) {
+                out.retain(|o| o.0 != vm);
+                out.push((vm, "VM_MIGRATE_BLOCKED".into()));
+            } else if out.iter().any(|o| o.0 == vm) {
+                continue;
+            } else if self.call("VM.get_attached_PCIs", vec![json!(vm)], t)?.as_array().map_or(false, |a| !a.is_empty()) {
+                out.push((vm, "VM_HAS_PCI_ATTACHED".into()));
             }
         }
         Ok(out)
@@ -2123,7 +2162,7 @@ impl RealConnection {
     /// elsewhere stopped (with `stop`; without, it fails first when there are any), the rest
     /// moved: the VMs it stopped, and those it moved. Enabled again if a step fails (when it was
     /// taking VMs before).
-    fn emptied(&self, host: &str, stop: bool, keep: bool) -> Result<(Vec<String>, Vec<String>), ApiError> {
+    fn emptied(&self, host: &str, stop: bool, keep: bool, only: Option<&[(String, bool)]>) -> Result<(Vec<String>, Vec<String>), ApiError> {
         let t = 60_000;
         let was_enabled = self.call_raw("host.get_enabled", vec![json!(host)], 30_000).ok().and_then(|v| v.as_bool()).unwrap_or(true);
         if !stop {
@@ -2135,8 +2174,16 @@ impl RealConnection {
         self.disable(host, keep)?;
         let done = (|| -> Result<(Vec<String>, Vec<String>), ApiError> {
             let mut stopped = vec![];
-            let stuck = self.call("host.get_vms_which_prevent_evacuation", vec![json!(host)], t)?;
-            for vm in stuck.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()).unwrap_or_default() {
+            // (only those asked for are shut down: any other that can't move fails it, before any is)
+            let stuck: Vec<String> = self.blocking(host)?.into_iter().map(|x| x.0).collect();
+            if let Some(only) = only {
+                let others: Vec<String> = stuck.iter().filter(|v| !only.iter().any(|o| o.0 == **v)).cloned().collect();
+                if !others.is_empty() {
+                    return Err(ApiError { code: "VMS_CANT_MOVE".into(), details: others });
+                }
+            }
+            for vm in stuck {
+                let force = only.map_or(true, |o| o.iter().any(|x| x.0 == vm && x.1));
                 let power = self.call("VM.get_power_state", vec![json!(vm)], t)?;
                 let clean = match power.as_str() {
                     Some("Halted") | Some("Suspended") => continue,
@@ -2152,6 +2199,9 @@ impl RealConnection {
                     }
                     _ => Err(ApiError::other("not running")),
                 };
+                if clean.is_err() && !force {
+                    return Err(ApiError::other(format!("{} couldn't be shut down cleanly, and wasn't asked to be turned off", vm)));
+                }
                 if clean.is_err() {
                     self.call("VM.hard_shutdown", vec![json!(vm)], ACTION_TIMEOUT_MS)?;
                 }
@@ -4044,7 +4094,7 @@ impl Connection for RealConnection {
     }
 
     fn empty_host(&self, host: &str, stop: bool) -> Result<(Vec<String>, usize), ApiError> {
-        self.emptied(host, stop, false).map(|(stopped, moved)| (stopped, moved.len()))
+        self.emptied(host, stop, false, None).map(|(stopped, moved)| (stopped, moved.len()))
     }
 
     fn restart_host_and_wait(&self, host: &str, limit: Duration, late: &dyn Fn() -> bool) -> Result<(), ApiError> {
@@ -4152,7 +4202,7 @@ impl Connection for RealConnection {
     }
 
     fn evacuate_host(&self, host: &str, stop: bool) -> Result<(Vec<String>, Vec<String>), ApiError> {
-        self.emptied(host, stop, false)
+        self.emptied(host, stop, false, None)
     }
 
     fn host_version(&self, host: &str) -> Result<(String, String), ApiError> {
@@ -4207,16 +4257,15 @@ impl Connection for RealConnection {
     }
 
     fn enter_maintenance(&self, host: &str, stop: bool) -> Result<(Vec<String>, usize), ApiError> {
-        let t = 60_000;
-        let (stopped, moved) = self.emptied(host, stop, true)?;
-        // marked as XenCenter marks it, with the VMs to bring back (by uuid)
-        let uuids = |refs: &[String]| refs.iter().filter_map(|r| self.call("VM.get_uuid", vec![json!(r)], t).ok().map(|u| val_str(&u))).collect::<Vec<_>>().join(",");
-        let marks = [(MAINT, "true".to_string()), (MAINT_MOVED, uuids(&moved)), (MAINT_STOPPED, uuids(&stopped))];
-        for (k, v) in &marks {
-            let _ = self.call_raw("host.remove_from_other_config", vec![json!(host), json!(k)], t);
-            self.call("host.add_to_other_config", vec![json!(host), json!(k), json!(v)], t)?;
-        }
-        Ok((stopped, moved.len()))
+        self.entered(host, stop, None)
+    }
+
+    fn enter_maintenance_with(&self, host: &str, shut: &[(String, bool)]) -> Result<(Vec<String>, usize), ApiError> {
+        self.entered(host, true, Some(shut))
+    }
+
+    fn can_shut_down_cleanly(&self, vm: &str) -> bool {
+        self.call_raw("VM.get_allowed_operations", vec![json!(vm)], 60_000).ok().and_then(|v| v.as_array().map(|a| a.iter().any(|o| o.as_str() == Some("clean_shutdown")))).unwrap_or(false)
     }
 
     fn exit_maintenance(&self, host: &str, back: bool) -> Result<Vec<String>, ApiError> {
@@ -5532,6 +5581,10 @@ pub struct DemoConnection {
     /// Servers whose SSH doesn't work (demo and tests), and whose connection drops during an install.
     pub fail_ssh: Mutex<Vec<String>>,
     pub lose_ssh: Mutex<Vec<String>>,
+    /// Running VMs that can't move for another reason than their storage (VM, the server's error
+    /// code), and VMs that can't be shut down cleanly (demo and tests).
+    pub stuck_extra: Mutex<Vec<(String, String)>>,
+    pub no_clean: Mutex<Vec<String>>,
     /// Servers that had their updates installed through SSH, beta ones included.
     pub beta_installed: Mutex<Vec<String>>,
 }
@@ -5572,6 +5625,62 @@ fn demo_look(d: &mut PoolData, host: &str, token: &str) {
 }
 
 impl DemoConnection {
+    /// `only`: the VMs that may be shut down (see `enter_maintenance_with`).
+    fn evacuate_some(&self, host: &str, stop: bool, only: Option<&[(String, bool)]>) -> Result<(Vec<String>, Vec<String>), ApiError> {
+        let stuck_now: Vec<String> = self.vms_blocking_evacuation(host)?.into_iter().map(|s| s.0).collect();
+        if let Some(only) = only {
+            let others: Vec<String> = stuck_now.iter().filter(|v| !only.iter().any(|o| o.0 == **v)).cloned().collect();
+            if !others.is_empty() {
+                return Err(ApiError { code: "VMS_CANT_MOVE".into(), details: others });
+            }
+            for (vm, force) in only {
+                if !force && stuck_now.contains(vm) && self.no_clean.lock().unwrap().contains(vm) {
+                    return Err(ApiError::other(format!("{} couldn't be shut down cleanly, and wasn't asked to be turned off", vm)));
+                }
+            }
+        }
+        if !stop {
+            let stuck = self.vms_blocking_evacuation(host)?;
+            if !stuck.is_empty() {
+                return Err(ApiError { code: "VMS_CANT_MOVE".into(), details: stuck.into_iter().map(|s| s.0).collect() });
+            }
+        }
+        said("host.evacuate", &[json!(host)]);
+        std::thread::sleep(Duration::from_millis(1800));
+        let mut d = self.data.lock().unwrap();
+        let other = d.hosts.iter().find(|h| h.rref != host && h.enabled && h.live).map(|h| h.rref.clone());
+        let (mut stopped, mut moved) = (vec![], vec![]);
+        for v in d.vms.iter_mut().filter(|v| v.host.as_deref() == Some(host) && matches!(v.power, PowerState::Running | PowerState::Paused)) {
+            if stuck_now.contains(&v.rref) || v.storage_host.as_deref() == Some(host) || other.is_none() {
+                (v.power, v.host) = (PowerState::Halted, None);
+                stopped.push(v.rref.clone());
+            } else {
+                v.host = other.clone();
+                moved.push(v.rref.clone());
+            }
+        }
+        if let Some(h) = d.hosts.iter_mut().find(|h| h.rref == host) {
+            h.enabled = false;
+        }
+        recompute(&mut d);
+        Ok((stopped, moved))
+    }
+    /// Empties a server and marks it as in maintenance mode (`only`: see `evacuate_some`).
+    fn entered(&self, host: &str, stop: bool, only: Option<&[(String, bool)]>) -> Result<(Vec<String>, usize), ApiError> {
+        let before: Vec<String> = self.data.lock().unwrap().vms.iter().filter(|v| v.host.as_deref() == Some(host) && matches!(v.power, PowerState::Running | PowerState::Paused)).map(|v| v.rref.clone()).collect();
+        let (stopped, moved) = self.evacuate_some(host, stop, only)?;
+        let moved = moved.len();
+        said("host.add_to_other_config", &[json!(host), json!(MAINT), json!("true")]);
+        let mut d = self.data.lock().unwrap();
+        let uuid = |d: &PoolData, r: &String| d.vm(r).map(|v| v.uuid.clone());
+        let moved_ids: Vec<String> = before.iter().filter(|r| !stopped.contains(r)).filter_map(|r| uuid(&d, r)).collect();
+        let stopped_ids: Vec<String> = stopped.iter().filter_map(|r| uuid(&d, r)).collect();
+        if let Some(h) = d.hosts.iter_mut().find(|h| h.rref == host) {
+            (h.maintenance, h.maint_moved, h.maint_stopped) = (true, moved_ids, stopped_ids);
+        }
+        Ok((stopped, moved))
+    }
+
     /// Reconnect, pretended (see `reconnect_sr`).
     fn demo_reconnect(&self, sr_ref: &str, address: Option<&str>, lv: &ReconnectLive) -> Result<Reconnected, ApiError> {
         said("SR.get_current_operations", &[json!(sr_ref)]);
@@ -6034,7 +6143,7 @@ impl DemoConnection {
         let advice = if helped { demo_advice(&d, 0, "") } else { String::new() };
         let version = if std::env::var("SVM_DEMO_HELPER_OLD").is_ok() { "2.2.0".to_string() } else { crate::helper::LATEST.to_string() };
         let helper = DemoHelper { vm: helped, version, settings: helper_settings, advice, test: None, notes: String::new(), checking: None };
-        DemoConnection { data: Mutex::new(d), helper: Mutex::new(helper), updates: Mutex::new(found), alerts: Mutex::new(alerts), upgrade_ready: Mutex::new(vec![]), late: Mutex::new(vec![]), installed: Mutex::new(vec![]), fail_install: Mutex::new(vec![]), fail_eject: Mutex::new(vec![]), fail_ssh: Mutex::new(vec![]), lose_ssh: Mutex::new(vec![]), beta_installed: Mutex::new(vec![]) }
+        DemoConnection { data: Mutex::new(d), helper: Mutex::new(helper), updates: Mutex::new(found), alerts: Mutex::new(alerts), upgrade_ready: Mutex::new(vec![]), late: Mutex::new(vec![]), installed: Mutex::new(vec![]), fail_install: Mutex::new(vec![]), fail_eject: Mutex::new(vec![]), fail_ssh: Mutex::new(vec![]), lose_ssh: Mutex::new(vec![]), stuck_extra: Mutex::new(vec![]), no_clean: Mutex::new(vec![]), beta_installed: Mutex::new(vec![]) }
     }
 
     /// New VM from one of the user's templates: the calls a real server gets, with made-up answers.
@@ -7767,13 +7876,15 @@ impl Connection for DemoConnection {
         std::thread::sleep(Duration::from_millis(300));
         let d = self.data.lock().unwrap();
         let other = d.hosts.iter().any(|h| h.rref != host && h.enabled && h.live);
+        let extra = self.stuck_extra.lock().unwrap().clone();
         Ok(d.vms
             .iter()
             .filter(|v| v.host.as_deref() == Some(host) && matches!(v.power, PowerState::Running | PowerState::Paused))
             .filter_map(|v| match (v.storage_host.as_deref() == Some(host), other) {
+                _ if extra.iter().any(|e| e.0 == v.rref && e.1 == "VM_MIGRATE_BLOCKED") => Some((v.rref.clone(), "VM_MIGRATE_BLOCKED".to_string())),
                 (true, _) => Some((v.rref.clone(), format!("VM_REQUIRES_SR {} {}", v.rref, v.disks.first().map_or("", |x| x.sr.as_str())))),
                 (false, false) => Some((v.rref.clone(), "NO_HOSTS_AVAILABLE".to_string())),
-                _ => None,
+                _ => extra.iter().find(|e| e.0 == v.rref).map(|e| (v.rref.clone(), e.1.clone())),
             })
             .collect())
     }
@@ -7781,31 +7892,7 @@ impl Connection for DemoConnection {
         self.evacuate_host(host, stop).map(|(stopped, moved)| (stopped, moved.len()))
     }
     fn evacuate_host(&self, host: &str, stop: bool) -> Result<(Vec<String>, Vec<String>), ApiError> {
-        if !stop {
-            let stuck = self.vms_blocking_evacuation(host)?;
-            if !stuck.is_empty() {
-                return Err(ApiError { code: "VMS_CANT_MOVE".into(), details: stuck.into_iter().map(|s| s.0).collect() });
-            }
-        }
-        said("host.evacuate", &[json!(host)]);
-        std::thread::sleep(Duration::from_millis(1800));
-        let mut d = self.data.lock().unwrap();
-        let other = d.hosts.iter().find(|h| h.rref != host && h.enabled && h.live).map(|h| h.rref.clone());
-        let (mut stopped, mut moved) = (vec![], vec![]);
-        for v in d.vms.iter_mut().filter(|v| v.host.as_deref() == Some(host) && matches!(v.power, PowerState::Running | PowerState::Paused)) {
-            if v.storage_host.as_deref() == Some(host) || other.is_none() {
-                (v.power, v.host) = (PowerState::Halted, None);
-                stopped.push(v.rref.clone());
-            } else {
-                v.host = other.clone();
-                moved.push(v.rref.clone());
-            }
-        }
-        if let Some(h) = d.hosts.iter_mut().find(|h| h.rref == host) {
-            h.enabled = false;
-        }
-        recompute(&mut d);
-        Ok((stopped, moved))
+        self.evacuate_some(host, stop, None)
     }
     fn host_version(&self, host: &str) -> Result<(String, String), ApiError> {
         said("host.get_software_version", &[json!(host)]);
@@ -7934,17 +8021,13 @@ impl Connection for DemoConnection {
         Ok(())
     }
     fn enter_maintenance(&self, host: &str, stop: bool) -> Result<(Vec<String>, usize), ApiError> {
-        let before: Vec<String> = self.data.lock().unwrap().vms.iter().filter(|v| v.host.as_deref() == Some(host) && matches!(v.power, PowerState::Running | PowerState::Paused)).map(|v| v.rref.clone()).collect();
-        let (stopped, moved) = self.empty_host(host, stop)?;
-        said("host.add_to_other_config", &[json!(host), json!(MAINT), json!("true")]);
-        let mut d = self.data.lock().unwrap();
-        let uuid = |d: &PoolData, r: &String| d.vm(r).map(|v| v.uuid.clone());
-        let moved_ids: Vec<String> = before.iter().filter(|r| !stopped.contains(r)).filter_map(|r| uuid(&d, r)).collect();
-        let stopped_ids: Vec<String> = stopped.iter().filter_map(|r| uuid(&d, r)).collect();
-        if let Some(h) = d.hosts.iter_mut().find(|h| h.rref == host) {
-            (h.maintenance, h.maint_moved, h.maint_stopped) = (true, moved_ids, stopped_ids);
-        }
-        Ok((stopped, moved))
+        self.entered(host, stop, None)
+    }
+    fn enter_maintenance_with(&self, host: &str, shut: &[(String, bool)]) -> Result<(Vec<String>, usize), ApiError> {
+        self.entered(host, true, Some(shut))
+    }
+    fn can_shut_down_cleanly(&self, vm: &str) -> bool {
+        !self.no_clean.lock().unwrap().iter().any(|v| v == vm)
     }
     fn exit_maintenance(&self, host: &str, back: bool) -> Result<Vec<String>, ApiError> {
         said("host.enable", &[json!(host)]);
