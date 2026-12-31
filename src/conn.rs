@@ -2843,6 +2843,7 @@ impl Connection for RealConnection {
             pd.suspend_sr = Some(s(&r, "suspend_image_SR")).filter(|x| !x.is_empty() && x != "OpaqueRef:NULL");
             pd.crash_dump_sr = Some(s(&r, "crash_dump_SR")).filter(|x| !x.is_empty() && x != "OpaqueRef:NULL");
             pd.last_update_sync = parse_xen_time(&s(&r, "last_update_sync"));
+            pd.ha = b(&r, "ha_enabled");
         }
         // its update channel: the enabled repository that has updates (not the base one)
         if !repos.is_empty() {
@@ -6831,6 +6832,7 @@ impl Connection for DemoConnection {
     fn fetch(&self, _t: u64) -> Result<PoolData, ApiError> {
         std::thread::sleep(Duration::from_millis(150));
         let mut d = self.data.lock().unwrap().clone();
+        d.ha = *self.ha_on.lock().unwrap();
         // its storage's "fuller than" limits, as set; and whether the pool watches them itself
         // (SVM_DEMO_NO_SR_STATS: it can't, as for most kinds of storage)
         let limits = self.alerts.lock().unwrap().1.clone();

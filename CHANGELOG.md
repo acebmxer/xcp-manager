@@ -78,6 +78,25 @@ All notable changes to xcp-manager are listed here. The format follows
   on fails, it stays off and the result and the list of what's left say so plainly. Cancelling
   the question about VMs that can't move leaves it as it was. Both steps are in the progress list,
   and the Updates window says it will happen. The Rolling Pool Upgrade is unchanged.
+- XCP-ng updates ask first: Update on a server and Update the pool each show what will happen
+  (the servers in order, the coordinator first; how many updates, the beta ones included when
+  ticked; maintenance mode and the VMs moving and coming back; the restart; the ISOs ejected
+  first when ticked; high availability turned off and on again when it is on) and start only
+  when you confirm. Cancel or Esc changes nothing and goes back to the Updates window.
+- Schedule update works for an XCP-ng pool: next to Update the pool, pick a day and time, with
+  the option to keep the computer awake. Scheduling shows what Update the pool would do, plus the
+  day and time and what the schedule needs, and asks you to confirm; it doesn't ask again when
+  it starts. At that time the servers' updates are read again (the beta ones too, over SSH, if
+  Include beta updates was ticked when scheduled) and the same rolling update runs: coordinator
+  first, maintenance mode, always restarted, high availability off and on, all the usual checks
+  and refusals. Eject ISOs is kept as ticked when scheduled. If nothing is waiting it says so in
+  Activities and changes nothing. The app has to be open and connected then; a VM that can't
+  move brings up its question before any server is touched, and the update waits for your
+  answer. A time that passes with the app closed or the computer asleep is treated as for
+  XenServer: it doesn't start hours late, and says why. The Updates window shows, changes and
+  cancels it; updating the pool by hand cancels it. The saved schedule holds only the day and
+  time, the server's address and the two ticks, never a password: SSH for beta updates uses the
+  login's password the app already holds while connected.
 - View only: nothing that changes a server or a VM is sent, and consoles take no
   keys or clicks. It is on until turned off in Settings.
 - A Linux AppImage, packages for Fedora (`.rpm`), Debian and Ubuntu (`.deb`) and Arch

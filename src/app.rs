@@ -213,6 +213,8 @@ enum Msg {
     PoolUpdatesRead { sid: u32, result: Result<PoolUpdates, ApiError> },
     /// What each server of an XCP-ng pool has waiting (see `poll_xcp_updates`).
     XcpUpdatesRead { sid: u32, hosts: Vec<HostPackages> },
+    /// The same, read for a scheduled update that's starting (kept apart from the Updates window's).
+    XcpScheduledRead { sid: u32, hosts: Vec<HostPackages> },
     PoolSynced { sid: u32, log: usize, result: Result<String, ApiError> },
     PoolUpdated { sid: u32, log: usize, result: Result<String, String> },
     /// An update waits to be told what to do with VMs that can't move.
@@ -568,6 +570,44 @@ impl Tab {
     }
 }
 
+/// What each server (reference, whether it's on) of an XCP-ng pool has waiting, all asked at once
+/// (so the slowest decides); the beta ones too, over SSH, when `beta`. Nothing is installed.
+fn read_xcp_hosts(conn: &dyn Connection, hosts: &[(String, bool)], beta: bool) -> Vec<HostPackages> {
+    std::thread::scope(|sc| {
+        let jobs: Vec<_> = hosts
+            .iter()
+            .map(|(r, up)| {
+                sc.spawn(move || HostPackages {
+                    host: r.clone(),
+                    result: if *up {
+                        conn.host_packages(r).map_err(|e| crate::conn::packages_error(&e)).and_then(|normal| {
+                            if !beta {
+                                return Ok(normal);
+                            }
+                            // (the beta ones are only seen over SSH)
+                            conn.beta_packages(r).map(|b| crate::beta::merge(normal, b)).map_err(|e| format!("The beta updates couldn't be read: {}", e.message()))
+                        })
+                    } else {
+                        Err("It's off.".into())
+                    },
+                })
+            })
+            .collect();
+        jobs.into_iter().zip(hosts).map(|(j, (r, _))| j.join().unwrap_or_else(|_| HostPackages { host: r.clone(), result: Err("Reading it failed.".into()) })).collect()
+    })
+}
+
+/// What an XCP-ng update confirmation is for: one server (its reference), or the pool (and whether
+/// the ISOs are ejected first).
+#[derive(Clone)]
+enum XcpAsk {
+    Host(String),
+    Pool { eject: bool },
+    /// The pool's update to come at a time: when, whether the computer is kept awake, whether the
+    /// ISOs are ejected.
+    Schedule { at: i64, awake: bool, eject: bool },
+}
+
 enum Dialog {
     None,
     /// A snapshot schedule (new or to change); the one some VMs are on.
@@ -597,6 +637,9 @@ enum Dialog {
     ExportMany(Box<ExportManyDialog>),
     /// A pool's updates: what's waiting, fetching, installing.
     PoolUpdate(Box<PoolUpdateDialog>),
+    /// Before an XCP-ng server's or pool's update starts: what it will do (the Updates window it came
+    /// from is kept, to go back to).
+    ConfirmXcpUpdate { back: Box<PoolUpdateDialog>, sid: u32, ask: XcpAsk, title: String, lines: Vec<String>, go: String },
     /// VMs that can't move while their server updates: what to do with each (the update waits).
     StuckVms(Box<crate::pool_update::StuckDialog>),
     /// A pool's Rolling Pool Upgrade, to a new version (pool_upgrade.rs).
@@ -1044,6 +1087,10 @@ pub struct App {
     /// again when it closes).
     xcp_beta: HashSet<u32>,
     xcp_updates_busy: HashMap<u32, Instant>,
+    /// What a scheduled XCP-ng update read when its time came (with the choices it was scheduled
+    /// with), and the pools it's reading for.
+    xcp_sched_reads: HashMap<u32, (Instant, Vec<HostPackages>)>,
+    xcp_sched_busy: HashSet<u32>,
     pool_syncing: HashSet<u32>,
     pool_sync_error: HashMap<u32, String>,
     pool_runs: HashMap<u32, Arc<UpdateRun>>,
@@ -1211,6 +1258,8 @@ impl App {
             xcp_updates: HashMap::new(),
             xcp_beta: HashSet::new(),
             xcp_updates_busy: HashMap::new(),
+            xcp_sched_reads: HashMap::new(),
+            xcp_sched_busy: HashSet::new(),
             pool_syncing: HashSet::new(),
             pool_sync_error: HashMap::new(),
             pool_runs: HashMap::new(),
@@ -1980,12 +2029,37 @@ impl App {
         }
     }
 
+    /// Reads what each server of an XCP-ng pool has waiting, in the background, for a scheduled
+    /// update (the beta ones too, over SSH, if it was scheduled with them).
+    fn read_xcp_for_schedule(&mut self, sid: u32, beta: bool, ctx: &egui::Context) {
+        if !self.xcp_sched_busy.insert(sid) {
+            return;
+        }
+        let Some(s) = self.server(sid) else {
+            self.xcp_sched_busy.remove(&sid);
+            return;
+        };
+        let mut hs: Vec<&HostInfo> = s.data.iter().flat_map(|d| d.hosts.iter()).collect();
+        hs.sort_by_key(|h| (!h.is_master, h.name.to_lowercase()));
+        let hosts: Vec<(String, bool)> = hs.iter().map(|h| (h.rref.clone(), h.is_up())).collect();
+        let conn = s.conn.clone();
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let found = read_xcp_hosts(conn.as_ref(), &hosts, beta);
+            let _ = tx.send(Msg::XcpScheduledRead { sid, hosts: found });
+            ctx.request_repaint();
+        });
+    }
+
     /// While the Updates window shows an XCP-ng pool, what each of its servers has waiting is read
     /// (through the server's own updater plugin; nothing is installed), once, and again when it's
     /// older than the pools' own reads or when asked.
     fn poll_xcp_updates(&mut self, ctx: &egui::Context) {
         let Dialog::PoolUpdate(d) = &self.dialog else {
-            self.xcp_beta.clear();
+            // (the beta tick stays while a question about the update is up)
+            if !matches!(self.dialog, Dialog::ConfirmXcpUpdate { .. } | Dialog::StuckVms(_)) {
+                self.xcp_beta.clear();
+            }
             return;
         };
         let sid = d.sid;
@@ -2006,30 +2080,7 @@ impl App {
         self.xcp_updates_busy.insert(sid, Instant::now());
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            // (each server asks its repositories: all at once, so the slowest decides)
-            let found: Vec<HostPackages> = std::thread::scope(|sc| {
-                let jobs: Vec<_> = hosts
-                    .iter()
-                    .map(|(r, up)| {
-                        let conn = &conn;
-                        sc.spawn(move || HostPackages {
-                            host: r.clone(),
-                            result: if *up {
-                                conn.host_packages(r).map_err(|e| crate::conn::packages_error(&e)).and_then(|normal| {
-                                    if !beta {
-                                        return Ok(normal);
-                                    }
-                                    // (the beta ones are only seen over SSH)
-                                    conn.beta_packages(r).map(|b| crate::beta::merge(normal, b)).map_err(|e| format!("The beta updates couldn't be read: {}", e.message()))
-                                })
-                            } else {
-                                Err("It's off.".into())
-                            },
-                        })
-                    })
-                    .collect();
-                jobs.into_iter().zip(&hosts).map(|(j, (r, _))| j.join().unwrap_or_else(|_| HostPackages { host: r.clone(), result: Err("Reading it failed.".into()) })).collect()
-            });
+            let found = read_xcp_hosts(conn.as_ref(), &hosts, beta);
             let _ = tx.send(Msg::XcpUpdatesRead { sid, hosts: found });
             ctx.request_repaint();
         });
@@ -2086,6 +2137,7 @@ impl App {
             status: if xcp { Some(self.xcp_status(sid)) } else { self.pool_update_status(sid) },
             xcp_found: self.xcp_updates.get(&sid).map(|(_, f)| f.clone()),
             beta: self.xcp_beta.contains(&sid),
+            ha: d.map_or(false, |d| d.ha),
             in_maintenance: d.map(|d| d.hosts.iter().filter(|h| h.maintenance).map(|h| h.rref.clone()).collect()).unwrap_or_default(),
             isos: d.map(|d| crate::isolib::mounted_isos(d, true).into_iter().map(|x| crate::pool_update::IsoVm { vm: x.vm, name: x.name, iso: x.iso }).collect()).unwrap_or_default(),
             xcp_reading: self.xcp_updates_busy.get(&sid).map(|t| t.elapsed()),
@@ -2216,6 +2268,9 @@ impl App {
         let sid = sid.ok_or("the app wasn't connected to the pool")?;
         let s = self.server(sid).filter(|s| s.state == ConnState::Connected).ok_or("the pool didn't answer")?;
         let (server, d) = (s.name(), s.data.as_ref().ok_or("the pool didn't answer")?);
+        if let Some(c) = x.xcp {
+            return self.start_scheduled_xcp(sid, &server, c, since, ctx);
+        }
         if d.update_channel.is_none() || d.last_update_sync.is_none() {
             return Err("the pool has no updates fetched from its channel".into());
         }
@@ -2247,6 +2302,43 @@ impl App {
         Ok(())
     }
 
+    /// An XCP-ng pool's scheduled update whose time has come: what each server has waiting is read
+    /// now (with the beta ones, if it was scheduled with them), then the same rolling update as
+    /// Update the pool, with the ISOs ejected if so scheduled. It doesn't ask again: it was asked
+    /// when scheduled. Nothing waiting: it says so and changes nothing.
+    fn start_scheduled_xcp(&mut self, sid: u32, server: &str, c: update_schedule::XcpChoices, since: i64, ctx: &egui::Context) -> Result<(), String> {
+        if crate::conn::view_only() {
+            return Err("View only was on in Settings".into());
+        }
+        if self.pool_runs.get(&sid).map_or(false, |r| r.ended().is_none()) || self.pool_upgrades.get(&sid).map_or(false, |r| r.steps.ended().is_none()) {
+            return Err("another update of the pool was under way".into());
+        }
+        // its servers as they are now: a read from before its time is read again
+        let fresh = self.xcp_sched_reads.get(&sid).map_or(false, |(t, _)| (t.elapsed().as_secs() as i64) <= unix_now() - since);
+        if !fresh {
+            self.xcp_sched_reads.remove(&sid);
+            self.read_xcp_for_schedule(sid, c.beta, ctx);
+            return Err("its servers' updates were still being read".into());
+        }
+        let found = self.xcp_sched_reads.remove(&sid).map(|r| r.1).unwrap_or_default();
+        let mut view = self.pool_view(sid);
+        (view.xcp_found, view.beta) = (Some(found), c.beta);
+        match view.xcp_pool_plan(c.eject) {
+            Ok(plan) => {
+                self.unseen_runs.insert(sid);
+                self.update_xcp_pool_with(sid, plan, ctx);
+            }
+            Err(why) if why == crate::pool_update::NOTHING_WAITING => self.notice(sid, server, None, server, &format!("{}'s scheduled update had nothing to install: every server is up to date", server), "Done"),
+            // (a server off, one that couldn't be read, one in maintenance mode: tried again for a while)
+            Err(why) => {
+                self.xcp_sched_reads.remove(&sid);
+                return Err(why.trim_end_matches('.').to_string());
+            }
+        }
+        self.show_scheduled = Some(sid);
+        Ok(())
+    }
+
     /// Fetches a pool's latest updates from its channel, in the background.
     fn sync_pool(&mut self, sid: u32, ctx: &egui::Context) {
         let Some((conn, server)) = self.server(sid).map(|s| (s.conn.clone(), s.name())) else { return };
@@ -2263,6 +2355,39 @@ impl App {
             let _ = tx.send(Msg::PoolSynced { sid, log, result });
             ctx.request_repaint();
         });
+    }
+
+    /// Puts what an XCP-ng update will do to you before it starts (nothing happens till you
+    /// confirm); the Updates window comes back either way.
+    fn ask_xcp_update(&mut self, sid: u32, ask: XcpAsk) {
+        if crate::conn::view_only() {
+            return;
+        }
+        let view = self.pool_view(sid);
+        let (title, lines, go) = match &ask {
+            XcpAsk::Host(host) => {
+                let Some(name) = view.hosts.iter().find(|h| h.0 == *host).map(|h| h.1.clone()) else { return };
+                let updates = view.xcp_found.as_ref().and_then(|f| f.iter().find(|h| h.host == *host)).and_then(|h| h.result.as_ref().ok()).map_or(0, |p| p.len());
+                (format!("Update {}?", name), crate::pool_update::confirm_host(&name, updates, view.beta, view.ha), format!("Update {}", name))
+            }
+            XcpAsk::Pool { eject } => {
+                let Ok(plan) = view.xcp_pool_plan(*eject) else { return };
+                ("Update the pool?".to_string(), crate::pool_update::confirm_pool(&plan, view.ha), "Update the pool".to_string())
+            }
+            XcpAsk::Schedule { at, awake, eject } => {
+                let Ok(plan) = view.xcp_pool_plan(*eject) else { return };
+                let when = update_schedule::when(*at, unix_now());
+                (format!("Update the pool {}?", when), crate::pool_update::confirm_scheduled(&plan, view.ha, &when, *awake), "Schedule update".to_string())
+            }
+        };
+        let back = match std::mem::replace(&mut self.dialog, Dialog::None) {
+            Dialog::PoolUpdate(d) => d,
+            other => {
+                self.dialog = other;
+                return;
+            }
+        };
+        self.dialog = Dialog::ConfirmXcpUpdate { back, sid, ask, title, lines, go };
     }
 
     /// Who an XCP-ng update asks about VMs that can't move: the question comes up in a window, the
@@ -2348,6 +2473,14 @@ impl App {
             return;
         }
         let Ok(plan) = self.pool_view(sid).xcp_pool_plan(eject) else { return };
+        self.update_xcp_pool_with(sid, plan, ctx);
+    }
+
+    /// The same, as `plan` says (a scheduled update's, made from what it read when its time came).
+    fn update_xcp_pool_with(&mut self, sid: u32, plan: crate::pool_update::XcpPoolPlan, ctx: &egui::Context) {
+        if crate::conn::view_only() || self.pool_runs.get(&sid).map_or(false, |r| r.ended().is_none()) {
+            return;
+        }
         let Some((conn, server)) = self.server(sid).map(|s| (s.conn.clone(), s.name())) else { return };
         let log = self.add_log(sid, &server, None, &server, &format!("Updating {} (rolling)", server), "In progress");
         self.if_closed(log, "It stops after the step under way: the servers after it aren't updated, and the one under way may be left in maintenance mode with its VMs on the other servers (Exit Maintenance Mode, on its page, brings them back).".into());
@@ -4412,6 +4545,10 @@ impl App {
                     let result = result.map_err(|e| if e.code == "NO_REPOSITORY_ENABLED" { "its update channel hasn't been fetched from yet".to_string() } else { e.message() });
                     self.pool_updates.insert(sid, (Instant::now(), result));
                 }
+                Msg::XcpScheduledRead { sid, hosts } => {
+                    self.xcp_sched_busy.remove(&sid);
+                    self.xcp_sched_reads.insert(sid, (Instant::now(), hosts));
+                }
                 Msg::XcpUpdatesRead { sid, hosts } => {
                     self.xcp_updates_busy.remove(&sid);
                     self.xcp_updates.insert(sid, (Instant::now(), hosts));
@@ -4749,7 +4886,7 @@ impl App {
                     if shot && is_demo {
                         match self.shot_show.as_str() {
                             "home" | "iso-library" | "vm-storage" | "new-storage" | "new-storage-inside" | "new-storage-error" => self.select("root".into()),
-                            "storage" | "pool" | "pool-details" | "pool-updates" | "pool-updates-xcp" | "pool-updates-beta" | "pool-stuck-vms" | "pool-updating" | "pool-update-stopped" | "pool-update-schedule" | "pool-update-scheduled" | "pool-update-missed" | "pool-upgrade" | "pool-upgrade-checked" | "pool-upgrade-blocked" | "pool-upgrading" | "pool-upgrade-by-hand" | "status-report" | "root-password" | "pool-actions" | "helper" => self.select(format!("srv:{}", id)),
+                            "storage" | "pool" | "pool-details" | "pool-updates" | "pool-updates-xcp" | "pool-updates-beta" | "pool-stuck-vms" | "pool-confirm" | "pool-confirm-schedule" | "pool-update-due" | "pool-updating" | "pool-update-stopped" | "pool-update-schedule" | "pool-update-scheduled" | "pool-update-missed" | "pool-upgrade" | "pool-upgrade-checked" | "pool-upgrade-blocked" | "pool-upgrading" | "pool-upgrade-by-hand" | "status-report" | "root-password" | "pool-actions" | "helper" => self.select(format!("srv:{}", id)),
                             "isos" | "iso-disconnect" | "iso-delete" | "iso-describe" | "iso-upload" | "iso-upload-choose" | "iso-upload-web" | "iso-upload-done" | "sr-unmounted" | "sr-detached" | "sr-auto-repair" | "sr-repair-failed" => self.select(format!("sr:{}:sr-iso", id)),
                             "search" | "logs" => self.select("root".into()),
                             "host-down" => self.select(format!("host:{}:host-b", id)),
@@ -9480,6 +9617,7 @@ impl App {
         let mut delete_iso: Option<(u32, String, String, String)> = None;
         let mut eject_all: Option<Vec<(u32, String, String)>> = None;
         let mut stuck_answer: Option<bool> = None;
+        let mut xcp_confirmed: Option<bool> = None;
         // from the Delete VM question: server, VM, its name, whether its disks go too
         let mut delete_vm: Option<(u32, String, String, bool)> = None;
         // from the snapshot dialogs: take one (server, VM, name, description, memory), revert to
@@ -9696,6 +9834,27 @@ impl App {
             }
             Dialog::StuckVms(d) => {
                 stuck_answer = d.ui(ctx, &pal);
+            }
+            Dialog::ConfirmXcpUpdate { title, lines, go, .. } => {
+                dialog_window(ctx, "Update").show(ctx, |ui| {
+                    ui.set_width(460.0);
+                    ui.label(title.as_str());
+                    ui.add_space(8.0);
+                    for l in lines.iter() {
+                        ui.add(egui::Label::new(egui::RichText::new(l.as_str()).color(pal.ink_soft)).wrap());
+                        ui.add_space(4.0);
+                    }
+                    ui.add_space(8.0);
+                    dialog_buttons(ui, |ui| {
+                        // Esc or Cancel change nothing; only a click on the button starts it
+                        if dialog_button(ui, &pal, "close", "Cancel", Look::Plain, true) || ui.input(|i| i.key_pressed(Key::Escape)) {
+                            xcp_confirmed = Some(false);
+                        }
+                        if dialog_button(ui, &pal, "download", go.as_str(), Look::Primary, true) {
+                            xcp_confirmed = Some(true);
+                        }
+                    });
+                });
             }
             Dialog::PoolUpgrade(d) => {
                 if let Some(v) = &upgrade_view {
@@ -10920,23 +11079,27 @@ impl App {
             PoolUpdateAction::UpdateHost(host) => {
                 if let Dialog::PoolUpdate(d) = &self.dialog {
                     let sid = d.sid;
-                    self.unseen_runs.remove(&sid);
-                    self.update_xcp_host(sid, &host, ctx);
+                    self.ask_xcp_update(sid, XcpAsk::Host(host));
                 }
             }
             PoolUpdateAction::UpdatePool { eject } => {
                 if let Dialog::PoolUpdate(d) = &self.dialog {
                     let sid = d.sid;
-                    self.unseen_runs.remove(&sid);
-                    self.update_xcp_pool(sid, eject, ctx);
+                    self.ask_xcp_update(sid, XcpAsk::Pool { eject });
                 }
             }
             PoolUpdateAction::Schedule { at, restart, stuck, awake } => {
                 if let Dialog::PoolUpdate(d) = &self.dialog {
                     let sid = d.sid;
                     if let Some(host) = self.server(sid).map(|s| s.conn.hostname()) {
-                        self.schedule_update(sid, Scheduled { host, at, restart, stuck, awake, missed: None });
+                        self.schedule_update(sid, Scheduled { host, at, restart, stuck, awake, missed: None, xcp: None });
                     }
+                }
+            }
+            PoolUpdateAction::ScheduleXcp { at, awake, eject } => {
+                if let Dialog::PoolUpdate(d) = &self.dialog {
+                    let sid = d.sid;
+                    self.ask_xcp_update(sid, XcpAsk::Schedule { at, awake, eject });
                 }
             }
             PoolUpdateAction::Unschedule => {
@@ -11084,6 +11247,35 @@ impl App {
         }
         for (sid, sr, host) in checks {
             self.check_sr(sid, sr, host, ctx);
+        }
+        if let Some(yes) = xcp_confirmed {
+            if let Dialog::ConfirmXcpUpdate { .. } = &self.dialog {
+                if let Dialog::ConfirmXcpUpdate { back, sid, ask, .. } = std::mem::replace(&mut self.dialog, Dialog::None) {
+                    self.dialog = Dialog::PoolUpdate(back);
+                    if yes {
+                        if !matches!(ask, XcpAsk::Schedule { .. }) {
+                            self.unseen_runs.remove(&sid);
+                        }
+                        match ask {
+                            XcpAsk::Host(host) => self.update_xcp_host(sid, &host, ctx),
+                            XcpAsk::Pool { eject } => {
+                                // (done by hand: not again at its time)
+                                if let Some(host) = self.schedule_of(sid).map(|x| x.host.clone()) {
+                                    self.set_schedule(&host, None);
+                                }
+                                self.update_xcp_pool(sid, eject, ctx)
+                            }
+                            XcpAsk::Schedule { at, awake, eject } => {
+                                let beta = self.xcp_beta.contains(&sid);
+                                if let Some(host) = self.server(sid).map(|s| s.conn.hostname()) {
+                                    let xcp = Some(update_schedule::XcpChoices { eject, beta });
+                                    self.schedule_update(sid, Scheduled { host, at, restart: true, stuck: crate::pool_update::Stuck::Keep, awake, missed: None, xcp });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         if let Some(yes) = stuck_answer {
             if let Dialog::StuckVms(d) = &mut self.dialog {
@@ -11568,6 +11760,32 @@ impl eframe::App for App {
                 }
                 "pool-updates" | "pool-updating" | "pool-update-stopped" | "pool-updates-xcp" => out.push(Intent::PoolUpdates(sel.sid)),
                 // the question about VMs that can't move
+                "pool-confirm" => {
+                    if let Some(sid) = sel.sid {
+                        self.dialog = Dialog::PoolUpdate(Box::new(PoolUpdateDialog::new(sid, None)));
+                        self.ask_xcp_update(sid, XcpAsk::Host("host-a".into()));
+                    }
+                }
+                // its time has just come
+                "pool-update-due" => {
+                    if let Some((sid, host)) = sel.sid.and_then(|sid| self.server(sid)).map(|s| (s.id, s.conn.hostname())) {
+                        self.keychain.get_or_insert(false);
+                        let xcp = Some(update_schedule::XcpChoices { eject: true, beta: false });
+                        self.set_schedule(&host, Some(Scheduled { host: host.clone(), at: unix_now() - 10, restart: true, stuck: crate::pool_update::Stuck::Keep, awake: false, missed: None, xcp }));
+                        out.push(Intent::PoolUpdates(Some(sid)));
+                    }
+                }
+                "pool-confirm-schedule" => {
+                    if let Some(sid) = sel.sid {
+                        self.dialog = Dialog::PoolUpdate(Box::new(PoolUpdateDialog::new(sid, None)));
+                        // (what the servers have waiting, as the Updates window would have read it)
+                        if let Some((conn, hosts)) = self.server(sid).map(|s| (s.conn.clone(), s.data.iter().flat_map(|d| d.hosts.iter().map(|h| h.rref.clone())).collect::<Vec<_>>())) {
+                            let found = hosts.into_iter().map(|h| HostPackages { result: conn.host_packages(&h).map_err(|e| e.message()), host: h }).collect();
+                            self.xcp_updates.insert(sid, (Instant::now(), found));
+                        }
+                        self.ask_xcp_update(sid, XcpAsk::Schedule { at: unix_now() + 16 * 3600, awake: true, eject: true });
+                    }
+                }
                 "pool-stuck-vms" => {
                     use crate::pool_update::StuckVm;
                     let v = |vm: &str, name: &str, why: &str, carryable: bool, clean: bool| StuckVm { vm: vm.into(), name: name.into(), host: "host-b".into(), host_name: "demo-host-02".into(), why: why.into(), carryable, clean };
@@ -11590,7 +11808,7 @@ impl eframe::App for App {
                     if let Some((sid, host)) = sel.sid.and_then(|sid| self.server(sid)).map(|s| (s.id, s.conn.hostname())) {
                         let missed = (self.shot_show == "pool-update-missed").then(|| "the app was closed, or this computer was asleep".to_string());
                         let at = unix_now() + if missed.is_some() { -5 * 3600 } else { 16 * 3600 };
-                        self.set_schedule(&host, Some(Scheduled { host: host.clone(), at: at - at.rem_euclid(3600), restart: true, stuck: crate::pool_update::Stuck::Carry, awake: true, missed }));
+                        self.set_schedule(&host, Some(Scheduled { host: host.clone(), at: at - at.rem_euclid(3600), restart: true, stuck: crate::pool_update::Stuck::Carry, awake: true, missed, xcp: self.pool_view(sid).xcp.then_some(update_schedule::XcpChoices { eject: true, beta: false }) }));
                         out.push(Intent::PoolUpdates(Some(sid)));
                     }
                 }

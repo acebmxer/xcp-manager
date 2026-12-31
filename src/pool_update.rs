@@ -713,6 +713,59 @@ fn ha_restore(conn: &dyn Connection, r: &UpdateRun) -> Option<String> {
     stay_off(format!("turning it on failed: {}", last))
 }
 
+/// What a server's Update will do, for the question before it starts: only the lines that apply.
+pub fn confirm_host(name: &str, updates: usize, beta: bool, ha: bool) -> Vec<String> {
+    let mut l = vec![];
+    let with_beta = if beta { ", the beta ones included (over SSH, as root)" } else { "" };
+    l.push(match updates {
+        0 => "It has no updates waiting: it only restarts.".to_string(),
+        1 => format!("1 update is installed{}.", with_beta),
+        n => format!("{} updates are installed{}.", n, with_beta),
+    });
+    l.push(format!("{} goes into maintenance mode: its VMs move to the other servers, and come back to it afterwards.", name));
+    l.push(format!("{} restarts, and is back in a few minutes.", name));
+    if ha {
+        l.push("High availability is turned off for the update and on again afterwards.".into());
+    }
+    l
+}
+
+/// What Update the pool will do: the servers in order, and the same lines for them all.
+pub fn confirm_pool(plan: &XcpPoolPlan, ha: bool) -> Vec<String> {
+    let mut l = vec![];
+    let order: Vec<String> = plan.hosts.iter().enumerate().map(|(i, h)| format!("{}{}", h.name, if i == 0 { " (coordinator)" } else { "" })).collect();
+    l.push(format!("Servers, one after the other in this order: {}.", order.join(", ")));
+    let n: usize = plan.hosts.iter().map(|h| h.updates).sum();
+    let beta = plan.hosts.iter().any(|h| h.beta);
+    if n > 0 {
+        l.push(format!("{} update{} installed in all{}.", n, if n == 1 { " is" } else { "s are" }, if beta { ", the beta ones included (over SSH, as root)" } else { "" }));
+    }
+    if plan.eject && !plan.isos.is_empty() {
+        l.push(format!("The ISOs mounted in {} running VM{} are ejected first, and aren't mounted again.", plan.isos.len(), if plan.isos.len() == 1 { "" } else { "s" }));
+    }
+    l.push("Each goes into maintenance mode in its turn: its VMs move to the other servers, and come back to it afterwards.".into());
+    l.push("Each restarts, and is back in a few minutes.".into());
+    if ha {
+        l.push("High availability is turned off for the update and on again afterwards.".into());
+    }
+    if !plan.skipped.is_empty() {
+        l.push(format!("Not touched, nothing waiting: {}.", plan.skipped.join(", ")));
+    }
+    l
+}
+
+/// What a scheduled update of the pool will do: the day and time, what it needs, then what Update
+/// the pool says (as the servers stand now: what's waiting is read again when it starts, and it
+/// asks nothing more then).
+pub fn confirm_scheduled(plan: &XcpPoolPlan, ha: bool, when: &str, awake: bool) -> Vec<String> {
+    let mut l = vec![format!("It starts {}, and doesn't ask again then.", when)];
+    l.push(format!("This app must be open and connected to the pool then{}. If it isn't, the update doesn't start and says why.", if awake { ", on this computer, which is kept awake till then" } else { ", on a computer that's awake" }));
+    l.push("What's waiting is read again at that time: it updates what it finds then, or says there was nothing.".into());
+    l.push("If a VM can't move off a server, it asks you before any server is touched, and waits for your answer.".into());
+    l.extend(confirm_pool(plan, ha));
+    l
+}
+
 /// The running VMs that can't move off a server, as the question to you puts them.
 fn stuck_vms(conn: &dyn Connection, p: &HostPlan) -> Result<Vec<StuckVm>, crate::conn::ApiError> {
     let name = |vm: &str| p.vm_names.iter().find(|v| v.0 == vm).map_or(vm.to_string(), |v| v.1.clone());
@@ -1245,6 +1298,8 @@ pub struct PoolView {
     pub isos: Vec<IsoVm>,
     /// Beta updates are included (accepted in the warning): read and installed over SSH.
     pub beta: bool,
+    /// High availability is on for the pool.
+    pub ha: bool,
     pub xcp_reading: Option<Duration>,
     pub status: Option<(String, Standing)>,
     pub found: Option<Result<PoolUpdates, String>>,
@@ -1274,6 +1329,9 @@ pub struct PoolView {
     pub waiting: Option<String>,
 }
 
+/// Why there's no plan for a pool whose servers have nothing waiting (and none to restart).
+pub const NOTHING_WAITING: &str = "Nothing is waiting on any server.";
+
 impl PoolView {
     /// What a rolling update of the whole pool would do, or why it can't be started now: every
     /// server must be on, read, and not in maintenance mode, and something must be waiting.
@@ -1298,7 +1356,7 @@ impl PoolView {
             }
         }
         if hosts.is_empty() {
-            return Err("Nothing is waiting on any server.".into());
+            return Err(NOTHING_WAITING.into());
         }
         Ok(XcpPoolPlan { hosts, skipped, eject, isos: self.isos.clone() })
     }
@@ -1383,6 +1441,9 @@ pub enum PoolUpdateAction {
     /// Install them at a time of its own (instead of the one it had): when, whether servers restart,
     /// what becomes of the VMs that can't move, whether this computer is kept awake.
     Schedule { at: i64, restart: bool, stuck: Stuck, awake: bool },
+    /// The same for an XCP-ng pool's rolling update (asked about first, with the day and time):
+    /// when, whether the computer is kept awake, whether ISOs are ejected first.
+    ScheduleXcp { at: i64, awake: bool, eject: bool },
     /// Forget the one it had.
     Unschedule,
     /// Open its Rolling Pool Upgrade, to a new version.
@@ -1461,7 +1522,7 @@ pub struct PoolUpdateDialog {
 impl PoolUpdateDialog {
     /// (With the pool's update to come, if any: its choices are the ones shown.)
     pub fn new(sid: u32, schedule: Option<&Scheduled>) -> PoolUpdateDialog {
-        PoolUpdateDialog { sid, restart: schedule.map_or(true, |x| x.restart), stuck: schedule.map_or(Stuck::Keep, |x| x.stuck), form: None, copied: None, eject: true, beta_warning: false }
+        PoolUpdateDialog { sid, restart: schedule.map_or(true, |x| x.restart), stuck: schedule.map_or(Stuck::Keep, |x| x.stuck), form: None, copied: None, eject: schedule.and_then(|x| x.xcp).map_or(true, |c| c.eject), beta_warning: false }
     }
 
     /// With the day and time being chosen (a check's screenshot).
@@ -1532,8 +1593,8 @@ impl PoolUpdateDialog {
                 }
             }
             // (nothing to choose a time for any more: installed meanwhile, or by hand)
-            let ready = v.run.is_none() && v.channel.is_some() && !v.xcp;
-            let nothing = matches!(v.found, Some(Ok(_))) && v.plan(self.restart, self.stuck).is_none();
+            let ready = v.run.is_none() && (v.channel.is_some() || v.xcp);
+            let nothing = if v.xcp { v.xcp_pool_plan(self.eject).err().as_deref() == Some(NOTHING_WAITING) } else { matches!(v.found, Some(Ok(_))) && v.plan(self.restart, self.stuck).is_none() };
             if !ready || nothing {
                 self.form = None;
             }
@@ -1549,7 +1610,16 @@ impl PoolUpdateDialog {
                     f.when_row(ui, pal, now());
                     f.computer(ui, pal);
                     ui.add_space(4.0);
-                    self.restarts(ui, pal, v);
+                    if v.xcp {
+                        let how = format!(
+                            "Updates every server that has something waiting then, the coordinator first, as Update the pool does: each in maintenance mode, restarted, then back. Beta updates: {}. ISOs ejected first: {}. If a VM can't move, it asks you before touching any server, and the update waits for your answer.",
+                            if v.beta { "included" } else { "not included" },
+                            if self.eject { "yes" } else { "no" }
+                        );
+                        ui.label(egui::RichText::new(how).size(12.5).color(pal.ink_soft));
+                    } else {
+                        self.restarts(ui, pal, v);
+                    }
                 }
             }
             // (a new version isn't an update: the other way)
@@ -1567,13 +1637,13 @@ impl PoolUpdateDialog {
             dialog_buttons(ui, |ui| {
                 let plan = v.plan(self.restart, self.stuck);
                 let off: Vec<&str> = v.hosts.iter().filter(|h| !h.2).map(|h| h.1.as_str()).collect();
-                let blocked = self.restart && self.stuck == Stuck::Keep && !v.stuck_now().is_empty();
+                let blocked = !v.xcp && self.restart && self.stuck == Stuck::Keep && !v.stuck_now().is_empty();
                 if let Some(f) = &self.form {
                     // (a server that's off now may be on by then: checked again as it starts)
-                    let can = f.ahead(now()) && !blocked;
+                    let can = f.ahead(now()) && !blocked && !(v.xcp && crate::conn::view_only());
                     let resp = ui.add_enabled_ui(can, |ui| dialog_button(ui, pal, "clock", "Schedule update", Look::Primary, can));
                     if resp.inner {
-                        action = PoolUpdateAction::Schedule { at: f.at(), restart: self.restart, stuck: self.stuck, awake: f.awake };
+                        action = if v.xcp { PoolUpdateAction::ScheduleXcp { at: f.at(), awake: f.awake, eject: self.eject } } else { PoolUpdateAction::Schedule { at: f.at(), restart: self.restart, stuck: self.stuck, awake: f.awake } };
                     }
                     if blocked {
                         resp.response.on_disabled_hover_text("Some VMs can't move off their server: see above");
@@ -1586,7 +1656,7 @@ impl PoolUpdateDialog {
                     return;
                 }
                 // (one to come already: changed, or cancelled, where it's said)
-                if ready && !v.to_come() {
+                if ready && !v.xcp && !v.to_come() {
                     let n = plan.as_ref().map_or(0, |p| p.hosts.iter().map(|h| h.updates).max().unwrap_or(0));
                     let what = match (&plan, n) {
                         (None, _) => "Install".to_string(),
@@ -1615,7 +1685,7 @@ impl PoolUpdateDialog {
                     action = PoolUpdateAction::Close;
                 }
             });
-            if back || matches!(action, PoolUpdateAction::Schedule { .. }) {
+            if back || matches!(action, PoolUpdateAction::Schedule { .. } | PoolUpdateAction::ScheduleXcp { .. }) {
                 self.form = None;
             }
         });
@@ -1639,11 +1709,16 @@ impl PoolUpdateDialog {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     ui.label(egui::RichText::new(format!("Scheduled for {}", when)).color(pal.ink));
-                    let how = match (x.restart, x.stuck) {
-                        (false, _) => "Servers aren't restarted.",
-                        (true, Stuck::Keep) => "Servers restart if they need it. If a VM can't move, nothing is updated.",
-                        (true, Stuck::Carry) => "Servers restart if they need it. VMs that can't move go with their disks.",
-                        (true, Stuck::ShutDown) => "Servers restart if they need it. VMs that can't move shut down meanwhile.",
+                    let xcp_how;
+                    let how = match (x.xcp, x.restart, x.stuck) {
+                        (Some(c), _, _) => {
+                            xcp_how = format!("One server at a time. Beta updates: {}. ISOs ejected: {}.", if c.beta { "included" } else { "not included" }, if c.eject { "yes" } else { "no" });
+                            xcp_how.as_str()
+                        }
+                        (None, false, _) => "Servers aren't restarted.",
+                        (None, true, Stuck::Keep) => "Servers restart if they need it. If a VM can't move, nothing is updated.",
+                        (None, true, Stuck::Carry) => "Servers restart if they need it. VMs that can't move go with their disks.",
+                        (None, true, Stuck::ShutDown) => "Servers restart if they need it. VMs that can't move shut down meanwhile.",
                     };
                     let more = match &v.waiting {
                         Some(why) => format!("It hasn't started yet: {}.", why),
@@ -1660,6 +1735,9 @@ impl PoolUpdateDialog {
                     }
                     if ui.link(egui::RichText::new("Change").size(13.0).color(pal.link)).clicked() {
                         (self.restart, self.stuck) = (x.restart, x.stuck);
+                        if let Some(c) = x.xcp {
+                            self.eject = c.eject;
+                        }
                         self.form = Some(Form::new(Some(x), now()));
                     }
                 });
@@ -1730,6 +1808,10 @@ impl PoolUpdateDialog {
             ui.horizontal(|ui| {
                 if dialog_button(ui, pal, "download", "Update the pool", Look::Primary, enabled) {
                     *action = PoolUpdateAction::UpdatePool { eject: self.eject };
+                }
+                // (one to come already: changed, or cancelled, where it's said)
+                if !v.to_come() && dialog_button(ui, pal, "clock", "Schedule update…", Look::Plain, enabled) {
+                    self.form = Some(Form::new(None, now()));
                 }
                 let why = if view_only { Some("View only is on (Settings): turn it off to install updates.".to_string()) } else { plan.as_ref().err().cloned() };
                 if let Some(why) = why {
@@ -2484,6 +2566,40 @@ mod tests {
         let said = run_host(&conn, &host_plan(&conn, "host-a"), &r, &|_, _| {}).unwrap();
         assert!(said.contains("High availability is still OFF") && said.contains("turning it on failed"), "{}", said);
         assert!(r.left().iter().any(|l| l.contains("1 server failure")), "{:?}", r.left());
+    }
+
+    /// What the question before an update says: only the lines that apply.
+    #[test]
+    fn the_confirmation_says_what_will_happen() {
+        let l = confirm_host("tico", 3, false, false);
+        assert_eq!(l.len(), 3, "{:?}", l);
+        assert!(l[0].starts_with("3 updates are installed.") && l[1].contains("maintenance mode") && l[2].contains("restarts"), "{:?}", l);
+        let l = confirm_host("tico", 1, true, true);
+        assert!(l[0].starts_with("1 update is installed, the beta ones included") && l.iter().any(|x| x.contains("High availability is turned off")), "{:?}", l);
+        assert!(confirm_host("tico", 0, false, false)[0].contains("only restarts"));
+        let conn = crate::conn::DemoConnection::new();
+        let mut plan = XcpPoolPlan { hosts: ["host-a", "host-b"].iter().map(|h| host_plan(&conn, h)).collect(), skipped: vec!["pico".into()], eject: true, isos: vec![IsoVm { vm: "v".into(), name: "n".into(), iso: "i".into() }] };
+        let l = confirm_pool(&plan, false);
+        assert!(l[0].contains("demo-host-01 (coordinator), demo-host-02") && l[1].starts_with("10 updates are installed in all."), "{:?}", l);
+        assert!(l.iter().any(|x| x.contains("ejected first, and aren't mounted again")) && l.iter().any(|x| x.contains("Not touched, nothing waiting: pico")));
+        assert!(!l.iter().any(|x| x.contains("High availability")) && !l.iter().any(|x| x.contains("beta")));
+        plan.eject = false;
+        plan.hosts[0].beta = true;
+        let l = confirm_pool(&plan, true);
+        assert!(!l.iter().any(|x| x.contains("ejected")) && l.iter().any(|x| x.contains("the beta ones included")) && l.iter().any(|x| x.contains("High availability is turned off")), "{:?}", l);
+    }
+
+    #[test]
+    fn the_scheduled_confirmation_has_the_time_and_what_it_needs() {
+        let conn = crate::conn::DemoConnection::new();
+        let plan = XcpPoolPlan { hosts: ["host-a", "host-b"].iter().map(|h| host_plan(&conn, h)).collect(), skipped: vec![], eject: false, isos: vec![] };
+        let l = confirm_scheduled(&plan, true, "Tomorrow, 30 Dec, 03:00", true);
+        assert!(l[0].contains("Tomorrow, 30 Dec, 03:00") && l[0].contains("doesn't ask again"), "{:?}", l);
+        assert!(l[1].contains("must be open") && l[1].contains("kept awake"), "{:?}", l);
+        assert!(l.iter().any(|x| x.contains("read again")) && l.iter().any(|x| x.contains("asks you before any server is touched")), "{:?}", l);
+        // then what Update the pool says
+        assert!(l.iter().any(|x| x.contains("demo-host-01 (coordinator)")) && l.iter().any(|x| x.contains("High availability is turned off")), "{:?}", l);
+        assert!(confirm_scheduled(&plan, false, "x", false)[1].contains("on a computer that's awake"));
     }
 
     /// A VM flagged not to migrate is only ever shut down, even when its disks are on its server's

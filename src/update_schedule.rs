@@ -32,6 +32,19 @@ pub struct Scheduled {
     pub awake: bool,
     /// Why it didn't start, once its time has passed without it.
     pub missed: Option<String>,
+    /// For an XCP-ng pool: the choices ticked when it was scheduled (None: XenServer's way, with
+    /// `restart` and `stuck`; an XCP-ng update always restarts, and asks about VMs that can't move
+    /// when it runs).
+    pub xcp: Option<XcpChoices>,
+}
+
+/// What was ticked when an XCP-ng pool's update was scheduled.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct XcpChoices {
+    /// Eject the ISOs in running VMs' drives first.
+    pub eject: bool,
+    /// Include the beta updates (read and installed over SSH).
+    pub beta: bool,
 }
 
 impl Scheduled {
@@ -46,7 +59,9 @@ impl Scheduled {
 }
 
 /// As the settings folder keeps them, one per line: server, time, whether servers restart, what
-/// becomes of the VMs that can't move, whether the computer is kept awake, why it was missed.
+/// becomes of the VMs that can't move, whether the computer is kept awake, why it was missed; an
+/// XCP-ng pool's has three more: "xcp", whether ISOs are ejected, whether beta updates are
+/// included. (No password or secret is ever kept here.)
 pub fn text(list: &[Scheduled]) -> String {
     let clean = |t: &str| t.replace(['\t', '\n', '\r'], " ");
     let yes = |b: bool| if b { "yes" } else { "no" };
@@ -57,7 +72,8 @@ pub fn text(list: &[Scheduled]) -> String {
                 Stuck::Carry => "carry",
                 Stuck::ShutDown => "shut-down",
             };
-            format!("{}\t{}\t{}\t{}\t{}\t{}\n", clean(&x.host), x.at, yes(x.restart), stuck, yes(x.awake), clean(x.missed.as_deref().unwrap_or_default()))
+            let more = x.xcp.map_or(String::new(), |c| format!("\txcp\t{}\t{}", yes(c.eject), yes(c.beta)));
+            format!("{}\t{}\t{}\t{}\t{}\t{}{}\n", clean(&x.host), x.at, yes(x.restart), stuck, yes(x.awake), clean(x.missed.as_deref().unwrap_or_default()), more)
         })
         .collect()
 }
@@ -72,7 +88,11 @@ pub fn parse(text: &str) -> Vec<Scheduled> {
     text.lines()
         .filter_map(|l| {
             let f: Vec<&str> = l.split('\t').collect();
-            let [host, at, restart, stuck, awake, missed] = f[..] else { return None };
+            let (host, at, restart, stuck, awake, missed, xcp) = match f[..] {
+                [host, at, restart, stuck, awake, missed] => (host, at, restart, stuck, awake, missed, None),
+                [host, at, restart, stuck, awake, missed, "xcp", eject, beta] => (host, at, restart, stuck, awake, missed, Some(XcpChoices { eject: yes(eject)?, beta: yes(beta)? })),
+                _ => return None,
+            };
             let stuck = match stuck {
                 "keep" => Stuck::Keep,
                 "carry" => Stuck::Carry,
@@ -81,7 +101,7 @@ pub fn parse(text: &str) -> Vec<Scheduled> {
             };
             let missed = Some(missed.trim().to_string()).filter(|m| !m.is_empty());
             (!host.trim().is_empty()).then_some(())?;
-            Some(Scheduled { host: host.trim().into(), at: at.parse().ok()?, restart: yes(restart)?, stuck, awake: yes(awake)?, missed })
+            Some(Scheduled { host: host.trim().into(), at: at.parse().ok()?, restart: yes(restart)?, stuck, awake: yes(awake)?, missed, xcp })
         })
         .collect()
 }
@@ -246,12 +266,23 @@ mod tests {
     #[test]
     fn kept_as_they_were() {
         let list = vec![
-            Scheduled { host: "192.168.1.2".into(), at: 1_798_524_000, restart: true, stuck: Stuck::ShutDown, awake: true, missed: None },
-            Scheduled { host: "lab".into(), at: 5, restart: false, stuck: Stuck::Carry, awake: false, missed: Some("the app was closed".into()) },
+            Scheduled { host: "192.168.1.2".into(), at: 1_798_524_000, restart: true, stuck: Stuck::ShutDown, awake: true, missed: None, xcp: None },
+            Scheduled { host: "lab".into(), at: 5, restart: false, stuck: Stuck::Carry, awake: false, missed: Some("the app was closed".into()), xcp: None },
+            Scheduled { host: "xcp".into(), at: 7, restart: true, stuck: Stuck::Keep, awake: true, missed: None, xcp: Some(XcpChoices { eject: false, beta: true }) },
         ];
         assert_eq!(parse(&text(&list)), list);
         // a line cut short, or with a word it doesn't know, never becomes an update
         assert_eq!(parse("192.168.1.2\t1798524000\tyes\nlab\tsoon\tyes\tkeep\tyes\t\nlab\t5\tyes\tstop\tyes\t\nlab\t5\tmaybe\tkeep\tyes\t\n\t5\tyes\tkeep\tyes\t\n"), vec![]);
+    }
+
+    #[test]
+    fn an_xcp_line_keeps_its_choices_and_nothing_secret() {
+        let x = Scheduled { host: "xcp".into(), at: 7, restart: true, stuck: Stuck::Keep, awake: true, missed: None, xcp: Some(XcpChoices { eject: true, beta: true }) };
+        assert_eq!(text(&[x.clone()]), "xcp\t7\tyes\tkeep\tyes\t\txcp\tyes\tyes\n");
+        // a line from before XCP-ng's were kept (six columns) is XenServer's; a seventh word that isn't "xcp", or a choice that isn't yes or no, is left out
+        assert_eq!(parse("lab\t5\tyes\tkeep\tyes\t\n")[0].xcp, None);
+        assert_eq!(parse("xcp\t7\tyes\tkeep\tyes\t\txen\tyes\tyes\nxcp\t7\tyes\tkeep\tyes\t\txcp\tyes\tmaybe\nxcp\t7\tyes\tkeep\tyes\t\txcp\tyes\n"), vec![]);
+        assert_eq!(parse(&text(&[x.clone()])), vec![x]);
     }
 
     #[test]
@@ -295,7 +326,7 @@ mod tests {
         let f = Form::new(None, now);
         assert!(f.at() >= now + 3600 && f.at() <= now + DAY + 3 * 3600, "{}", f.at() - now);
         // one to change shows its own; one missed, the next night's
-        let mut x = Scheduled { host: "lab".into(), at: now + 3 * DAY + 900, restart: true, stuck: Stuck::Keep, awake: false, missed: None };
+        let mut x = Scheduled { host: "lab".into(), at: now + 3 * DAY + 900, restart: true, stuck: Stuck::Keep, awake: false, missed: None, xcp: None };
         assert_eq!(Form::new(Some(&x), now).at(), x.at);
         x.at = now - DAY;
         x.missed = Some("the app was closed".into());

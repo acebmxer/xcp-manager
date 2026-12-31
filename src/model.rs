@@ -914,6 +914,8 @@ pub struct PoolData {
     /// bundle (uploaded, not fetched).
     pub update_channel: Option<String>,
     pub update_bundle: bool,
+    /// High availability is on for the pool.
+    pub ha: bool,
     /// When its updates were last fetched from the channel.
     pub last_update_sync: Option<i64>,
     /// Its storage for suspended VMs and for crash dumps, when set (even if that storage is gone).
