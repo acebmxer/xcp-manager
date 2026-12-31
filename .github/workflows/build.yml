@@ -7,6 +7,9 @@ on:
     branches: [main, dev]
   pull_request:
   workflow_dispatch:
+  # A weakness can become known in a week without changes. Runs on main only.
+  schedule:
+    - cron: "17 5 * * 1"
 
 permissions:
   contents: read
@@ -25,8 +28,34 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-11-27
         with:
           toolchain: stable
+          components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Real mistakes only: fixes from Simple VM Manager are still brought in, and a new
+      # layout or style would make them stop fitting.
+      - run: >
+          cargo clippy --locked --all-targets --
+          -D warnings -A clippy::all -D clippy::correctness -D clippy::suspicious
       - run: cargo test --locked
+
+  # The packages people install, built and installed in clean distros on every
+  # push, not only when a release is cut. Same steps as the release.
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: read
+        run: echo "version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)" >> "$GITHUB_OUTPUT"
+
+  packages:
+    needs: version
+    uses: ./.github/workflows/packages.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
+      tag: v${{ needs.version.outputs.version }}
 
   helper-vm:
     runs-on: ubuntu-latest
@@ -40,8 +69,6 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
-      - name: Shell scripts
-        run: shellcheck -S warning setup.sh scripts/*.sh ../scripts/*.sh
       - name: Python packages, at their checksums
         run: |
           python -m pip install --require-hashes -r requirements-build.txt
@@ -77,3 +104,40 @@ jobs:
           cargo install cargo-audit --locked
           cargo audit --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195 --ignore RUSTSEC-2026-0724 \
             --ignore RUSTSEC-2026-0740 --ignore RUSTSEC-2026-0741
+
+  scripts:
+    name: Shell scripts
+    runs-on: ubuntu-latest
+    env:
+      SHFMT: docker.io/mvdan/shfmt:v3.15.0@sha256:4a9d293d2cef5cd7da51d71b73636c3de2b832d64255a1e3c68dd9682e7345fb
+      SHELLCHECK: docker.io/koalaman/shellcheck:v0.12.0@sha256:58f379f5dc85dd049c9795f66706745f7cf9c8638f5149f4a5b87c0d42de4149
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: List the scripts
+        run: |
+          docker run --rm -v "$PWD:/src:ro" -w /src "$SHFMT" -f . | grep -v '^vendor/' > "$RUNNER_TEMP/scripts"
+          cat "$RUNNER_TEMP/scripts"
+      - name: ShellCheck
+        run: xargs -d '\n' docker run --rm -v "$PWD:/mnt:ro" -w /mnt "$SHELLCHECK" < "$RUNNER_TEMP/scripts"
+      - name: Layout (shfmt)
+        run: xargs -d '\n' docker run --rm -v "$PWD:/src:ro" -w /src "$SHFMT" -d < "$RUNNER_TEMP/scripts"
+
+  security:
+    name: Trivy (secrets, settings, packages)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Passwords and keys left in a file, unsafe settings in Dockerfiles and the
+      # like, and packages with a known hole that has a fix.
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret,misconfig
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"

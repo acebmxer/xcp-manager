@@ -7,6 +7,8 @@ All notable changes to xcp-manager are listed here. The format follows
 
 ### Added
 
+- Signed by GitHub too: GitHub signs every release file, so you can check with
+  `gh attestation verify` that a download was built from this repository. The README says how.
 - The app updates itself, whichever way it was installed. Settings, Updates, has "Look for a new
   version when the app starts" and "Include beta versions", both off until turned on. A new version
   is offered in the Update window and installed when you click Update, after its checksum is

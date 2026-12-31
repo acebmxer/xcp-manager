@@ -2,24 +2,26 @@ name: Release
 
 run-name: ${{ inputs.description || github.event.head_commit.message || 'Release' }}
 
-# Builds the Linux AppImage, the packages for Fedora, Debian/Ubuntu and Arch, the
-# Windows .zip and the Helper VM's files, with SHA256SUMS, and attaches them to a
-# release. The app's version is the one in Cargo.toml.
-# SHA256SUMS is signed with minisign (SHA256SUMS.minisig, key in the
-# MINISIGN_SECRET_KEY repo secret, checked against SIGNING_KEY in src/update.rs).
+# Builds the Linux AppImage, the packages for Fedora, Debian/Ubuntu and Arch and the
+# Windows .zip, installs and starts each on the distros it is for (packages.yml), then
+# attaches them, the Helper VM's files and SHA256SUMS to a release.
 #
-# main -> DRAFT stable release, tag v<version>, when the version changes on main.
-#         Publishing the draft creates the tag.
-# dev  -> only by hand (Actions -> Release -> Run workflow). Beta pre-release,
-#         tag v<version>-beta.<n>, n counting up per version, published at once.
-#         The title typed in the box must be that exact tag.
-#         The number is also built in (XCPM_BETA_BUILD).
+# main -> DRAFT stable release, tag v<version>. Starts when the version in Cargo.toml
+#         changes on main, or by hand. Publishing the draft creates the tag, so the files
+#         are already there when it goes public. Its notes are the version's section in
+#         CHANGELOG.md; a version without one releases nothing.
+# dev  -> only by hand (Actions -> Release -> Run workflow, branch dev). A beta
+#         pre-release, tag v<version>-beta.<n>, n counting up per version, published at
+#         once with the files attached. Pre-releases are never "latest". The number is
+#         also built in (XCPM_BETA_BUILD).
 #
-# The AppImage and every package are installed and started on the distros they
-# are for (scripts/smoke_test.sh) before anything is published.
-# Each is built on the oldest system it is for, so it needs nothing newer: the AppImage
-# and the .deb on Debian 12, the .rpm on the oldest supported Fedora
-# (move the rpm and smoke jobs on when that Fedora ends).
+# A run started by hand needs a title, and it has to be the exact tag it makes:
+# v<version>-beta.<n> on dev, v<version> on main.
+#
+# Signed twice. The app checks the minisign signature of SHA256SUMS (SHA256SUMS.minisig,
+# key in the MINISIGN_SECRET_KEY repo secret) with SIGNING_KEY in src/update.rs before it
+# updates itself. GitHub signs every file, so anyone can check that it was built here:
+#   gh attestation verify <file> --repo acebmxer/xcp-manager
 on:
   push:
     branches: [main]
@@ -27,12 +29,17 @@ on:
   workflow_dispatch:
     inputs:
       description:
-        description: Title, the exact tag (e.g. v0.1.0-beta.1)
+        description: Title shown in the Actions run list
         required: true
         type: string
 
 permissions:
   contents: read
+
+# Two runs at once would pick the same beta number.
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
   version:
@@ -84,6 +91,10 @@ jobs:
                 changed=false
               fi
             fi
+          fi
+          if [[ "$GITHUB_REF_NAME" == "main" ]] && ! .github/scripts/release-notes.sh "$now" >/dev/null; then
+            echo "::notice::CHANGELOG.md has no notes for $now yet. Not releasing."
+            changed=false
           fi
           echo "version=$now" >> "$GITHUB_OUTPUT"
           echo "changed=$changed" >> "$GITHUB_OUTPUT"
@@ -141,275 +152,23 @@ jobs:
             exit 1
           fi
 
-  linux:
+  packages:
     needs: version
     if: needs.version.outputs.changed == 'true'
-    runs-on: ubuntu-24.04
-    container: debian:12
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - name: Install the build tools
-        run: |
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            build-essential ca-certificates curl file git pkg-config \
-            libssl-dev libwayland-dev libx11-dev libxkbcommon-dev
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-11-27
-        with:
-          toolchain: stable
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - run: cargo test --locked
-        env:
-          OPENSSL_STATIC: "1"
-          OPENSSL_LIB_DIR: /usr/lib/x86_64-linux-gnu
-          OPENSSL_INCLUDE_DIR: /usr/include
-
-      # OpenSSL is built in: Fedora and Arch no longer ship the version that
-      # Debian 12 has, so the AppImage could not start there.
-      - run: cargo build --release --locked
-        env:
-          OPENSSL_STATIC: "1"
-          OPENSSL_LIB_DIR: /usr/lib/x86_64-linux-gnu
-          OPENSSL_INCLUDE_DIR: /usr/include
-          XCPM_BETA_BUILD: ${{ needs.version.outputs.beta }}
-
-      - name: Make the AppImage
-        env:
-          VERSION: ${{ needs.version.outputs.version }}
-          TOOL_SHA256: ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
-          RUNTIME_SHA256: 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
-        run: |
-          set -euo pipefail
-          curl -fsSL -o appimagetool \
-            https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
-          curl -fsSL -o runtime \
-            https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
-          printf '%s  appimagetool\n%s  runtime\n' "$TOOL_SHA256" "$RUNTIME_SHA256" | sha256sum -c
-          chmod +x appimagetool
-
-          install -Dm755 target/release/xcp-manager AppDir/usr/bin/xcp-manager
-          install -Dm644 packaging/xcp-manager.desktop AppDir/xcp-manager.desktop
-          install -Dm644 packaging/xcp-manager.svg AppDir/xcp-manager.svg
-          install -Dm644 LICENSE AppDir/usr/share/licenses/xcp-manager/LICENSE
-          install -Dm644 assets/fonts/LICENSE-Inter.txt AppDir/usr/share/licenses/xcp-manager/LICENSE-Inter.txt
-          install -Dm644 /usr/share/doc/libssl3/copyright AppDir/usr/share/licenses/xcp-manager/LICENSE-OpenSSL.txt
-          ln -s usr/bin/xcp-manager AppDir/AppRun
-
-          mkdir release
-          APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 ./appimagetool --runtime-file runtime \
-            AppDir "release/xcp-manager-$VERSION-x86_64.AppImage"
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: linux
-          path: release/
-          if-no-files-found: error
-
-  windows:
-    needs: version
-    if: needs.version.outputs.changed == 'true'
-    runs-on: windows-2025
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-11-27
-        with:
-          toolchain: stable
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - run: cargo test --locked
-
-      - run: cargo build --release --locked
-        env:
-          XCPM_BETA_BUILD: ${{ needs.version.outputs.beta }}
-
-      - name: Make the zip
-        env:
-          VERSION: ${{ needs.version.outputs.version }}
-        run: |
-          set -euo pipefail
-          mkdir -p package release
-          cp target/release/xcp-manager.exe LICENSE README.md package/
-          cp assets/fonts/LICENSE-Inter.txt package/
-          (cd package && 7z a "../release/xcp-manager-$VERSION-windows-x86_64.zip" .)
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: windows
-          path: release/
-          if-no-files-found: error
-
-  rpm:
-    needs: version
-    if: needs.version.outputs.changed == 'true'
-    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
-    container: registry.fedoraproject.org/fedora:44
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [x86_64, aarch64]
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - name: Install build tools
-        run: dnf -y install git rpm-build 'dnf5-command(builddep)'
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Build
-        env:
-          VERSION: ${{ needs.version.outputs.version }}
-          BETA: ${{ needs.version.outputs.beta }}
-          XCPM_BETA_BUILD: ${{ needs.version.outputs.beta }}
-        run: |
-          set -euo pipefail
-          args=(--define "_topdir $PWD/rpmbuild" --define "app_version $VERSION")
-          # A beta sorts before the release of the same version.
-          if [ -n "$BETA" ]; then args+=(--define "app_release 0.beta.$BETA"); fi
-          mkdir -p rpmbuild/SOURCES
-          git config --global --add safe.directory "$PWD"
-          git archive --prefix="xcp-manager-$VERSION/" -o "rpmbuild/SOURCES/xcp-manager-$VERSION.tar.gz" HEAD
-          dnf -y builddep "${args[@]}" packaging/xcp-manager.spec
-          rpmbuild -ba "${args[@]}" packaging/xcp-manager.spec
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: rpm-${{ matrix.arch }}
-          path: rpmbuild/RPMS/*/*.rpm
-          if-no-files-found: error
-
-  deb:
-    needs: version
-    if: needs.version.outputs.changed == 'true'
-    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
-    container: debian:12
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [amd64, arm64]
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - name: Install the build tools
-        run: |
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            build-essential ca-certificates curl desktop-file-utils dpkg-dev file git pkg-config \
-            libssl-dev libwayland-dev libx11-dev libxkbcommon-dev
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-11-27
-        with:
-          toolchain: stable
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - run: cargo build --release --locked
-        env:
-          XCPM_BETA_BUILD: ${{ needs.version.outputs.beta }}
-
-      - name: Make the package
-        env:
-          TAG: ${{ needs.version.outputs.tag }}
-        run: packaging/build_deb.sh "${TAG#v}" release
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: deb-${{ matrix.arch }}
-          path: release/
-          if-no-files-found: error
-
-  # Arch itself is x86_64 only.
-  arch:
-    needs: version
-    if: needs.version.outputs.changed == 'true'
-    runs-on: ubuntu-24.04
-    container: archlinux:latest
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - name: Install the build tools
-        run: pacman -Syu --noconfirm --needed base-devel git
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Build
-        env:
-          VERSION: ${{ needs.version.outputs.version }}
-          BETA: ${{ needs.version.outputs.beta }}
-          XCPM_BETA_BUILD: ${{ needs.version.outputs.beta }}
-        run: |
-          set -euo pipefail
-          # pacman takes no dash in a version; 0.1.0beta3 sorts before 0.1.0.
-          sed -i "s/^pkgver=.*/pkgver=$VERSION${BETA:+beta$BETA}/" PKGBUILD
-          (source PKGBUILD && pacman -S --noconfirm --needed "${depends[@]}" "${makedepends[@]}")
-          # makepkg refuses to run as root
-          useradd -m builder
-          chown -R builder .
-          su builder -c "makepkg --noconfirm"
-          mkdir release
-          mv -- *.pkg.tar.zst release/
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: arch
-          path: release/
-          if-no-files-found: error
-
-  smoke:
-    needs: [linux, rpm, deb, arch]
-    runs-on: ${{ (endsWith(matrix.package, 'arm64') || endsWith(matrix.package, 'aarch64')) && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        package: [rpm-x86_64, rpm-aarch64]
-        distro: ["fedora:44", "fedora:45"]
-        include:
-          - { package: linux, distro: "ubuntu:24.04" }
-          - { package: linux, distro: fedora }
-          - { package: linux, distro: opensuse }
-          - { package: linux, distro: arch }
-          - { package: arch, distro: arch }
-          - { package: deb-amd64, distro: "ubuntu:24.04" }
-          - { package: deb-amd64, distro: "ubuntu:26.04" }
-          - { package: deb-amd64, distro: "debian:12" }
-          - { package: deb-amd64, distro: "debian:13" }
-          - { package: deb-arm64, distro: "ubuntu:24.04" }
-          - { package: deb-arm64, distro: "ubuntu:26.04" }
-          - { package: deb-arm64, distro: "debian:12" }
-          - { package: deb-arm64, distro: "debian:13" }
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ${{ matrix.package }}
-          path: package
-
-      # The runner has docker; podman there has its own setup quirks.
-      # (an RPM artifact keeps its arch folder, so the file is looked for, not named)
-      - run: scripts/smoke_test.sh "${{ matrix.distro }}" "$(find package -type f)"
+    uses: ./.github/workflows/packages.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
+      beta: ${{ needs.version.outputs.beta }}
+      tag: ${{ needs.version.outputs.tag }}
 
   release:
-    needs: [version, linux, windows, rpm, deb, arch, smoke]
+    needs: [version, packages]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      # Both for GitHub's signature.
+      id-token: write
+      attestations: write
     steps:
       # Checkout first: on an empty workspace it clears the folder, which would
       # delete files downloaded before it.
@@ -446,6 +205,12 @@ jobs:
           sha256sum -- * > SHA256SUMS
           cat SHA256SUMS
 
+      # After the start tests, before anyone can download them.
+      - name: Sign the files
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: release/SHA256SUMS
+
       # Signed here, after the start tests, so the key is only ever in this job.
       # The signed comment names the tag: a beta and the stable release of one
       # version have files of the same names.
@@ -472,16 +237,18 @@ jobs:
       - name: Create or refresh the release
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
           TAG: ${{ needs.version.outputs.tag }}
         run: |
           set -euo pipefail
           flags=(--draft)
-          notes="Stable release. Checksums for every file are in SHA256SUMS, signed in SHA256SUMS.minisig."
           if [[ "$GITHUB_REF_NAME" != "main" ]]; then
             flags=(--prerelease)
             # What is new in this beta is what CHANGELOG.md lists under [Unreleased].
-            unreleased=$(awk '/^## \[Unreleased\]/{f=1; next} /^## \[/{f=0} f' CHANGELOG.md)
+            unreleased=$(.github/scripts/release-notes.sh Unreleased)
             notes=$(printf '%s\n\n%s' "Beta build from the dev branch, for testing before it reaches main. Checksums for every file are in SHA256SUMS, signed in SHA256SUMS.minisig." "$unreleased")
+          else
+            notes=$(printf '%s\n\n%s' "$(.github/scripts/release-notes.sh "$VERSION")" "Checksums for every file are in SHA256SUMS, signed in SHA256SUMS.minisig.")
           fi
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             if [[ "$GITHUB_REF_NAME" == "main" && "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" != "true" ]]; then

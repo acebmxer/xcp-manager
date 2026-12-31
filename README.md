@@ -32,6 +32,13 @@ signature. To check it with [minisign](https://jedisct1.github.io/minisign/):
 minisign -V -P RWQZfXbBQ8hlJJXtkfqo/nBPFsywbtM1I4u0fAm5ieDfxGiw5a/BtvGz -m SHA256SUMS
 ```
 
+GitHub also signs every file of a release after 0.1.0-beta.5. To check that a download was
+built from this repository, with the [GitHub CLI](https://cli.github.com/):
+
+```bash
+gh attestation verify ./xcp-manager-*.rpm --repo acebmxer/xcp-manager
+```
+
 The AppImage adds itself to your app menu when you start it. To remove it, delete
 the AppImage and `~/.local/share/applications/xcp-manager.desktop`.
 
