@@ -492,8 +492,7 @@ impl App {
         };
 
         // its servers, the coordinator first
-        let mut hosts: Vec<&HostInfo> = d.hosts.iter().collect();
-        hosts.sort_by_key(|h| (!h.is_master, h.name.to_lowercase()));
+        let hosts: Vec<&HostInfo> = d.hosts_master_first();
         let servers: Vec<LoadLine> = hosts
             .iter()
             .map(|h| {

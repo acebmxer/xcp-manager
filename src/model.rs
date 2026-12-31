@@ -1627,6 +1627,18 @@ pub fn address_problem(typed: &str, was: &str) -> Option<&'static str> {
 }
 
 impl PoolData {
+    /// Its servers, the coordinator first, then by name.
+    pub fn hosts_master_first(&self) -> Vec<&HostInfo> {
+        let mut hosts: Vec<&HostInfo> = self.hosts.iter().collect();
+        hosts.sort_by_key(|h| (!h.is_master, h.name.to_lowercase()));
+        hosts
+    }
+
+    /// Their references and whether each is on, in that order.
+    pub fn hosts_on(&self) -> Vec<(String, bool)> {
+        self.hosts_master_first().iter().map(|h| (h.rref.clone(), h.is_up())).collect()
+    }
+
     /// How far this computer's clock is ahead of the pool's (seconds), when the pool's is known:
     /// what a snapshot schedule's times move by to show here.
     pub fn schedule_shift(&self) -> Option<i64> {

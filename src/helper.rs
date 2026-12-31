@@ -79,8 +79,7 @@ pub const LATEST: &str = include_str!("../helper-vm/VERSION").trim_ascii();
 
 /// Whether version `a` ("2.0.3") is older than `b`.
 pub fn older(a: &str, b: &str) -> bool {
-    let parts = |v: &str| v.split('.').map(|p| p.trim().parse::<u32>().unwrap_or(0)).collect::<Vec<_>>();
-    parts(a) < parts(b)
+    crate::pool_upgrade::cmp_version(a, b) == std::cmp::Ordering::Less
 }
 
 /// Where to read about it, and how it's set up.

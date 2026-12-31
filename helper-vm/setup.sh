@@ -213,7 +213,7 @@ case $PM in
         run "Refreshing the package lists" apt-get update -q || die "apt-get update failed."
         run "Python and the rest" apt-get install -y -q python3 python3-venv ca-certificates curl openssh-client gnupg ${tpm:+tpm2-tools} || die "The packages couldn't be installed."
         if apt-cache show xe-guest-utilities >/dev/null 2>&1; then
-            run "XenServer's guest tools (the pool sees this VM's address)" apt-get install -y -q xe-guest-utilities || warn "Skipped the guest tools"
+            run "XCP-ng's guest tools (the pool sees this VM's address)" apt-get install -y -q xe-guest-utilities || warn "Skipped the guest tools"
         fi
         systemctl enable --now systemd-timesyncd >>"$LOG" 2>&1 || true
         ;;

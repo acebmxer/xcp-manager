@@ -2039,9 +2039,7 @@ impl App {
             self.xcp_sched_busy.remove(&sid);
             return;
         };
-        let mut hs: Vec<&HostInfo> = s.data.iter().flat_map(|d| d.hosts.iter()).collect();
-        hs.sort_by_key(|h| (!h.is_master, h.name.to_lowercase()));
-        let hosts: Vec<(String, bool)> = hs.iter().map(|h| (h.rref.clone(), h.is_up())).collect();
+        let hosts = s.data.as_ref().map(|d| d.hosts_on()).unwrap_or_default();
         let conn = s.conn.clone();
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
@@ -2072,9 +2070,7 @@ impl App {
         }
         let Some(s) = self.server(sid) else { return };
         let Some(data) = s.data.as_ref().filter(|d| d.hosts.iter().any(|h| h.brand.to_lowercase().contains("xcp"))) else { return };
-        let mut hs: Vec<&HostInfo> = data.hosts.iter().collect();
-        hs.sort_by_key(|h| (!h.is_master, h.name.to_lowercase()));
-        let hosts: Vec<(String, bool)> = hs.iter().map(|h| (h.rref.clone(), h.is_up())).collect();
+        let hosts = data.hosts_on();
         let conn = s.conn.clone();
         let beta = self.xcp_beta.contains(&sid);
         self.xcp_updates_busy.insert(sid, Instant::now());
@@ -2123,9 +2119,7 @@ impl App {
         let d = s.and_then(|s| s.data.as_ref());
         let mut hosts: Vec<(String, String, bool, bool)> = vec![];
         if let Some(d) = d {
-            let mut hs: Vec<&HostInfo> = d.hosts.iter().collect();
-            hs.sort_by_key(|h| (!h.is_master, h.name.to_lowercase()));
-            hosts = hs.iter().map(|h| (h.rref.clone(), h.name.clone(), h.is_up(), h.pending_guidance.iter().any(|g| g.starts_with("reboot_host")))).collect();
+            hosts = d.hosts_master_first().iter().map(|h| (h.rref.clone(), h.name.clone(), h.is_up(), h.pending_guidance.iter().any(|g| g.starts_with("reboot_host")))).collect();
         }
         let xcp = d.map_or(false, |d| d.hosts.iter().any(|h| h.brand.to_lowercase().contains("xcp")));
         PoolView {
@@ -2402,20 +2396,25 @@ impl App {
         })
     }
 
-    /// Updates a pool as `plan` says, in the background: its steps in the Updates dialog, the
-    /// calls in Activities.
-    fn update_pool(&mut self, sid: u32, plan: crate::pool_update::Plan, ctx: &egui::Context) {
-        let Some((conn, server)) = self.server(sid).map(|s| (s.conn.clone(), s.name())) else { return };
+    /// Starts an update of pool `sid` in the background, as `go` does it: its steps in the Updates
+    /// dialog, the calls in Activities under `name` (the pool's or the server's) as `title`, and
+    /// `if_closed` said if the app is closed meanwhile. With `asker`, a VM that can't move is asked
+    /// about in a window (see `stuck_asker`). Not while another update of the pool is under way.
+    fn launch_update<F>(&mut self, sid: u32, name: &str, title: String, if_closed: &str, asker: bool, ctx: &egui::Context, go: F)
+    where
+        F: FnOnce(&dyn Connection, &UpdateRun, &dyn Fn(&str, bool)) -> Result<String, String> + Send + 'static,
+    {
+        let Some(conn) = self.server(sid).map(|s| s.conn.clone()) else { return };
         if self.pool_runs.get(&sid).map_or(false, |r| r.ended().is_none()) {
             return;
         }
-        let log = self.add_log(sid, &server, None, &server, &format!("Updating {}", server), "In progress");
-        self.if_closed(
-            log,
-            "It stops after the step under way: the servers after it aren't updated, one may be left not taking VMs, and VMs shut down for a restart aren't started again.".into(),
-        );
+        let log = self.add_log(sid, name, None, name, &title, "In progress");
+        self.if_closed(log, if_closed.into());
         let prog = self.progress(log);
         let run = Arc::new(UpdateRun::new(prog.trace.clone()));
+        if asker {
+            run.set_asker(self.stuck_asker(sid, ctx));
+        }
         self.pool_runs.insert(sid, run.clone());
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
@@ -2424,10 +2423,19 @@ impl App {
             let restarting = move |host: &str, back: bool| {
                 let _ = say.send(Msg::UpdateRestarting { host: host.to_string(), back });
             };
-            let result = crate::pool_update::run(conn.as_ref(), &plan, &run, &restarting);
+            let result = go(conn.as_ref(), &run, &restarting);
             let _ = tx.send(Msg::PoolUpdated { sid, log, result });
             ctx.request_repaint();
         });
+    }
+
+    /// Updates a pool as `plan` says, in the background: its steps in the Updates dialog, the
+    /// calls in Activities.
+    fn update_pool(&mut self, sid: u32, plan: crate::pool_update::Plan, ctx: &egui::Context) {
+        let Some(server) = self.server(sid).map(|s| s.name()) else { return };
+        let title = format!("Updating {}", server);
+        let closed = "It stops after the step under way: the servers after it aren't updated, one may be left not taking VMs, and VMs shut down for a restart aren't started again.";
+        self.launch_update(sid, &server, title, closed, false, ctx, move |conn, run, restarting| crate::pool_update::run(conn, &plan, run, restarting));
     }
 
     /// Updates one XCP-ng server in the background (maintenance mode, install, restart, back): its
@@ -2445,25 +2453,9 @@ impl App {
         if updates == 0 {
             return;
         }
-        let Some(conn) = self.server(sid).map(|s| s.conn.clone()) else { return };
         let plan = crate::pool_update::HostPlan { rref: host.to_string(), name: name.clone(), updates, vm_names: view.vm_names.clone(), beta: view.beta, moves: view.move_data() };
-        let log = self.add_log(sid, &name, None, &name, &format!("Updating {}", name), "In progress");
-        self.if_closed(log, "It stops after the step under way: the server may be left in maintenance mode, with its VMs on the other servers (Exit Maintenance Mode, on its page, brings them back).".into());
-        let prog = self.progress(log);
-        let run = Arc::new(UpdateRun::new(prog.trace.clone()));
-        run.set_asker(self.stuck_asker(sid, ctx));
-        self.pool_runs.insert(sid, run.clone());
-        let (tx, ctx) = (self.tx.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            crate::conn::watch(&prog);
-            let say = tx.clone();
-            let restarting = move |host: &str, back: bool| {
-                let _ = say.send(Msg::UpdateRestarting { host: host.to_string(), back });
-            };
-            let result = crate::pool_update::run_host(conn.as_ref(), &plan, &run, &restarting);
-            let _ = tx.send(Msg::PoolUpdated { sid, log, result });
-            ctx.request_repaint();
-        });
+        let closed = "It stops after the step under way: the server may be left in maintenance mode, with its VMs on the other servers (Exit Maintenance Mode, on its page, brings them back).";
+        self.launch_update(sid, &name, format!("Updating {}", name), closed, true, ctx, move |conn, run, restarting| crate::pool_update::run_host(conn, &plan, run, restarting));
     }
 
     /// Updates every XCP-ng server of a pool in the background, one after the other, the
@@ -2478,27 +2470,13 @@ impl App {
 
     /// The same, as `plan` says (a scheduled update's, made from what it read when its time came).
     fn update_xcp_pool_with(&mut self, sid: u32, plan: crate::pool_update::XcpPoolPlan, ctx: &egui::Context) {
-        if crate::conn::view_only() || self.pool_runs.get(&sid).map_or(false, |r| r.ended().is_none()) {
+        if crate::conn::view_only() {
             return;
         }
-        let Some((conn, server)) = self.server(sid).map(|s| (s.conn.clone(), s.name())) else { return };
-        let log = self.add_log(sid, &server, None, &server, &format!("Updating {} (rolling)", server), "In progress");
-        self.if_closed(log, "It stops after the step under way: the servers after it aren't updated, and the one under way may be left in maintenance mode with its VMs on the other servers (Exit Maintenance Mode, on its page, brings them back).".into());
-        let prog = self.progress(log);
-        let run = Arc::new(UpdateRun::new(prog.trace.clone()));
-        run.set_asker(self.stuck_asker(sid, ctx));
-        self.pool_runs.insert(sid, run.clone());
-        let (tx, ctx) = (self.tx.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            crate::conn::watch(&prog);
-            let say = tx.clone();
-            let restarting = move |host: &str, back: bool| {
-                let _ = say.send(Msg::UpdateRestarting { host: host.to_string(), back });
-            };
-            let result = crate::pool_update::run_pool(conn.as_ref(), &plan, &run, &restarting);
-            let _ = tx.send(Msg::PoolUpdated { sid, log, result });
-            ctx.request_repaint();
-        });
+        let Some(server) = self.server(sid).map(|s| s.name()) else { return };
+        let title = format!("Updating {} (rolling)", server);
+        let closed = "It stops after the step under way: the servers after it aren't updated, and the one under way may be left in maintenance mode with its VMs on the other servers (Exit Maintenance Mode, on its page, brings them back).";
+        self.launch_update(sid, &server, title, closed, true, ctx, move |conn, run, restarting| crate::pool_update::run_pool(conn, &plan, run, restarting));
     }
 
     /// Opens a pool's Rolling Pool Upgrade: the one under way, else a new one (one that ended is

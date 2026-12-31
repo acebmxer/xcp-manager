@@ -36,21 +36,17 @@ u=https://raw.githubusercontent.com/jpaferreira-git/simple-vm-manager/main/gener
 As root, leave out `sudo`. [linux.sh](linux.sh), for Debian, Ubuntu, Rocky/Alma/RHEL, Fedora,
 openSUSE and Arch (with systemd):
 
-- installs or updates **XenServer's guest agent** (xe-guest-utilities, what tells XenServer the
-  VM's IP addresses, memory in use and system) to the newest XenServer offers, so every VM made
-  from the template has it. XenServer publishes it only as a download, not in a package
-  repository, so `apt upgrade` doesn't update it (Ubuntu's own package is an old version). The
-  script reads the newest one's link off [XenServer's downloads page](https://www.xenserver.com/downloads)
-  (there's no fixed "latest" address), or uses the one known when it was written (10.0.0-1,
-  checked against its SHA-256) when the page can't be read, and installs it only when what's
-  there is older or missing: the .deb (with a systemd unit for it, as its init script no longer
-  runs on newer systemd) or the .rpm. Files of it that the system already has from another
-  package (the xenstore commands, in Debian's and Ubuntu's `xenstore-utils` or openSUSE's
-  `xen-tools-domU`) are left out, so the system's own stay: dpkg and rpm won't install over them.
-  Only on a XenServer VM with an Intel/AMD processor, and a system with dpkg or rpm (not Arch).
-  Downloading it means accepting XenServer's download terms.
-  The drivers themselves (disks, network) are in the kernel, which the system's updates keep up
-  to date;
+- installs **XCP-ng's guest agent** (xe-guest-utilities, what tells XCP-ng the VM's IP addresses,
+  memory in use and system) from the system's own package repositories, so every VM made from
+  the template has it. Where it comes from, as XCP-ng's docs give it: Ubuntu's `xe-guest-utilities`;
+  Fedora's `xe-guest-utilities-latest`; on Rocky, Alma and RHEL the same package from EPEL,
+  which must already be set up (the script doesn't add repositories). Debian, openSUSE and Arch
+  have no package in their repositories: the script says so and leaves the agent out (XCP-ng's
+  docs, <https://docs.xcp-ng.org/vms/>, have the other way, the guest tools ISO). An agent already
+  on the VM, from whichever source, is left as it is; nothing is downloaded from anywhere else.
+  The package manager updates it with the system's other updates. Only on an XCP-ng VM, and
+  with apt, dnf, yum or zypper. The service is turned on, and on at every start. The drivers
+  themselves (disks, network) are in the kernel, which the system's updates keep up to date;
 - clears the **machine ID** (`/etc/machine-id`, and D-Bus's copy): each VM makes its own when it
   first starts, and its DHCP client ID with it;
 - removes the **SSH host keys**: each VM makes its own. Debian's and Ubuntu's SSH doesn't do that
@@ -63,8 +59,8 @@ openSUSE and Arch (with systemd):
 - shuts the VM down.
 
 It waits 5 seconds first (Ctrl+C stops it). Options, after `sudo bash -s --`: `--dry-run` only
-says what it would do, `--no-poweroff` leaves the VM on, `--no-agent` leaves XenServer's agent
-as it is, and `--agent-only` only installs or updates the agent, on any VM (no generalizing, and
+says what it would do, `--no-poweroff` leaves the VM on, `--no-agent` leaves the guest agent
+as it is, and `--agent-only` only installs the agent, on any VM (no generalizing, and
 it stays on):
 
 ```
