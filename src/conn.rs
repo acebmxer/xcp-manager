@@ -5611,6 +5611,8 @@ fn demo_uuid() -> String {
 struct DemoHelper {
     vm: bool,
     version: String,
+    /// Its own release (helper-vm/VERSION); an older one is offered an update.
+    release: String,
     settings: String,
     advice: String,
     test: Option<i64>,
@@ -5624,13 +5626,29 @@ fn demo_now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|t| t.as_secs() as i64).unwrap_or(0)
 }
 
+/// A release older than `latest` (SVM_DEMO_HELPER_OLD: the demo's Helper VM that Update it is offered for),
+/// whatever helper-vm/VERSION is.
+fn demo_older_release(latest: &str) -> String {
+    let mut n: Vec<u32> = latest.split('.').map(|x| x.trim().parse().unwrap_or(0)).collect();
+    n.resize(3, 0);
+    // (the last part that isn't 0 goes down by one, and what follows it is 0)
+    match n.iter().rposition(|&x| x > 0) {
+        Some(i) => {
+            n[i] -= 1;
+            n[i + 1..].iter_mut().for_each(|x| *x = 0);
+        }
+        None => {}
+    }
+    n.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(".")
+}
+
 /// The demo's Helper VM's heartbeat.
 fn demo_heartbeat(h: &DemoHelper) -> String {
     let now = demo_now();
     let advice = crate::helper::Advice::parse(&h.advice).unwrap_or_default();
     let (bad, warn) = advice.split(&crate::helper::Notes::parse(&h.notes)).0.counts();
     let mut j = json!({
-        "version": h.version, "machine": "svm-helper", "address": "10.20.0.30", "vm": "", "since": now - 3 * 86400, "last_look": now - 30,
+        "version": h.version, "release": h.release, "machine": "svm-helper", "address": "10.20.0.30", "vm": "", "since": now - 3 * 86400, "last_look": now - 30,
         "claude": true, "review": { "on": true, "last": now - 2 * 86400 },
         "advice": { "on": true, "last": advice.at, "request": advice.request, "bad": bad, "warn": warn }, "watching": 2, "copy": 1, "requests": 1, "updates": 1,
     });
@@ -6313,8 +6331,8 @@ impl DemoConnection {
             x.to_json()
         };
         let advice = if helped { demo_advice(&d, 0, "") } else { String::new() };
-        let version = if std::env::var("SVM_DEMO_HELPER_OLD").is_ok() { "2.2.0".to_string() } else { crate::helper::LATEST.to_string() };
-        let helper = DemoHelper { vm: helped, version, settings: helper_settings, advice, test: None, notes: String::new(), checking: None };
+        let release = if std::env::var("SVM_DEMO_HELPER_OLD").is_ok() { demo_older_release(crate::helper::LATEST) } else { crate::helper::LATEST.to_string() };
+        let helper = DemoHelper { vm: helped, version: crate::helper::LATEST.to_string(), release, settings: helper_settings, advice, test: None, notes: String::new(), checking: None };
         DemoConnection { data: Mutex::new(d), helper: Mutex::new(helper), updates: Mutex::new(found), alerts: Mutex::new(alerts), upgrade_ready: Mutex::new(vec![]), late: Mutex::new(vec![]), installed: Mutex::new(vec![]), fail_install: Mutex::new(vec![]), fail_eject: Mutex::new(vec![]), fail_ssh: Mutex::new(vec![]), lose_ssh: Mutex::new(vec![]), ha_on: Mutex::new(std::env::var("SVM_DEMO_HA").is_ok()), ha_log: Mutex::new(vec![]), fail_ha_enable: Mutex::new(false), stuck_extra: Mutex::new(vec![]), no_clean: Mutex::new(vec![]), beta_installed: Mutex::new(vec![]), ssh_log: Mutex::new(vec![]), ssh_refuse: Mutex::new(vec![]), ssh_timeout_now: Mutex::new(0) }
     }
 
@@ -8551,7 +8569,7 @@ impl Connection for DemoConnection {
         match what {
             "advice" => h.checking = Some((now, Instant::now())),
             "test" => h.test = Some(now),
-            "update" => h.version = crate::helper::LATEST.to_string(),
+            "update" => h.release = crate::helper::LATEST.to_string(),
             _ => {}
         }
         Ok(())
@@ -8598,6 +8616,26 @@ impl Connection for DemoConnection {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_demos_old_helper_is_older_than_the_one_this_app_comes_with_and_update_it_makes_it_current() {
+        use crate::helper::{older, VmStatus, LATEST};
+        for latest in [LATEST, "0.3.1", "0.3.0", "1.0.0", "0.0.1", "2.10.4"] {
+            assert!(older(&demo_older_release(latest), latest), "{} -> {}", latest, demo_older_release(latest));
+        }
+        let c = DemoConnection::new();
+        {
+            let mut h = c.helper.lock().unwrap();
+            h.vm = true;
+            h.release = demo_older_release(LATEST);
+        }
+        let status = |c: &DemoConnection| VmStatus::parse(&c.helper_state().unwrap().0).unwrap();
+        let old = status(&c);
+        assert!(old.old() && old.updates, "an old helper that updates itself is offered Update it");
+        c.helper_ask("update", 1000, false).unwrap();
+        let now = status(&c);
+        assert!(!now.old() && now.release == LATEST, "{}", now.release);
+    }
 
     /// An rrd_updates answer (JSON) with one VM's CPU at each time, up to `end`.
     fn rrd_answer(legend: &[&str], end: i64, rows: &[(i64, f64)]) -> String {

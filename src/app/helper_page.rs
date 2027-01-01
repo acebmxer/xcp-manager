@@ -437,6 +437,7 @@ impl App {
             HelperAct::Test => self.helper_ask(sid, "test", &ctx),
             HelperAct::Advisor => out.push(Intent::Advisor),
             HelperAct::Update => self.helper_ask(sid, "update", &ctx),
+            HelperAct::CloseNote => out.push(Intent::HelperNoteClose(sid)),
         }
     }
 }
@@ -448,17 +449,18 @@ enum HelperAct {
     Test,
     Advisor,
     Update,
+    CloseNote,
 }
 
 /// When the Helper VM is older than the one this app comes with: a card that says so, with Update
 /// it (when it can update itself) or the commands for its terminal; and the update under way, or
-/// how it went. Whether Update it was clicked.
-pub(super) fn update_card(ui: &mut Ui, pal: &Pal, st: &VmStatus, v: &HelperView) -> bool {
+/// how it went, with an x to close what it says. What was clicked.
+pub(super) fn update_card(ui: &mut Ui, pal: &Pal, st: &VmStatus, v: &HelperView) -> Option<CardDid> {
     let old = st.old();
     if !old && v.asked_update.is_none() && v.update_note.is_none() {
-        return false;
+        return None;
     }
-    let mut clicked = false;
+    let mut did = None;
     let (fill, edge, soft) = if pal.dark {
         (Color32::from_rgb(25, 36, 52), Color32::from_rgb(42, 72, 112), Color32::from_rgb(150, 170, 198))
     } else {
@@ -493,8 +495,13 @@ pub(super) fn update_card(ui: &mut Ui, pal: &Pal, st: &VmStatus, v: &HelperView)
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if v.asked_update.is_some() {
                     ui.add(crate::shown::Spinner::new().size(14.0));
-                } else if old && st.updates && dialog_button(ui, pal, "download", "Update it", Look::Primary, true) {
-                    clicked = true;
+                } else {
+                    if v.update_note.is_some() && super::glyph_button_small(ui, pal, "close", "Close this") {
+                        did = Some(CardDid::Close);
+                    }
+                    if old && st.updates && dialog_button(ui, pal, "download", "Update it", Look::Primary, true) {
+                        did = Some(CardDid::Update);
+                    }
                 }
             });
         });
@@ -508,7 +515,54 @@ pub(super) fn update_card(ui: &mut Ui, pal: &Pal, st: &VmStatus, v: &HelperView)
             }
         }
     });
-    clicked
+    did
+}
+
+/// What was clicked on the update card.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum CardDid {
+    Update,
+    /// The x: what the card said about the update is closed.
+    Close,
+}
+
+impl App {
+    /// The update's note is closed by its x. What is left when the user leaves the Helper VM pages
+    /// (the Helper tab and the Advisor page, which show the same card) is the note of an update that
+    /// didn't work: it stays until it's closed.
+    pub(super) fn helper_notes_left(&mut self, tab: Tab) {
+        if matches!(tab, Tab::Helper | Tab::Advisor) {
+            return;
+        }
+        for v in self.helper.values_mut() {
+            v.left_the_page();
+        }
+    }
+}
+
+impl HelperView {
+    /// The user left the Helper VM pages: a note that the update worked goes, one that it didn't stays.
+    fn left_the_page(&mut self) {
+        if matches!(self.update_note, Some((true, _))) {
+            self.update_note = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod note_tests {
+    use super::*;
+
+    #[test]
+    fn the_note_of_a_good_update_goes_when_the_page_is_left_and_a_failed_one_stays() {
+        let mut v = HelperView::default();
+        v.update_note = Some((true, "Updated".into()));
+        v.left_the_page();
+        assert_eq!(v.update_note, None);
+        v.update_note = Some((false, "The update didn't work".into()));
+        v.left_the_page();
+        assert_eq!(v.update_note, Some((false, "The update didn't work".into())));
+    }
 }
 
 /// What a test alert's answer says: (fine, what).
@@ -692,8 +746,10 @@ fn vm_card(ui: &mut Ui, pal: &Pal, v: &HelperView, now: i64, act: &mut Option<He
         }
     });
     ui.add_space(10.0);
-    if update_card(ui, pal, st, v) {
-        *act = Some(HelperAct::Update);
+    match update_card(ui, pal, st, v) {
+        Some(CardDid::Update) => *act = Some(HelperAct::Update),
+        Some(CardDid::Close) => *act = Some(HelperAct::CloseNote),
+        None => {}
     }
 }
 

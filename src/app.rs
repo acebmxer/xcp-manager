@@ -820,6 +820,8 @@ enum Intent {
     AdvisorCheck(u32),
     /// The Helper VM of pool `sid` updated to the version this app comes with.
     HelperUpdate(u32),
+    /// The x on the Helper VM update card: its note is closed.
+    HelperNoteClose(u32),
     /// One of the Advisor's fixes, done on pool `sid` (the check's id, what to do).
     AdvisorFix(u32, String, crate::helper::Fix),
     /// What the owner says about one of the Advisor's checks: (pool, its key, its title, what).
@@ -5761,6 +5763,11 @@ impl App {
                 }
                 Intent::AdvisorCheck(sid) => self.helper_ask(sid, "advice", ctx),
                 Intent::HelperUpdate(sid) => self.helper_ask(sid, "update", ctx),
+                Intent::HelperNoteClose(sid) => {
+                    if let Some(v) = self.helper.get_mut(&sid) {
+                        v.update_note = None;
+                    }
+                }
                 Intent::AdvisorFix(sid, id, fix) => self.advisor_fix(sid, id, fix, ctx),
                 Intent::AdvisorNote(sid, key, title, change) => self.advisor_note(sid, key, title, change, ctx),
                 Intent::Convert => {
@@ -12729,6 +12736,7 @@ impl eframe::App for App {
 
         self.dialogs(ctx);
         self.convert_dialogs(ctx);
+        self.helper_notes_left(self.tab);
         self.apply(out, &sel, ctx);
         self.activities_for(user_from);
         // files dragged over the window: say where they'd go

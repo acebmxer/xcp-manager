@@ -77,6 +77,15 @@ All notable changes to xcp-manager are listed here. The format follows
 - The manual says Update it works from Helper VM 0.2.0 for full releases (0.3.1 for betas), and that
   it and the AppImage's self-update to 0.1.0 were tried on real systems.
 
+### Fixed
+
+- The notice after a Helper VM update ("Updated: the Helper VM is version …") stayed on the Helper tab and
+  the Advisor page until the app was restarted. It has an x now, and goes by itself when you leave those
+  two pages; the notice of an update that didn't work stays until you close it with the x.
+- In the Terminal, some dashes of a dashed line (┄ ┈ and the others) were a pixel thicker than the rest
+  in a long row. Lines and blocks are drawn with hard edges on the screen's pixels now, so every dash
+  is as thick as the next.
+
 ## [0.1.0] - 2026-12-31
 
 The first full release of xcp-manager: Simple VM Manager 1.33.0, made for XCP-ng and Xen Orchestra

@@ -2,6 +2,7 @@
 //! filled rectangles on whole pixels, so the lines of neighbouring cells meet at any size and none
 //! depends on the font having the character.
 
+use eframe::egui::epaint::Mesh;
 use eframe::egui::{pos2, Color32, Rect, Shape, Stroke};
 
 /// What an arm of a line is: none, light, heavy or double.
@@ -145,6 +146,26 @@ pub fn drawn(ch: char) -> bool {
     ('\u{2500}'..='\u{259f}').contains(&ch)
 }
 
+/// A filled rectangle with hard edges: a mesh of two triangles. (egui's own rectangle has a soft edge
+/// half a pixel either side, and a line one pixel thick becomes a sheared strip whose edges fall on the
+/// middle of the pixel rows next to it: some of its dashes then showed a pixel thicker than the others.)
+fn solid(rect: Rect, colour: Color32) -> Shape {
+    let mut m = Mesh::default();
+    m.add_colored_rect(rect, colour);
+    Shape::mesh(m)
+}
+
+/// The rectangle and the colour a `solid` is.
+fn solid_rect(shape: &Shape) -> Option<(Rect, Color32)> {
+    let Shape::Mesh(m) = shape else { return None };
+    let first = m.vertices.first()?;
+    let mut r = Rect::from_min_max(first.pos, first.pos);
+    for v in &m.vertices {
+        r.extend_with(v.pos);
+    }
+    Some((r, first.color))
+}
+
 /// The shapes that make `ch` in the cell `rect` (on whole pixels already), `fg` over `bg`; `ppp` is
 /// the pixels per point. None where `ch` isn't one the app draws. The lines are worked out in
 /// whole pixels, so every stroke has the same thickness wherever it is, and neighbours meet.
@@ -184,7 +205,7 @@ pub fn shapes(ch: char, rect: Rect, ppp: f32, fg: Color32, bg: Color32) -> Optio
     };
     let px_rect = |x0: i32, y0: i32, x1: i32, y1: i32| {
         let p = |x: i32, y: i32| pos2(rect.min.x + x as f32 / ppp, rect.min.y + y as f32 / ppp);
-        Shape::rect_filled(Rect::from_min_max(p(x0.min(x1), y0.min(y1)), p(x0.max(x1), y0.max(y1))), 0.0, fg)
+        solid(Rect::from_min_max(p(x0.min(x1), y0.min(y1)), p(x0.max(x1), y0.max(y1))), fg)
     };
     /// Where the inner end of an arm is.
     enum End {
@@ -267,8 +288,7 @@ pub fn shapes(ch: char, rect: Rect, ppp: f32, fg: Color32, bg: Color32) -> Optio
         let len = if horizontal { wp } else { hp };
         let mut across = (0, 0);
         for s in &out {
-            if let Shape::Rect(r) = s {
-                let r = r.rect;
+            if let Some((r, _)) = solid_rect(s) {
                 let (b0, b1) = if horizontal { (r.min.y - rect.min.y, r.max.y - rect.min.y) } else { (r.min.x - rect.min.x, r.max.x - rect.min.x) };
                 across = ((b0 * ppp).round() as i32, (b1 * ppp).round() as i32);
             }
@@ -294,7 +314,7 @@ pub fn shapes(ch: char, rect: Rect, ppp: f32, fg: Color32, bg: Color32) -> Optio
 /// The block elements: the fractions of the cell that are filled.
 fn block(code: u32, rect: Rect, snap: &impl Fn(f32) -> f32, fg: Color32, bg: Color32) -> Vec<Shape> {
     let (w, h) = (rect.width(), rect.height());
-    let part = |x0: f32, y0: f32, x1: f32, y1: f32, c: Color32| Shape::rect_filled(Rect::from_min_max(pos2(snap(rect.min.x + w * x0), snap(rect.min.y + h * y0)), pos2(snap(rect.min.x + w * x1), snap(rect.min.y + h * y1))), 0.0, c);
+    let part = |x0: f32, y0: f32, x1: f32, y1: f32, c: Color32| solid(Rect::from_min_max(pos2(snap(rect.min.x + w * x0), snap(rect.min.y + h * y0)), pos2(snap(rect.min.x + w * x1), snap(rect.min.y + h * y1))), c);
     let n = code - 0x2580;
     let quads = |ul: bool, ur: bool, ll: bool, lr: bool| {
         let mut v = vec![];
@@ -376,8 +396,7 @@ mod tests {
         let rect = Rect::from_min_size(pos2(0.0, 0.0), eframe::egui::vec2(w / ppp, h / ppp));
         let mut g = vec![vec![false; w as usize]; h as usize];
         for s in shapes(ch, rect, ppp, FG, BG).unwrap() {
-            if let Shape::Rect(r) = s {
-                let r = r.rect;
+            if let Some((r, _)) = solid_rect(&s) {
                 // (every edge is on a whole pixel)
                 for v in [r.min.x, r.max.x, r.min.y, r.max.y] {
                     assert!(((v * ppp).round() - v * ppp).abs() < 1e-3, "{}: an edge off the pixels: {}", ch, v * ppp);
@@ -529,8 +548,8 @@ mod tests {
         // shades are a mix of the two colours, over the whole cell
         let rect = Rect::from_min_size(pos2(0.0, 0.0), eframe::egui::vec2(8.0, 16.0));
         let s = shapes('▒', rect, 1.0, FG, BG).unwrap();
-        let Shape::Rect(r) = &s[0] else { panic!() };
-        assert!(r.fill.r() > 100 && r.fill.r() < 200 && r.rect == rect);
+        let (r, fill) = solid_rect(&s[0]).unwrap();
+        assert!(fill.r() > 100 && fill.r() < 200 && r == rect);
     }
 
     #[test]
@@ -579,6 +598,44 @@ mod tests {
     fn the_characters_look_right() {
         for ch in ['╔', '╠', '╬', '╦', '╩', '╒', '╟', '╤', '╪', '┏', '┼', '╼'] {
             println!("U+{:04X} {}\n{}\n", ch as u32, ch, show(ch, 9.0, 18.0));
+        }
+    }
+
+    #[test]
+    fn every_dash_in_a_whole_row_of_cells_is_as_thick_and_has_hard_edges_on_the_pixels() {
+        use eframe::egui::epaint::{TessellationOptions, Tessellator};
+        let horizontal = [0x2504u32, 0x2505, 0x2508, 0x2509, 0x254C, 0x254D];
+        let vertical = [0x2506u32, 0x2507, 0x250A, 0x250B, 0x254E, 0x254F];
+        for ppp in [1.0f32, 1.25, 1.5] {
+            let snapv = |v: f32| (v * ppp).round() / ppp;
+            // (a cell of 10 x 20 pixels, the row starting on a whole pixel that is not a whole point)
+            let (cw, ch) = (10.0 / ppp, 20.0 / ppp);
+            let origin = pos2(snapv(145.3), snapv(147.7));
+            for code in horizontal.iter().chain(vertical.iter()) {
+                let across_x = vertical.contains(code);
+                let c = char::from_u32(*code).unwrap();
+                let mut tess = Tessellator::new(ppp, TessellationOptions::default(), [1, 1], vec![]);
+                let mut thick = std::collections::BTreeSet::new();
+                for n in 0..30 {
+                    let pos = if across_x { pos2(origin.x + 7.0 * cw, origin.y + n as f32 * ch) } else { pos2(origin.x + n as f32 * cw, origin.y + 7.0 * ch) };
+                    let rect = Rect::from_min_size(pos, eframe::egui::vec2(cw, ch));
+                    for s in shapes(c, rect, ppp, FG, BG).unwrap() {
+                        let mut mesh = Mesh::default();
+                        tess.tessellate_shape(s, &mut mesh);
+                        for v in &mesh.vertices {
+                            assert_eq!(v.color.a(), 255, "{}: a soft edge", c);
+                            for q in [v.pos.x, v.pos.y] {
+                                assert!(((q * ppp).round() - q * ppp).abs() < 1e-2, "{}: a vertex off the pixels at {}, cell {}, scale {}", c, q * ppp, n, ppp);
+                            }
+                        }
+                        let xs: Vec<f32> = mesh.vertices.iter().map(|v| v.pos.x * ppp).collect();
+                        let ys: Vec<f32> = mesh.vertices.iter().map(|v| v.pos.y * ppp).collect();
+                        let span = |v: &[f32]| (v.iter().cloned().fold(f32::MIN, f32::max) - v.iter().cloned().fold(f32::MAX, f32::min)).round() as i32;
+                        thick.insert(if across_x { span(&xs) } else { span(&ys) });
+                    }
+                }
+                assert_eq!(thick.len(), 1, "{} at scale {}: dashes of different thickness: {:?}", c, ppp, thick);
+            }
         }
     }
 }
