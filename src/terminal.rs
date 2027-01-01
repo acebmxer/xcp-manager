@@ -1,0 +1,1029 @@
+//! A VM's SSH terminal (the Terminal button beside Console): the system's own `ssh` runs on a
+//! pseudo-terminal, logging in with the password asked for here (ssh.rs: the same options, the
+//! same way of answering the password question, a file of the app's own for the machines' keys),
+//! and what it prints is drawn as a grid of cells, with colours, a scrollback and a selection that
+//! copies. The password goes to ssh through its environment only: never on a command line, in a
+//! file or in a log, and it isn't kept once ssh has it.
+//!
+//! The session goes on while another tab or VM is shown, and ends with Close Terminal, `exit`,
+//! the VM going off or the app closing.
+
+use crate::app::{dialog_button, text_field, Look};
+use crate::console::{follow_pointer, keep_keys};
+use crate::theme::Pal;
+use eframe::egui::{self, Align2, Color32, CornerRadius, Event, FontId, Key, Modifiers, Rect, Sense, Stroke, Ui};
+use eframe::egui::{pos2, vec2};
+use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use std::io::{Read, Write};
+use std::num::NonZeroU16;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// The app's own file of the VMs' keys (ssh takes a machine's key the first time and checks it after).
+const KNOWN: &str = "vms_known_hosts";
+/// How many lines back the mouse wheel goes.
+const SCROLLBACK: usize = 5000;
+/// The text's size, and the least and most Ctrl and the mouse wheel make it.
+const SIZE: f32 = 14.0;
+const SIZE_LEAST: f32 = 8.0;
+const SIZE_MOST: f32 = 32.0;
+
+/// The username last typed in a login, kept until the app closes (nothing is written to disk).
+static LAST_USER: Mutex<String> = Mutex::new(String::new());
+
+/// The id of the terminal's screen: while it has keyboard focus, keys go to the session and the
+/// window's own shortcuts are off (as the console's).
+pub fn screen_id() -> egui::Id {
+    egui::Id::new("vm-terminal-screen")
+}
+
+pub fn has_focus(ctx: &egui::Context) -> bool {
+    ctx.memory(|m| m.focused() == Some(screen_id()))
+}
+
+/// What to do about a terminal the window shows.
+#[derive(Debug, PartialEq)]
+pub enum Done {
+    Stay,
+    /// Close Terminal: the session is over and the terminal goes.
+    Close,
+}
+
+/// Whether the computer has an ssh program: in a folder of the PATH.
+pub fn has_ssh() -> bool {
+    let names: &[&str] = if cfg!(windows) { &["ssh.exe"] } else { &["ssh"] };
+    std::env::var_os("PATH").map_or(false, |p| std::env::split_paths(&p).any(|d| names.iter().any(|n| d.join(n).is_file())))
+}
+
+/// What's said where there's no ssh program, and how to get one.
+pub fn no_ssh_help() -> &'static str {
+    if cfg!(windows) {
+        "This computer has no ssh program (OpenSSH). In Windows: Settings, System, Optional features, Add a feature, OpenSSH Client."
+    } else if cfg!(target_os = "macos") {
+        "This computer has no ssh program (OpenSSH). It comes with macOS: check that /usr/bin/ssh is there."
+    } else {
+        "This computer has no ssh program (OpenSSH). Install its client: the openssh-clients package (Fedora), openssh-client (Debian, Ubuntu) or openssh (Arch)."
+    }
+}
+
+/// The size to draw `ch` at: `size` if it fits the room it has (`avail`, its cell or two), else
+/// smaller, to fit. `advance` is how wide it is at `size`. The Powerline arrows and the like are
+/// drawn as they are: they are made to fill a cell and to join the next one.
+fn fitted_size(ch: char, advance: f32, avail: f32, size: f32) -> f32 {
+    let powerline = ('\u{e0a0}'..='\u{e0d7}').contains(&ch);
+    if powerline || advance <= avail * 1.02 {
+        size
+    } else {
+        size * avail / advance
+    }
+}
+
+/// `v` points rounded to whole screen pixels (at least one).
+fn snap(ctx: &egui::Context, v: f32) -> f32 {
+    snap_to(ctx.pixels_per_point(), v)
+}
+
+/// `v` points rounded to whole pixels, at `ppp` pixels to the point.
+fn snap_to(ppp: f32, v: f32) -> f32 {
+    (v * ppp).round().max(1.0) / ppp
+}
+
+fn nz(n: u16) -> NonZeroU16 {
+    NonZeroU16::new(n.max(1)).unwrap_or(NonZeroU16::MIN)
+}
+
+// ------------------------------------------------------------------------------- the session
+
+/// ssh on a pseudo-terminal, and what it has printed.
+struct Session {
+    master: Box<dyn MasterPty + Send>,
+    writer: Box<dyn Write + Send>,
+    child: Box<dyn Child + Send + Sync>,
+    parser: Arc<Mutex<vt100::Parser>>,
+    /// How many bytes have come: a change is new output.
+    seen: Arc<AtomicU64>,
+    /// The program ended (nothing more comes).
+    eof: Arc<AtomicBool>,
+    size: (u16, u16),
+    /// How it ended, once it has.
+    code: Option<u32>,
+}
+
+impl Session {
+    fn start(address: &str, user: &str, password: &str, ctx: &egui::Context, (rows, cols): (u16, u16)) -> Result<Session, String> {
+        let (args, env) = crate::ssh::login(password, KNOWN)?;
+        let pair = native_pty_system().openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).map_err(|e| format!("A terminal couldn't be opened: {}", e))?;
+        let mut cmd = CommandBuilder::new("ssh");
+        cmd.args(args);
+        // (the key is kept as plain text, to tell a first visit from the next ones; ssh's "Permanently
+        // added" warning isn't shown: the strip above the terminal says it)
+        cmd.args(["-o", "HashKnownHosts=no", "-o", "LogLevel=ERROR", "-l", user, "--", address]);
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        cmd.env("TERM", "xterm-256color");
+        let child = pair.slave.spawn_command(cmd).map_err(|e| match e.downcast_ref::<std::io::Error>() {
+            Some(io) => crate::ssh::not_started(io),
+            None => format!("ssh couldn't start: {}", e),
+        })?;
+        drop(pair.slave); // (so the end of ssh ends what's read)
+        let mut reader = pair.master.try_clone_reader().map_err(|e| format!("A terminal couldn't be read: {}", e))?;
+        let writer = pair.master.take_writer().map_err(|e| format!("A terminal couldn't be written to: {}", e))?;
+        let parser = Arc::new(Mutex::new(vt100::Parser::new(nz(rows), nz(cols), SCROLLBACK)));
+        let (seen, eof) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
+        {
+            let (parser, seen, eof, ctx) = (parser.clone(), seen.clone(), eof.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if let Ok(mut p) = parser.lock() {
+                                p.process(&buf[..n]);
+                            }
+                            seen.fetch_add(n as u64, Ordering::Relaxed);
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+                eof.store(true, Ordering::Relaxed);
+                ctx.request_repaint();
+            });
+        }
+        Ok(Session { master: pair.master, writer, child, parser, seen, eof, size: (rows, cols), code: None })
+    }
+
+    fn send(&mut self, bytes: &[u8]) {
+        if self.writer.write_all(bytes).is_ok() {
+            let _ = self.writer.flush();
+        }
+    }
+
+    fn resize(&mut self, (rows, cols): (u16, u16)) {
+        if (rows, cols) != self.size && rows > 0 && cols > 0 {
+            self.size = (rows, cols);
+            let _ = self.master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
+            if let Ok(mut p) = self.parser.lock() {
+                p.set_size(nz(rows), nz(cols));
+            }
+        }
+    }
+
+    /// How it ended, if it has: ssh's exit code.
+    fn ended(&mut self) -> Option<u32> {
+        if self.code.is_none() && self.eof.load(Ordering::Relaxed) {
+            self.code = Some(match self.child.try_wait() {
+                Ok(Some(s)) => s.exit_code(),
+                _ => {
+                    let _ = self.child.kill();
+                    self.child.wait().map_or(255, |s| s.exit_code())
+                }
+            });
+        }
+        self.code
+    }
+
+    /// Everything on the screen, as text.
+    fn text(&self) -> String {
+        self.parser.lock().map(|p| p.screen().contents()).unwrap_or_default()
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.child.kill(); // (the app closing, or Close Terminal: ssh doesn't outlive it)
+        let _ = self.child.wait();
+    }
+}
+
+// ------------------------------------------------------------------------------- keys
+
+/// What the keyboard sends for `key` with `m` held: None for a key that is text (its characters
+/// come as text events), or that's the app's own. `app_cursor`: the program asked for the arrows
+/// as SS3 sequences (vim and the like).
+pub fn key_bytes(key: Key, m: Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
+    // the number after "1;" in a sequence with modifiers
+    let param = 1 + m.shift as u8 + 2 * m.alt as u8 + 4 * m.ctrl as u8;
+    let csi = |final_byte: char| -> Vec<u8> {
+        if param > 1 {
+            format!("\x1b[1;{}{}", param, final_byte).into_bytes()
+        } else if app_cursor {
+            format!("\x1bO{}", final_byte).into_bytes()
+        } else {
+            format!("\x1b[{}", final_byte).into_bytes()
+        }
+    };
+    let tilde = |n: u8| -> Vec<u8> {
+        if param > 1 {
+            format!("\x1b[{};{}~", n, param).into_bytes()
+        } else {
+            format!("\x1b[{}~", n).into_bytes()
+        }
+    };
+    let esc = |mut b: Vec<u8>| -> Vec<u8> {
+        if m.alt {
+            b.insert(0, 0x1b);
+        }
+        b
+    };
+    Some(match key {
+        Key::Enter => esc(b"\r".to_vec()),
+        Key::Tab if m.shift => b"\x1b[Z".to_vec(),
+        Key::Tab => esc(b"\t".to_vec()),
+        Key::Backspace => esc(vec![if m.ctrl { 0x08 } else { 0x7f }]),
+        Key::Escape => vec![0x1b],
+        Key::ArrowUp => csi('A'),
+        Key::ArrowDown => csi('B'),
+        Key::ArrowRight => csi('C'),
+        Key::ArrowLeft => csi('D'),
+        Key::Home => csi('H'),
+        Key::End => csi('F'),
+        Key::Insert => tilde(2),
+        Key::Delete => tilde(3),
+        Key::PageUp => tilde(5),
+        Key::PageDown => tilde(6),
+        Key::F1 | Key::F2 | Key::F3 | Key::F4 => {
+            let f = match key {
+                Key::F1 => 'P',
+                Key::F2 => 'Q',
+                Key::F3 => 'R',
+                _ => 'S',
+            };
+            if param > 1 {
+                format!("\x1b[1;{}{}", param, f).into_bytes()
+            } else {
+                format!("\x1bO{}", f).into_bytes()
+            }
+        }
+        Key::F5 => tilde(15),
+        Key::F6 => tilde(17),
+        Key::F7 => tilde(18),
+        Key::F8 => tilde(19),
+        Key::F9 => tilde(20),
+        Key::F10 => tilde(21),
+        Key::F11 => tilde(23),
+        Key::F12 => tilde(24),
+        Key::Space if m.ctrl => vec![0],
+        Key::OpenBracket if m.ctrl => vec![0x1b],
+        Key::Backslash if m.ctrl => vec![0x1c],
+        Key::CloseBracket if m.ctrl => vec![0x1d],
+        // (Ctrl+C, Ctrl+V and Ctrl+X come as Copy, Paste and Cut events: see `TerminalView::keys`)
+        k if m.ctrl => {
+            let name = k.name();
+            let c = name.chars().next().filter(|c| name.len() == 1 && c.is_ascii_alphabetic())?;
+            esc(vec![c.to_ascii_uppercase() as u8 - b'A' + 1])
+        }
+        _ => return None,
+    })
+}
+
+/// What pasting `text` sends: lines end with Enter, the control characters (and so Escape, with
+/// which pasted text could send commands of its own to the terminal) are left out, and a program
+/// that asked for it (`bracketed`) is told where the paste begins and ends.
+pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    let text: String = text.replace("\r\n", "\n").replace('\n', "\r").chars().filter(|c| *c == '\r' || *c == '\t' || !c.is_control()).collect();
+    if bracketed {
+        format!("\x1b[200~{}\x1b[201~", text).into_bytes()
+    } else {
+        text.into_bytes()
+    }
+}
+
+// ------------------------------------------------------------------------------- colours
+
+/// Colour number `i` of the 256 (the first 16 by theme).
+fn palette(pal: &Pal, i: u8) -> Color32 {
+    const DARK: [(u8, u8, u8); 16] = [
+        (72, 76, 88),
+        (240, 106, 106),
+        (120, 200, 120),
+        (230, 190, 90),
+        (100, 150, 240),
+        (200, 120, 220),
+        (90, 200, 210),
+        (210, 214, 222),
+        (110, 116, 128),
+        (255, 130, 130),
+        (150, 225, 150),
+        (245, 210, 120),
+        (130, 175, 255),
+        (225, 150, 240),
+        (120, 225, 235),
+        (245, 246, 250),
+    ];
+    const LIGHT: [(u8, u8, u8); 16] = [
+        (30, 34, 40),
+        (190, 40, 40),
+        (30, 130, 50),
+        (150, 110, 0),
+        (30, 90, 200),
+        (140, 50, 170),
+        (0, 125, 140),
+        (110, 116, 128),
+        (90, 96, 108),
+        (215, 60, 60),
+        (40, 155, 70),
+        (175, 130, 10),
+        (50, 110, 225),
+        (165, 70, 195),
+        (10, 145, 160),
+        (60, 66, 76),
+    ];
+    match i {
+        0..=15 => {
+            let (r, g, b) = if pal.dark { DARK[i as usize] } else { LIGHT[i as usize] };
+            Color32::from_rgb(r, g, b)
+        }
+        16..=231 => {
+            let n = i - 16;
+            let level = |v: u8| if v == 0 { 0 } else { 55 + 40 * v };
+            Color32::from_rgb(level(n / 36), level(n / 6 % 6), level(n % 6))
+        }
+        _ => {
+            let v = 8 + 10 * (i - 232);
+            Color32::from_rgb(v, v, v)
+        }
+    }
+}
+
+/// A cell's colour: its own, or the theme's text (`fg`) or background.
+fn colour(pal: &Pal, c: vt100::Color, fg: bool, bold: bool) -> Color32 {
+    match c {
+        vt100::Color::Default => {
+            if fg {
+                pal.ink
+            } else {
+                pal.input
+            }
+        }
+        // (bold text is bright)
+        vt100::Color::Idx(i) => palette(pal, if fg && bold && i < 8 { i + 8 } else { i }),
+        vt100::Color::Rgb(r, g, b) => Color32::from_rgb(r, g, b),
+    }
+}
+
+// ------------------------------------------------------------------------------- selection
+
+/// A selection, by cells (row, column) of the screen as shown.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Sel {
+    anchor: (u16, u16),
+    head: (u16, u16),
+}
+
+impl Sel {
+    /// Its start and end, the start first.
+    fn ordered(&self) -> ((u16, u16), (u16, u16)) {
+        if self.anchor <= self.head {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+
+    fn has(&self, row: u16, col: u16) -> bool {
+        let (a, b) = self.ordered();
+        (row, col) >= a && (row, col) <= b
+    }
+}
+
+/// The columns of the word at `col` of `line`: letters, digits and the characters of paths, names
+/// and addresses hold together. A space selects the run of spaces.
+fn word_at(line: &[char], col: usize) -> (usize, usize) {
+    let part = |c: char| c.is_alphanumeric() || "_-./:@~%+=,#".contains(c);
+    let Some(&here) = line.get(col) else { return (col, col) };
+    let same = |c: char| if part(here) { part(c) } else { c == here };
+    let mut a = col;
+    while a > 0 && same(line[a - 1]) {
+        a -= 1;
+    }
+    let mut b = col;
+    while b + 1 < line.len() && same(line[b + 1]) {
+        b += 1;
+    }
+    (a, b)
+}
+
+/// Whether the file of known machines (`content`) has the machine `address`.
+fn known_has(content: &str, address: &str) -> bool {
+    content.lines().any(|l| l.split_whitespace().next().map_or(false, |hosts| hosts.split(',').any(|h| h == address)))
+}
+
+/// What an ended session says: ssh's own words for what went wrong (its exit code, 255, is for
+/// that), or that it simply ended.
+fn ended_text(code: u32, screen: &str) -> String {
+    if code == 0 {
+        "The session ended.".into()
+    } else {
+        format!("The connection ended. {}", crate::ssh::why(screen, "", KNOWN))
+    }
+}
+
+// ------------------------------------------------------------------------------- the view
+
+pub struct TerminalView {
+    name: String,
+    address: String,
+    addresses: Vec<String>,
+    user: String,
+    password: String,
+    /// Why there's no session: a login that failed, or how the last one ended.
+    problem: Option<String>,
+    session: Option<Session>,
+    /// The session ended, and why (its last screen stays).
+    ended: Option<String>,
+    /// The machine's key wasn't in the app's file at the start (it's taken at the first login).
+    was_known: bool,
+    key_taken: bool,
+    /// The text's size.
+    size: f32,
+    /// How many lines back the screen is, and the part of a line the wheel has turned.
+    scroll: usize,
+    scroll_part: f32,
+    sel: Option<Sel>,
+    copied: Option<Instant>,
+    seen: u64,
+}
+
+impl TerminalView {
+    pub fn new(name: &str, addresses: Vec<String>) -> TerminalView {
+        let user = LAST_USER.lock().map(|u| u.clone()).unwrap_or_default();
+        let address = addresses.first().cloned().unwrap_or_default();
+        TerminalView {
+            name: name.to_string(),
+            address,
+            addresses,
+            user,
+            password: String::new(),
+            problem: None,
+            session: None,
+            ended: None,
+            was_known: true,
+            key_taken: false,
+            size: SIZE,
+            scroll: 0,
+            scroll_part: 0.0,
+            sel: None,
+            copied: None,
+            seen: 0,
+        }
+    }
+
+    /// The addresses the VM's tools report now (a session already open keeps its own).
+    pub fn set_addresses(&mut self, addresses: Vec<String>) {
+        if self.session.is_none() && self.address.is_empty() {
+            self.address = addresses.first().cloned().unwrap_or_default();
+        }
+        self.addresses = addresses;
+    }
+
+    /// The cell's size at the text's size, in whole screen pixels: cells of a fraction of a pixel
+    /// would each be drawn with soft edges, and a thin line of the window's colour would show
+    /// between the cells of a coloured background.
+    fn cell(&self, ui: &Ui) -> (f32, f32) {
+        let font = FontId::monospace(self.size);
+        let (w, h) = ui.fonts(|f| (f.glyph_width(&font, 'M'), f.row_height(&font)));
+        (snap(ui.ctx(), w), snap(ui.ctx(), h))
+    }
+
+    /// How many rows and columns fit in `area`.
+    fn grid(&self, ui: &Ui, area: Rect) -> (u16, u16) {
+        let (cw, ch) = self.cell(ui);
+        (((area.height() / ch) as u16).max(2), ((area.width() / cw) as u16).max(10))
+    }
+
+    /// What's drawn: the login, or the session.
+    pub fn ui(&mut self, ui: &mut Ui, pal: &Pal, allow_keyboard: bool) -> Done {
+        if self.session.is_some() {
+            self.session_ui(ui, pal, allow_keyboard)
+        } else {
+            self.login_ui(ui, pal);
+            Done::Stay
+        }
+    }
+
+    fn login_ui(&mut self, ui: &mut Ui, pal: &Pal) {
+        let view_only = crate::conn::view_only();
+        let mut go = false;
+        ui.vertical_centered(|ui| {
+            ui.add_space(50.0);
+            ui.allocate_ui_with_layout(vec2(380.0, 10.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.label(egui::RichText::new(format!("Log in to {}", self.name)).size(17.0).color(pal.ink));
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new("Over SSH, with a user of the VM and its password.").size(12.0).color(pal.ink_soft));
+                ui.add_space(12.0);
+                let hint = "Address";
+                ui.label(egui::RichText::new(hint).size(12.0).color(pal.ink_soft));
+                let a = text_field(ui, pal, &mut self.address, 380.0, false);
+                if self.address.is_empty() {
+                    ui.label(egui::RichText::new("No address is known for it: install its guest tools, or type its address.").size(12.0).color(pal.ink_faint));
+                }
+                if self.addresses.len() > 1 {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new("Its addresses:").size(12.0).color(pal.ink_soft));
+                        for ad in self.addresses.clone() {
+                            if ui.selectable_label(self.address == ad, ad.as_str()).clicked() {
+                                self.address = ad;
+                            }
+                        }
+                    });
+                }
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("Username").size(12.0).color(pal.ink_soft));
+                let u = text_field(ui, pal, &mut self.user, 380.0, false);
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("Password").size(12.0).color(pal.ink_soft));
+                let p = text_field(ui, pal, &mut self.password, 380.0, true);
+                ui.label(egui::RichText::new("It is asked each time, and isn't saved.").size(12.0).color(pal.ink_faint));
+                if u.lost_focus() || p.lost_focus() || a.lost_focus() {
+                    go = ui.input(|i| i.key_pressed(Key::Enter)) && self.can_connect();
+                }
+                ui.add_space(12.0);
+                if let Some(p) = &self.problem {
+                    ui.label(egui::RichText::new(p).size(13.0).color(pal.red));
+                    ui.add_space(8.0);
+                }
+                if view_only {
+                    ui.label(egui::RichText::new("View only is on, so the terminal is closed. You can turn it off in Settings.").size(13.0).color(pal.ink_soft));
+                    ui.add_space(8.0);
+                }
+                if dialog_button(ui, pal, "connect", "Connect", Look::Primary, self.can_connect() && !view_only) {
+                    go = true;
+                }
+            });
+        });
+        if go && !view_only {
+            self.connect(ui);
+        }
+    }
+
+    fn can_connect(&self) -> bool {
+        !self.address.trim().is_empty() && !self.user.trim().is_empty() && !self.password.is_empty()
+    }
+
+    /// Starts the session with what the login has. The password is gone from here once ssh has it.
+    fn connect(&mut self, ui: &Ui) {
+        let (address, user) = (self.address.trim().to_string(), self.user.trim().to_string());
+        let area = ui.available_rect_before_wrap();
+        let grid = self.grid(ui, Rect::from_min_size(area.min, vec2(area.width() - 16.0, (area.height() - 40.0).max(1.0))));
+        self.was_known = crate::ssh::known_hosts(KNOWN).and_then(|f| std::fs::read_to_string(f).ok()).map_or(false, |c| known_has(&c, &address));
+        match Session::start(&address, &user, &self.password, ui.ctx(), grid) {
+            Ok(s) => {
+                if let Ok(mut l) = LAST_USER.lock() {
+                    *l = user;
+                }
+                self.session = Some(s);
+                self.problem = None;
+                self.ended = None;
+                self.key_taken = false;
+                self.scroll = 0;
+                self.sel = None;
+                ui.memory_mut(|m| m.request_focus(screen_id()));
+            }
+            Err(e) => self.problem = Some(e),
+        }
+        // (ssh has it now, or the login failed and it's asked again)
+        self.password = String::new();
+    }
+
+    fn session_ui(&mut self, ui: &mut Ui, pal: &Pal, allow_keyboard: bool) -> Done {
+        let mut done = Done::Stay;
+        // the strip: where it is logged in, a note, and Close Terminal (Reconnect, once it's over)
+        ui.allocate_ui_with_layout(vec2(ui.available_width(), 34.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.add_space(8.0);
+            let who = format!("{}@{}", self.user.trim(), self.address.trim());
+            ui.label(egui::RichText::new(who).size(13.0).color(pal.ink_soft));
+            if let Some(why) = &self.ended {
+                ui.label(egui::RichText::new(why).size(13.0).color(pal.red));
+            } else if self.key_taken {
+                ui.label(egui::RichText::new("First connection: its key was remembered.").size(13.0).color(pal.ink_faint));
+            }
+            if self.copied.map_or(false, |t| t.elapsed() < Duration::from_millis(1500)) {
+                ui.label(egui::RichText::new("Copied").size(13.0).color(pal.green));
+                ui.ctx().request_repaint_after(Duration::from_millis(1600));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(8.0);
+                if dialog_button(ui, pal, "close", "Close Terminal", Look::Plain, true) {
+                    done = Done::Close;
+                }
+                if self.ended.is_some() && dialog_button(ui, pal, "connect", "Reconnect", Look::Primary, true) {
+                    // (the login again, with the address and the user kept; the password is asked again)
+                    self.problem = self.ended.take();
+                    self.session = None;
+                }
+            });
+        });
+        if self.session.is_none() || done == Done::Close {
+            return done;
+        }
+        let area = ui.available_rect_before_wrap().shrink2(vec2(8.0, 0.0));
+        let view_only = crate::conn::view_only();
+        ui.allocate_rect(area, Sense::hover());
+        // (the screen's own id: the shortcuts are off while it has the keys)
+        let resp = ui.interact(area, screen_id(), Sense::click_and_drag());
+        let focused = ui.memory(|m| m.has_focus(screen_id()));
+        follow_pointer(ui, &resp, focused, allow_keyboard);
+        if focused {
+            keep_keys(ui, screen_id());
+        }
+        let (cw, ch) = self.cell(ui);
+        let grid = self.grid(ui, area);
+        // (the grid starts on a whole pixel too)
+        let origin = pos2(snap(ui.ctx(), area.min.x), snap(ui.ctx(), area.min.y));
+        let focused = ui.memory(|m| m.has_focus(screen_id()));
+        let Some(session) = self.session.as_mut() else { return done };
+        session.resize(grid);
+        if self.ended.is_none() {
+            if let Some(code) = session.ended() {
+                self.ended = Some(ended_text(code, &session.text()));
+            }
+        }
+        // the wheel scrolls back; with Ctrl it sets the text's size (over the screen only)
+        if resp.hovered() {
+            let (wheel, zoom) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+            if (zoom - 1.0).abs() > 0.001 {
+                self.size = (self.size * zoom).clamp(SIZE_LEAST, SIZE_MOST);
+            }
+            self.scroll_part += wheel / ch;
+            let whole = self.scroll_part.trunc();
+            self.scroll_part -= whole;
+            if whole != 0.0 {
+                self.scroll = (self.scroll as i64 + whole as i64).clamp(0, SCROLLBACK as i64) as usize;
+                self.sel = None;
+            }
+        }
+        let live = self.ended.is_none() && focused && allow_keyboard && !view_only;
+        let (mut copy_sel, mut scroll_by) = (false, 0i64);
+        let mut sent: Vec<u8> = vec![];
+        let app_cursor = session.parser.lock().map(|p| p.screen().application_cursor()).unwrap_or(false);
+        let bracketed = session.parser.lock().map(|p| p.screen().bracketed_paste()).unwrap_or(false);
+        if focused && allow_keyboard {
+            let (events, mods) = ui.input(|i| (i.events.clone(), i.modifiers));
+            for e in events {
+                match e {
+                    // Ctrl+Shift+C copies the selection; Ctrl+C stops the command
+                    Event::Copy if mods.shift => copy_sel = true,
+                    Event::Copy => sent.push(0x03),
+                    Event::Cut => sent.push(0x18),
+                    // Ctrl+Shift+V pastes this computer's clipboard; Ctrl+V is the terminal's own
+                    Event::Paste(t) if mods.shift => sent.extend(paste_bytes(&t, bracketed)),
+                    Event::Paste(_) => sent.push(0x16),
+                    Event::Text(t) => {
+                        if mods.alt && !mods.ctrl {
+                            sent.push(0x1b);
+                        }
+                        sent.extend(t.as_bytes());
+                    }
+                    Event::Key { key: Key::PageUp, pressed: true, modifiers, .. } if modifiers.shift => scroll_by += grid.0 as i64 - 1,
+                    Event::Key { key: Key::PageDown, pressed: true, modifiers, .. } if modifiers.shift => scroll_by -= grid.0 as i64 - 1,
+                    Event::Key { key, pressed: true, modifiers, .. } => sent.extend(key_bytes(key, modifiers, app_cursor).unwrap_or_default()),
+                    _ => {}
+                }
+            }
+        }
+        if scroll_by != 0 {
+            self.scroll = (self.scroll as i64 + scroll_by).clamp(0, SCROLLBACK as i64) as usize;
+            self.sel = None;
+        }
+        if !sent.is_empty() && live {
+            // what's typed takes the screen back to the bottom
+            self.scroll = 0;
+            self.sel = None;
+            session.send(&sent);
+        }
+        // the screen: what the scroll asks, and what it has
+        let mut parser = match session.parser.lock() {
+            Ok(p) => p,
+            Err(_) => return done,
+        };
+        parser.screen_mut().set_scrollback(self.scroll);
+        self.scroll = parser.screen().scrollback();
+        let (rows, cols) = {
+            let (r, c) = parser.screen().size();
+            (r.get(), c.get())
+        };
+        // the mouse: a drag selects (copied when it ends), a double click a word, a triple click a line
+        let at = |p: egui::Pos2| -> (u16, u16) { (((p.y - origin.y) / ch).floor().clamp(0.0, rows as f32 - 1.0) as u16, ((p.x - origin.x) / cw).floor().clamp(0.0, cols as f32 - 1.0) as u16) };
+        let mut copy_now = copy_sel;
+        if let Some(p) = resp.interact_pointer_pos() {
+            if resp.drag_started() {
+                let c = at(p);
+                self.sel = Some(Sel { anchor: c, head: c });
+            } else if resp.dragged() {
+                if let Some(s) = self.sel.as_mut() {
+                    s.head = at(p);
+                }
+            }
+            if resp.drag_stopped() && self.sel.map_or(false, |s| s.anchor != s.head) {
+                copy_now = true;
+            }
+            if resp.triple_clicked() {
+                let (r, _) = at(p);
+                self.sel = Some(Sel { anchor: (r, 0), head: (r, cols - 1) });
+                copy_now = true;
+            } else if resp.double_clicked() {
+                let (r, c) = at(p);
+                let line: Vec<char> = (0..cols).map(|x| parser.screen().cell(r, x).map_or(' ', |cell| cell.contents().chars().next().unwrap_or(' '))).collect();
+                let (a, b) = word_at(&line, c as usize);
+                self.sel = Some(Sel { anchor: (r, a as u16), head: (r, b as u16) });
+                copy_now = true;
+            } else if resp.clicked() {
+                self.sel = None;
+            }
+        }
+        if copy_now {
+            if let Some(s) = self.sel {
+                let ((r0, c0), (r1, c1)) = s.ordered();
+                let text = parser.screen().contents_between(r0, c0, r1, c1.saturating_add(1));
+                if !text.trim().is_empty() {
+                    ui.ctx().copy_text(text);
+                    self.copied = Some(Instant::now());
+                }
+            }
+        }
+        // draw
+        let painter = ui.painter_at(area);
+        painter.rect_filled(area, CornerRadius::ZERO, pal.input);
+        let font = FontId::monospace(self.size);
+        let screen = parser.screen();
+        // the backgrounds of all the cells first, then the text over them: an icon wider than its cell
+        // runs into the next one, whose background is drawn before it, not over it
+        let mut texts = vec![];
+        for r in 0..rows {
+            let mut c = 0u16;
+            while c < cols {
+                let Some(cell) = screen.cell(r, c) else { break };
+                if cell.is_wide_continuation() {
+                    c += 1;
+                    continue;
+                }
+                let width = if cell.is_wide() { 2.0 } else { 1.0 };
+                let (mut fg, mut bg) = (colour(pal, cell.fgcolor(), true, cell.bold()), colour(pal, cell.bgcolor(), false, false));
+                if cell.inverse() {
+                    std::mem::swap(&mut fg, &mut bg);
+                }
+                if cell.dim() {
+                    fg = fg.gamma_multiply(0.6);
+                }
+                let selected = self.sel.map_or(false, |s| s.has(r, c));
+                if selected {
+                    (fg, bg) = (pal.on_accent, pal.accent);
+                }
+                let pos = pos2(origin.x + c as f32 * cw, origin.y + r as f32 * ch);
+                let rect = Rect::from_min_size(pos, vec2(cw * width, ch));
+                if bg != pal.input {
+                    painter.rect_filled(rect, CornerRadius::ZERO, bg);
+                }
+                if cell.has_contents() && cell.contents() != " " {
+                    // a glyph wider than its cell: it may take the next cell when that is empty, and is
+                    // made smaller to fit when it isn't
+                    let next_empty = !cell.is_wide() && screen.cell(r, c + 1).map_or(false, |n| !n.has_contents() || n.contents() == " ");
+                    let room = if cell.is_wide() || next_empty { 2.0 } else { 1.0 };
+                    let size = match cell.contents().chars().next() {
+                        Some(ch) if !ch.is_ascii() && cell.contents().chars().count() == 1 => fitted_size(ch, ui.fonts(|f| f.glyph_width(&font, ch)), cw * room, self.size),
+                        _ => self.size,
+                    };
+                    texts.push((pos, rect, cell.contents(), fg, size, cell.underline()));
+                } else if cell.underline() {
+                    texts.push((pos, rect, "", fg, self.size, true));
+                }
+                c += if cell.is_wide() { 2 } else { 1 };
+            }
+        }
+        for (pos, rect, text, fg, size, underline) in texts {
+            if !text.is_empty() {
+                if size == self.size {
+                    painter.text(pos, Align2::LEFT_TOP, text, font.clone(), fg);
+                } else {
+                    painter.text(pos + vec2(0.0, ch / 2.0), Align2::LEFT_CENTER, text, FontId::monospace(size), fg);
+                }
+            }
+            if underline {
+                painter.line_segment([rect.left_bottom() - vec2(0.0, 1.0), rect.right_bottom() - vec2(0.0, 1.0)], Stroke::new(1.0_f32, fg));
+            }
+        }
+        if self.scroll == 0 && !screen.hide_cursor() && self.ended.is_none() {
+            let (r, c) = screen.cursor_position();
+            let rect = Rect::from_min_size(pos2(origin.x + c as f32 * cw, origin.y + r as f32 * ch), vec2(cw, ch));
+            if focused {
+                painter.rect_filled(rect, CornerRadius::ZERO, pal.accent.gamma_multiply(0.7));
+            } else {
+                painter.rect_stroke(rect, CornerRadius::ZERO, Stroke::new(1.0_f32, pal.accent), egui::StrokeKind::Inside);
+            }
+        }
+        if self.scroll > 0 {
+            painter.text(pos2(area.max.x - 6.0, area.min.y + 4.0), Align2::RIGHT_TOP, format!("{} lines back: type to return", self.scroll), FontId::proportional(12.0), pal.ink_faint);
+        }
+        if view_only {
+            painter.text(pos2(area.max.x - 6.0, area.max.y - 6.0), Align2::RIGHT_BOTTOM, "View only is on: the terminal takes no keys", FontId::proportional(12.0), pal.ink_faint);
+        }
+        drop(parser);
+        // the machine's key, if this login took it
+        let seen = session.seen.load(Ordering::Relaxed);
+        if !self.was_known && !self.key_taken && seen != self.seen {
+            self.key_taken = crate::ssh::known_hosts(KNOWN).and_then(|f| std::fs::read_to_string(f).ok()).map_or(false, |c| known_has(&c, self.address.trim()));
+        }
+        self.seen = seen;
+        done
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn none() -> Modifiers {
+        Modifiers::NONE
+    }
+
+    #[test]
+    fn keys_are_what_a_terminal_sends() {
+        assert_eq!(key_bytes(Key::Enter, none(), false), Some(b"\r".to_vec()));
+        assert_eq!(key_bytes(Key::Backspace, none(), false), Some(vec![0x7f]));
+        assert_eq!(key_bytes(Key::Tab, Modifiers::SHIFT, false), Some(b"\x1b[Z".to_vec()));
+        assert_eq!(key_bytes(Key::ArrowUp, none(), false), Some(b"\x1b[A".to_vec()));
+        // (vim and the like ask for the other form)
+        assert_eq!(key_bytes(Key::ArrowUp, none(), true), Some(b"\x1bOA".to_vec()));
+        assert_eq!(key_bytes(Key::ArrowRight, Modifiers::CTRL, false), Some(b"\x1b[1;5C".to_vec()));
+        assert_eq!(key_bytes(Key::Delete, none(), false), Some(b"\x1b[3~".to_vec()));
+        assert_eq!(key_bytes(Key::F1, none(), false), Some(b"\x1bOP".to_vec()));
+        assert_eq!(key_bytes(Key::F4, none(), false), Some(b"\x1bOS".to_vec()));
+        assert_eq!(key_bytes(Key::F5, none(), false), Some(b"\x1b[15~".to_vec()));
+        assert_eq!(key_bytes(Key::F12, none(), false), Some(b"\x1b[24~".to_vec()));
+    }
+
+    #[test]
+    fn control_keys_are_control_characters_and_letters_are_text() {
+        assert_eq!(key_bytes(Key::D, Modifiers::CTRL, false), Some(vec![4]));
+        assert_eq!(key_bytes(Key::Z, Modifiers::CTRL, false), Some(vec![26]));
+        assert_eq!(key_bytes(Key::A, Modifiers::CTRL | Modifiers::ALT, false), Some(vec![0x1b, 1]));
+        assert_eq!(key_bytes(Key::OpenBracket, Modifiers::CTRL, false), Some(vec![0x1b]));
+        // (a letter alone comes as text: sending it here too would type it twice)
+        assert_eq!(key_bytes(Key::A, none(), false), None);
+        assert_eq!(key_bytes(Key::A, Modifiers::SHIFT, false), None);
+        assert_eq!(key_bytes(Key::Num1, Modifiers::CTRL, false), None);
+    }
+
+    #[test]
+    fn a_paste_is_one_piece_with_no_commands_hidden_in_it() {
+        assert_eq!(paste_bytes("ls\nls -l\r\n", false), b"ls\rls -l\r".to_vec());
+        assert_eq!(paste_bytes("ls", true), b"\x1b[200~ls\x1b[201~".to_vec());
+        // (an Escape in pasted text could end the paste early and run what follows)
+        assert_eq!(paste_bytes("a\x1b[201~rm -rf x", true), b"\x1b[200~a[201~rm -rf x\x1b[201~".to_vec());
+        assert_eq!(paste_bytes("a\tb\x07", false), b"a\tb".to_vec());
+    }
+
+    #[test]
+    fn colours_are_the_themes_and_the_256() {
+        let (dark, light) = (crate::theme::DARK, crate::theme::LIGHT);
+        assert_eq!(colour(&dark, vt100::Color::Default, true, false), dark.ink);
+        assert_eq!(colour(&light, vt100::Color::Default, false, false), light.input);
+        assert_ne!(palette(&dark, 1), palette(&light, 1));
+        assert_eq!(colour(&dark, vt100::Color::Idx(1), true, true), palette(&dark, 9));
+        assert_eq!(colour(&dark, vt100::Color::Idx(1), false, true), palette(&dark, 1));
+        assert_eq!(palette(&dark, 16), Color32::from_rgb(0, 0, 0));
+        assert_eq!(palette(&dark, 231), Color32::from_rgb(255, 255, 255));
+        assert_eq!(palette(&dark, 232), Color32::from_rgb(8, 8, 8));
+        assert_eq!(colour(&dark, vt100::Color::Rgb(1, 2, 3), true, false), Color32::from_rgb(1, 2, 3));
+    }
+
+    #[test]
+    fn a_double_click_takes_a_word_and_a_selection_is_ordered() {
+        let line: Vec<char> = "cd /etc/ssh  ls".chars().collect();
+        assert_eq!(word_at(&line, 1), (0, 1));
+        assert_eq!(word_at(&line, 5), (3, 10));
+        assert_eq!(word_at(&line, 11), (11, 12));
+        assert_eq!(word_at(&line, 99), (99, 99));
+        let s = Sel { anchor: (3, 4), head: (1, 2) };
+        assert_eq!(s.ordered(), ((1, 2), (3, 4)));
+        assert!(s.has(2, 0) && s.has(1, 2) && s.has(3, 4) && !s.has(1, 1) && !s.has(3, 5));
+    }
+
+    #[test]
+    fn a_first_visit_is_told_from_the_next_ones() {
+        let file = "10.0.0.5 ssh-ed25519 AAAA\n[10.0.0.6]:2222,10.0.0.7 ssh-rsa BBBB\n";
+        assert!(known_has(file, "10.0.0.5"));
+        assert!(known_has(file, "10.0.0.7"));
+        assert!(!known_has(file, "10.0.0.50"));
+        assert!(!known_has("", "10.0.0.5"));
+    }
+
+    #[test]
+    fn an_ended_session_says_why() {
+        assert_eq!(ended_text(0, "logout\nConnection to 10.0.0.5 closed.\n"), "The session ended.");
+        assert!(ended_text(255, "ssh: connect to host 10.0.0.5 port 22: Connection refused\n").contains("SSH is turned off on it."));
+        assert!(ended_text(255, "root@10.0.0.5: Permission denied (publickey,password).\n").contains("password isn't right"));
+        assert!(ended_text(255, "Connection to 10.0.0.5 closed by remote host.\n").contains("closed by remote host"));
+    }
+
+    /// A real ssh on a real terminal, with a fake `ssh` that prints what it was given: the
+    /// password is in its environment only, never in its arguments.
+    #[cfg(unix)]
+    #[test]
+    fn the_password_reaches_ssh_through_its_environment_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("svm-fake-term-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("ssh");
+        std::fs::write(&fake, "#!/bin/sh\necho \"ARGS:$*\"\necho \"ENV:$SVM_ASKPASS_SECRET\"\nexit 3\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("PATH", format!("{}:{}", dir.display(), std::env::var("PATH").unwrap_or_default()));
+        let mut s = Session::start("10.0.0.5", "root", "s3cret-pw", &egui::Context::default(), (24, 80)).unwrap();
+        let began = Instant::now();
+        while s.ended().is_none() && began.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(s.ended(), Some(3));
+        let text = s.text();
+        let args = text.lines().find(|l| l.starts_with("ARGS:")).unwrap_or("");
+        assert!(args.contains("-l root -- 10.0.0.5") && args.contains("vms_known_hosts"), "{}", text);
+        assert!(!args.contains("s3cret-pw"), "{}", args);
+        assert!(text.contains("ENV:s3cret-pw"), "{}", text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With a real ssh server (this test is run by hand, in a container that has one: SVM_TEST_SSH_USER
+    /// and SVM_TEST_SSH_PASSWORD are a login on 127.0.0.1): a login through the pseudo-terminal, a
+    /// command typed, its answer on the screen, and `exit` ending the session with 0. The app's own
+    /// answer to ssh's password question is stood in for by a script that prints the same variable.
+    #[cfg(unix)]
+    #[test]
+    #[ignore]
+    fn a_real_login_runs_a_command_and_exits() {
+        use std::os::unix::fs::PermissionsExt;
+        let (user, password) = (std::env::var("SVM_TEST_SSH_USER").unwrap(), std::env::var("SVM_TEST_SSH_PASSWORD").unwrap());
+        let dir = std::env::temp_dir().join(format!("svm-real-term-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ask = dir.join("ask.sh");
+        std::fs::write(&ask, "#!/bin/sh\necho \"$SVM_ASKPASS_SECRET\"\n").unwrap();
+        let wrap = dir.join("ssh");
+        std::fs::write(&wrap, format!("#!/bin/sh\nSSH_ASKPASS={} exec /usr/bin/ssh \"$@\"\n", ask.display())).unwrap();
+        for f in [&ask, &wrap] {
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::env::set_var("PATH", format!("{}:{}", dir.display(), std::env::var("PATH").unwrap_or_default()));
+        let mut s = Session::start("127.0.0.1", &user, &password, &egui::Context::default(), (24, 80)).unwrap();
+        let wait = |s: &mut Session, what: &str| {
+            let began = Instant::now();
+            while !s.text().contains(what) && s.ended().is_none() && began.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(s.text().contains(what), "no {:?} on: {}", what, s.text());
+        };
+        wait(&mut s, "$");
+        s.send(b"echo RESULT$((6*7))\r");
+        wait(&mut s, "RESULT42");
+        assert!(!s.text().contains(&password));
+        s.send(b"exit\r");
+        let began = Instant::now();
+        while s.ended().is_none() && began.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(s.ended(), Some(0), "{}", s.text());
+        // (a wrong password: ssh ends with 255, and the reason is said)
+        let mut bad = Session::start("127.0.0.1", &user, "not-the-password", &egui::Context::default(), (24, 80)).unwrap();
+        let began = Instant::now();
+        while bad.ended().is_none() && began.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(bad.ended(), Some(255));
+        assert!(ended_text(255, &bad.text()).contains("password isn't right"), "{}", bad.text());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_icon_wider_than_its_cell_is_made_to_fit_the_room_it_has() {
+        // (an icon is 14 wide at size 14: a cell of Hack is 8.4)
+        let (cell, icon) = (8.4_f32, 14.0_f32);
+        // the next cell empty: two cells, and it fits as it is
+        assert_eq!(fitted_size('\u{f30a}', icon, 2.0 * cell, 14.0), 14.0);
+        // the next cell not empty: one cell, and it is made smaller to fit
+        let s = fitted_size('\u{f30a}', icon, cell, 14.0);
+        assert!(s < 14.0 && (s * icon / 14.0 - cell).abs() < 0.01, "{}", s);
+        // letters and the Powerline arrows are as they are
+        assert_eq!(fitted_size('e', cell, cell, 14.0), 14.0);
+        assert_eq!(fitted_size('\u{e0b0}', icon, cell, 14.0), 14.0);
+        // something wider than two cells is made smaller even with room
+        assert!(fitted_size('\u{f30a}', 30.0, 2.0 * cell, 14.0) < 14.0);
+    }
+
+    #[test]
+    fn cells_are_whole_pixels_so_no_line_shows_between_coloured_ones() {
+        // (at 1 and at 1.25 screen pixels to the point: the edges land on pixels both times)
+        for ppp in [1.0_f32, 1.25, 1.5, 2.0] {
+            for w in [8.43_f32, 8.4, 7.0, 0.2] {
+                let v = snap_to(ppp, w) * ppp;
+                assert!((v - v.round()).abs() < 1e-4 && v >= 1.0, "{} at {}: {}", w, ppp, v);
+            }
+        }
+    }
+
+    #[test]
+    fn with_no_ssh_program_the_help_says_how_to_get_one() {
+        assert!(no_ssh_help().starts_with("This computer has no ssh program (OpenSSH)."));
+        assert!(no_ssh_help().len() > crate::ssh::NO_SSH.len());
+    }
+}

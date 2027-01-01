@@ -31,6 +31,8 @@ install -Dpm644 README.md "$root/usr/share/doc/$name/README.md"
     cat LICENSE
     printf '\n----\n\nThe Inter font built into the program:\n\n'
     cat assets/fonts/LICENSE-Inter.txt
+    printf '\n----\n\nThe icon font built into the program (for the terminal):\n\n'
+    cat assets/fonts/LICENSE-NerdFontsSymbols.txt
 } >"$root/usr/share/doc/$name/copyright"
 chmod 644 "$root/usr/share/doc/$name/copyright"
 desktop-file-validate "$root/usr/share/applications/$name.desktop"

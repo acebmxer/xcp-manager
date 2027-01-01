@@ -5,7 +5,8 @@ Most changes need [View only](connecting.md#view-only) off.
 ## Find a VM
 
 Pick it in the list on the left. Its tabs are **Overview**, **Performance**,
-**Snapshots**, **Console**, **History** and **Details**.
+**Snapshots**, **Console**, **Terminal**, **History** and **Details**. Console and
+Terminal are buttons at the end of the row, beside **Actions**.
 
 ## Start, stop and more
 
@@ -68,6 +69,49 @@ it.
 
 A screenshot sends nothing to the VM, so it works with **View only** on.
 
+## Use a terminal (SSH)
+
+**Terminal**, the button beside **Console**, logs in to a VM that runs and gives
+you its command line, like an SSH program. It needs the VM to run an SSH server
+that takes a password, and this computer to have an `ssh` program: the OpenSSH
+client. Where it's missing, the tab says how to get it (on Windows: Settings,
+System, Optional features, OpenSSH Client).
+
+1. Open **Terminal**. The address is the VM's first one that its guest tools
+   report; if it has several, pick another below the box. With no guest tools, type
+   the address.
+2. Type the username and password, then **Connect**. They are asked each time,
+   and the app remembers only the last username until it closes. The password
+   goes to `ssh` through its environment: never on a command line or in a file.
+3. The first time you log in to a VM, its SSH key is remembered (in
+   `vms_known_hosts`, in the app's settings folder) and the terminal says so.
+   After that, a VM whose key changed is refused. If you reinstalled the VM, remove its line from that
+   file.
+
+What it does:
+
+- Selecting text with the mouse copies it. Double-click selects a word and
+  triple-click a line. **Ctrl+Shift+C** copies too, and **Ctrl+Shift+V** pastes
+  this computer's clipboard. Several lines go in at once, with no warning.
+- **Ctrl+C** stops a command, as in any terminal. Every other key goes to the VM:
+  the app's own shortcuts (Ctrl+B and the like) are off while the mouse is over
+  the terminal.
+- The mouse wheel goes back up to 5,000 lines; Shift+Page Up and Page Down too.
+  Ctrl and the mouse wheel change the text size. Typing takes you back to the
+  bottom.
+- The session goes on while you look at another tab or another VM. It ends with
+  **Close Terminal**, with `exit`, when the VM goes off, or when the app closes.
+  One terminal per VM. If the connection is lost, the tab says why and
+  **Reconnect** asks for the password again.
+- The demo server's VMs have no terminal.
+
+**View only** turns the terminal off: nothing is typed or pasted, and no login is
+made.
+
+Not there yet: a saved login, using an SSH key, and a terminal for a server.
+Programs that take the mouse (such as `vim` or `tmux` with the mouse on) don't get
+it.
+
 ## Tried on a real pool
 
 - **Type the clipboard**, one line at a time.
@@ -75,6 +119,6 @@ A screenshot sends nothing to the VM, so it works with **View only** on.
 - A new Windows 11 VM with Secure Boot and a virtual TPM, up to the disk page of
   Windows setup.
 
-**Paste the clipboard** on a Windows VM has not been tried. **Screenshot** has
+**Terminal** has not been tried on a real VM yet, nor on Windows. **Paste the clipboard** on a Windows VM has not been tried. **Screenshot** has
 not been tried on a real console yet, and **Copy** has not been tried on Wayland
 or Windows. The other actions on this page are not confirmed on a real pool.

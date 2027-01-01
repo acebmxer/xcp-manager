@@ -29,6 +29,8 @@ tar = { version = "0.4", default-features = false } # reads and writes .xva arch
 ruzstd = "0.9" # reads what a .xva compressed with zstd holds, before it is imported
 roxmltree = "0.21" # reads .ovf descriptors (VM Conversion)
 minisign-verify = "0.3.0"
+portable-pty = "0.9" # the SSH terminal: ssh on a pseudo-terminal (terminal.rs)
+vt100 = "0.18" # the terminal's screen: what ssh prints, as a grid of cells (terminal.rs)
 
 [build-dependencies]
 # puts the icon into the Windows .exe (build.rs)

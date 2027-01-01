@@ -84,6 +84,7 @@ jobs:
           install -Dm644 packaging/xcp-manager.svg AppDir/xcp-manager.svg
           install -Dm644 LICENSE AppDir/usr/share/licenses/xcp-manager/LICENSE
           install -Dm644 assets/fonts/LICENSE-Inter.txt AppDir/usr/share/licenses/xcp-manager/LICENSE-Inter.txt
+          install -Dm644 assets/fonts/LICENSE-NerdFontsSymbols.txt AppDir/usr/share/licenses/xcp-manager/LICENSE-NerdFontsSymbols.txt
           install -Dm644 /usr/share/doc/libssl3/copyright AppDir/usr/share/licenses/xcp-manager/LICENSE-OpenSSL.txt
           ln -s usr/bin/xcp-manager AppDir/AppRun
 
@@ -124,7 +125,7 @@ jobs:
           set -euo pipefail
           mkdir -p package release
           cp target/release/xcp-manager.exe LICENSE README.md package/
-          cp assets/fonts/LICENSE-Inter.txt package/
+          cp assets/fonts/LICENSE-Inter.txt assets/fonts/LICENSE-NerdFontsSymbols.txt package/
           (cd package && 7z a "../release/xcp-manager-$VERSION-windows-x86_64.zip" .)
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

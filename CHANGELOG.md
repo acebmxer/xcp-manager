@@ -7,6 +7,17 @@ All notable changes to xcp-manager are listed here. The format follows
 
 ### Added
 
+- A Terminal for a VM that runs, a button beside Console: logs in over SSH with a username and a
+  password asked each time (the last username is kept until the app closes), and gives its command
+  line in the app, through the computer's own `ssh` program (on Windows, the OpenSSH Client), with
+  colours, 5,000 lines of scrollback, and text that is copied by selecting it. Ctrl+Shift+C and
+  Ctrl+Shift+V copy and paste, Ctrl+C stops a command, and the app's shortcuts are off while it has
+  the keys. The session goes on while another tab or VM is shown, and ends with Close Terminal,
+  `exit` or the VM going off; the VM's key is remembered at the first login. The password reaches
+  ssh through its environment only. View only turns it off. Where there's no `ssh`, the tab says
+  how to get it. It has an icon font built in (Symbols Nerd Font Mono, about 2.6 MB), so the icons of
+  prompt themes (Oh My Zsh, Powerlevel10k, Starship) show. Not tried on a real VM yet; saved logins,
+  SSH keys and servers come next.
 - Ctrl+Shift+V in a VM's console pastes this computer's clipboard, the same as Actions: pasted with
   guest tools, typed without. The keys aren't sent to the VM. With no text on the clipboard a note
   says so. View only blocks it. Plain Ctrl+V is unchanged (the VM's own clipboard). Not tried on a

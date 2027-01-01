@@ -37,6 +37,7 @@ mod shown;
 mod single;
 mod ssh;
 mod sshswitch;
+mod terminal;
 mod theme;
 mod update;
 mod update_pkg;

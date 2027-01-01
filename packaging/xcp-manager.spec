@@ -68,14 +68,14 @@ cargo build --release --locked
 install -Dpm755 target/release/%{name} %{buildroot}%{_bindir}/%{name}
 install -Dpm644 packaging/%{name}.desktop %{buildroot}%{_datadir}/applications/%{name}.desktop
 install -Dpm644 packaging/%{name}.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/%{name}.svg
-# Both licenses are named LICENSE*, so they are installed side by side.
-cp -p assets/fonts/LICENSE-Inter.txt .
+# All the licenses are named LICENSE*, so they are installed side by side.
+cp -p assets/fonts/LICENSE-Inter.txt assets/fonts/LICENSE-NerdFontsSymbols.txt .
 
 %check
 desktop-file-validate %{buildroot}%{_datadir}/applications/%{name}.desktop
 
 %files
-%license LICENSE LICENSE-Inter.txt
+%license LICENSE LICENSE-Inter.txt LICENSE-NerdFontsSymbols.txt
 %doc README.md
 %{_bindir}/%{name}
 %{_datadir}/applications/%{name}.desktop

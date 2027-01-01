@@ -1607,7 +1607,7 @@ fn scancode(k: Key) -> Option<u32> {
 /// click or drag there), and back to the window when the pointer leaves, unless a mouse button is
 /// still held. Hovering doesn't take it from a text box being typed in; a click does. With a dialog
 /// open (`allow` false) the VM never has it.
-fn follow_pointer(ui: &Ui, resp: &egui::Response, focused: bool, allow: bool) {
+pub(crate) fn follow_pointer(ui: &Ui, resp: &egui::Response, focused: bool, allow: bool) {
     if !allow {
         if focused {
             ui.memory_mut(|m| m.surrender_focus(resp.id));
@@ -1627,7 +1627,7 @@ fn follow_pointer(ui: &Ui, resp: &egui::Response, focused: bool, allow: bool) {
 }
 
 /// Tab, arrows and Escape belong to the VM while it has the keyboard.
-fn keep_keys(ui: &Ui, id: egui::Id) {
+pub(crate) fn keep_keys(ui: &Ui, id: egui::Id) {
     ui.memory_mut(|m| m.set_focus_lock_filter(id, egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true }));
 }
 

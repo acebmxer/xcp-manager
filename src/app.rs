@@ -507,6 +507,8 @@ enum Tab {
     Storage,
     Networking,
     Console,
+    /// A VM's SSH terminal, beside its Console (a button at the row's end as well).
+    Terminal,
     IsoFiles,
     /// Every pool's ISO files, by library (All servers).
     IsoLibrary,
@@ -554,6 +556,7 @@ impl Tab {
             Tab::Storage => "Storage",
             Tab::Networking => "Networking",
             Tab::Console => "Console",
+            Tab::Terminal => "Terminal",
             Tab::IsoFiles => "ISO Files",
             Tab::IsoLibrary => "ISO Library",
             Tab::VmStorage => "VM Storage",
@@ -1015,6 +1018,8 @@ pub struct App {
     ip_busy: HashSet<String>,
     dialog: Dialog,
     console: Option<ConsoleView>,
+    /// The VMs' SSH terminals, by server and VM: a session goes on while something else is shown.
+    terminals: std::collections::HashMap<(u32, String), crate::terminal::TerminalView>,
     /// Earlier servers and the account used on each, newest first.
     known_hosts: Vec<(String, String)>,
     /// None while still asking the system whether it has a keychain.
@@ -1235,6 +1240,7 @@ impl App {
             applied_dark: None,
             tab: Tab::Home,
             before_console: Tab::Overview,
+            terminals: std::collections::HashMap::new(),
             closed_sections: HashSet::new(),
             field_records: HashMap::new(),
             details_search: String::new(),
@@ -5932,7 +5938,7 @@ impl App {
                     None => self.dialog = Dialog::Message { title: "Screenshot".into(), text: "The console has no picture yet: wait for its screen to appear, then try again.".into() },
                 },
                 Intent::Tab(t) => {
-                    if t == Tab::Console && self.tab != Tab::Console {
+                    if matches!(t, Tab::Console | Tab::Terminal) && !matches!(self.tab, Tab::Console | Tab::Terminal) {
                         self.before_console = self.tab;
                     }
                     self.tab = t;
@@ -6927,6 +6933,9 @@ impl App {
         if self.tabs_for(sel).contains(&Tab::Console) {
             w += CONSOLE_BTN + TOOL_GAP; // Console, before the separator
         }
+        if self.tabs_for(sel).contains(&Tab::Terminal) {
+            w += CONSOLE_BTN + TOOL_GAP; // Terminal, beside it
+        }
         if w > 0.0 {
             w + SEP_W + 8.0
         } else {
@@ -6971,6 +6980,9 @@ impl App {
     fn tab_actions(&mut self, ui: &mut Ui, free: Rect, sel: &Node, current: Tab, need: f32, out: &mut Vec<Intent>) {
         let pal = self.pal;
         let console_to = self.tabs_for(sel).contains(&Tab::Console).then(|| if current == Tab::Console { self.before_console } else { Tab::Console });
+        let terminal_to = self.tabs_for(sel).contains(&Tab::Terminal).then(|| if current == Tab::Terminal { self.before_console } else { Tab::Terminal });
+        // (a terminal is for a VM that runs)
+        let terminal_on = self.vm_of(sel).map_or(false, |(_, _, v)| matches!(v.power, PowerState::Running | PowerState::Paused));
         let vm = self.vm_of(sel).map(|(s, _, v)| (s.id, v.rref.clone()));
         // each power action shown: which, whether it can run, and its Force partner's
         let actions: Vec<(usize, bool, Option<(usize, bool)>)> = match self.vm_of(sel).map(|x| x.2) {
@@ -7084,6 +7096,11 @@ impl App {
                 if let Some(to) = console_to {
                     let label = if current == Tab::Console { "Close Console" } else { "Console" };
                     tools::tool_entries(ui, &pal, vec![("console", label, Intent::Tab(to), true, "")], out);
+                    ui.separator();
+                }
+                if let Some(to) = terminal_to {
+                    let label = if current == Tab::Terminal { "Leave Terminal" } else { "Terminal" };
+                    tools::tool_entries(ui, &pal, vec![("console", label, Intent::Tab(to), terminal_on, "Start the VM first")], out);
                     ui.separator();
                 }
             }
@@ -7204,9 +7221,17 @@ impl App {
             }
         }
         if !inside {
+            // (drawn right to left: Terminal, then Console on its left)
+            if let Some(to) = terminal_to {
+                let on = current == Tab::Terminal;
+                let tip = if on { "Back to where you were" } else if terminal_on { "Log in to it over SSH, to work in it" } else { "Start the VM first" };
+                if ui.add_enabled_ui(terminal_on, |ui| console_button(ui, &pal, on, "Terminal")).inner.on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
+                    out.push(Intent::Tab(to));
+                }
+            }
             if let Some(to) = console_to {
                 let on = current == Tab::Console;
-                if console_button(ui, &pal, on).on_hover_text(if on { "Back to where you were" } else { "Its screen, to work in it" }).clicked() {
+                if console_button(ui, &pal, on, "Console").on_hover_text(if on { "Back to where you were" } else { "Its screen, to work in it" }).clicked() {
                     out.push(Intent::Tab(to));
                 }
             }
@@ -7452,7 +7477,7 @@ impl App {
             Kind::Template => vec![Tab::Overview, Tab::Logs, Tab::Details],
             Kind::Folder => vec![Tab::Storage],
             _ if !has_data => vec![Tab::General, Tab::Logs],
-            Kind::Vm => vec![Tab::Overview, Tab::Performance, Tab::Snapshots, Tab::Console, Tab::Logs, Tab::Details],
+            Kind::Vm => vec![Tab::Overview, Tab::Performance, Tab::Snapshots, Tab::Console, Tab::Terminal, Tab::Logs, Tab::Details],
             Kind::Host => vec![Tab::Overview, Tab::Performance, Tab::Storage, Tab::Console, Tab::Logs, Tab::Details],
             Kind::Pool => vec![Tab::Overview, Tab::Storage, Tab::Logs, Tab::Details, Tab::Helper],
             _ => vec![Tab::General, Tab::Logs],
@@ -9566,6 +9591,61 @@ impl App {
         });
     }
 
+    /// What a shut down or suspended VM's console or terminal says, with the button to start or
+    /// resume it (`to`: what it's needed for).
+    fn vm_off_message(&self, ui: &mut Ui, sel: &Node, power: PowerState, to: &str, out: &mut Vec<Intent>) {
+        let pal = self.pal;
+        let (text, op) = match power {
+            PowerState::Suspended => (format!("This VM is suspended. Resume it to {}.", to), "resume"),
+            _ => (format!("This VM is shut down. Start it to {}.", to), "start"),
+        };
+        let action = ACTIONS.iter().position(|a| a.op == op);
+        ui.vertical_centered(|ui| {
+            ui.add_space(80.0);
+            ui.label(egui::RichText::new(text).size(15.0).color(pal.ink_soft));
+            ui.add_space(12.0);
+            if let Some(i) = action {
+                if dialog_button(ui, &pal, op, ACTIONS[i].label, Look::Primary, self.can_run(&ACTIONS[i], sel)) {
+                    out.push(Intent::Action(i));
+                }
+            }
+        });
+    }
+
+    /// A VM's SSH terminal: its login, then its session. It's for a VM that runs; the session goes
+    /// on while another tab or VM is shown (`terminals`), and ends with Close Terminal, `exit` or
+    /// the VM going off.
+    fn terminal_tab(&mut self, ui: &mut Ui, sel: &Node, out: &mut Vec<Intent>) {
+        let pal = self.pal;
+        let Some((sid, vref, name, _, power)) = self.console_target(sel).filter(|_| sel.kind == Kind::Vm) else { return };
+        let note = |ui: &mut Ui, text: &str| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(80.0);
+                ui.label(egui::RichText::new(text).size(15.0).color(pal.ink_soft));
+            });
+        };
+        if !matches!(power, PowerState::Running | PowerState::Paused) {
+            self.vm_off_message(ui, sel, power, "use its terminal", out);
+            return;
+        }
+        if self.server(sid).map_or(false, |s| s.conn.is_demo()) {
+            note(ui, "The demo server has no SSH: its VMs aren't real.");
+            return;
+        }
+        if !crate::terminal::has_ssh() {
+            note(ui, crate::terminal::no_ssh_help());
+            return;
+        }
+        let ips = self.vm_of(sel).map(|x| x.2.ips.clone()).unwrap_or_default();
+        let allow_keyboard = matches!(self.dialog, Dialog::None);
+        let key = (sid, vref.clone());
+        let view = self.terminals.entry(key.clone()).or_insert_with(|| crate::terminal::TerminalView::new(&name, ips.clone()));
+        view.set_addresses(ips);
+        if view.ui(ui, &pal, allow_keyboard) == crate::terminal::Done::Close {
+            self.terminals.remove(&key);
+        }
+    }
+
     /// The VM's screen. A shut down or suspended VM has none: offer to start or resume it.
     fn console_tab(&mut self, ui: &mut Ui, sel: &Node, out: &mut Vec<Intent>) {
         let pal = self.pal;
@@ -9582,21 +9662,7 @@ impl App {
         }
         if !matches!(power, PowerState::Running | PowerState::Paused) {
             self.console = None;
-            let (text, op) = match power {
-                PowerState::Suspended => ("This VM is suspended. Resume it to see its console.", "resume"),
-                _ => ("This VM is shut down. Start it to see its console.", "start"),
-            };
-            let action = ACTIONS.iter().position(|a| a.op == op);
-            ui.vertical_centered(|ui| {
-                ui.add_space(80.0);
-                ui.label(egui::RichText::new(text).size(15.0).color(pal.ink_soft));
-                ui.add_space(12.0);
-                if let Some(i) = action {
-                    if dialog_button(ui, &pal, op, ACTIONS[i].label, Look::Primary, self.can_run(&ACTIONS[i], sel)) {
-                        out.push(Intent::Action(i));
-                    }
-                }
-            });
+            self.vm_off_message(ui, sel, power, "see its console", out);
             return;
         }
         if self.console.as_ref().map_or(true, |c| c.sid != sid || c.vm != vref) {
@@ -11574,8 +11640,8 @@ impl App {
 
     fn shortcuts(&self, ctx: &egui::Context, sel: &Node) -> Vec<Intent> {
         let mut out = vec![];
-        if !matches!(self.dialog, Dialog::None) || console::has_focus(ctx) {
-            return out; // keys go to the dialog, or to the VM's console
+        if !matches!(self.dialog, Dialog::None) || console::has_focus(ctx) || crate::terminal::has_focus(ctx) {
+            return out; // keys go to the dialog, or to the VM's console or terminal
         }
         let keys = [(Key::B, Shortcut::CtrlB), (Key::E, Shortcut::CtrlE), (Key::R, Shortcut::CtrlR), (Key::Y, Shortcut::CtrlY)];
         for (k, sc) in keys {
@@ -11698,6 +11764,20 @@ impl eframe::App for App {
         let target = self.console_target(&sel).map(|t| (t.0, t.1));
         if self.console.as_ref().map_or(false, |c| target.as_ref() != Some(&(c.sid, c.vm.clone()))) {
             self.console = None;
+        }
+        // A terminal's session ends with its VM going off (or gone, or its server removed): not
+        // while the server's data is being fetched again.
+        let ended: Vec<(u32, String)> = self
+            .terminals
+            .keys()
+            .filter(|(sid, vm)| match self.server(*sid) {
+                None => true,
+                Some(s) => s.data.as_ref().map_or(false, |d| d.vm(vm).map_or(true, |v| !matches!(v.power, PowerState::Running | PowerState::Paused))),
+            })
+            .cloned()
+            .collect();
+        for k in ended {
+            self.terminals.remove(&k);
         }
         let mut out = self.shortcuts(ctx, &sel);
         // files dropped on the window go to the selected ISO library (winit 0.30 delivers drops on
@@ -12369,7 +12449,7 @@ impl eframe::App for App {
                 (Kind::Root, Tab::Alerts | Tab::Logs) => vec![Tab::Alerts, Tab::Logs],
                 (Kind::Root, Tab::Home) => vec![Tab::Home],
                 (Kind::Root, _) => vec![],
-                _ => tabs.iter().copied().filter(|t| *t != Tab::Console).collect(),
+                _ => tabs.iter().copied().filter(|t| !matches!(t, Tab::Console | Tab::Terminal)).collect(),
             };
             // the least room they take: all in one Actions menu (a connection's, its one button)
             let least = if self.root_of(&sel).is_some() { actions } else { (ACTIONS_BTN + TOOL_GAP + SEP_W + 8.0).min(actions) };
@@ -12537,6 +12617,7 @@ impl eframe::App for App {
                 Tab::Storage => self.storage(ui, &sel),
                 Tab::Networking => self.networking(ui, &sel),
                 Tab::Console => self.console_tab(ui, &sel, &mut out),
+                Tab::Terminal => self.terminal_tab(ui, &sel, &mut out),
                 Tab::IsoFiles => self.iso_files(ui, &sel, &mut out),
                 Tab::IsoLibrary => self.iso_library_page(ui, &mut out),
                 Tab::VmStorage => self.vm_storage_page(ui, &mut out),
@@ -13582,10 +13663,10 @@ fn power_row(ui: &mut Ui, pal: &Pal, i: usize, ok: bool, out: &mut Vec<Intent>) 
 /// How wide the Console button is.
 const CONSOLE_BTN: f32 = 104.0;
 
-/// The Console button before the tab row's separator: a terminal's black with a white prompt and
+/// The Console button (and the Terminal one beside it) before the tab row's separator: a terminal's black with a white prompt and
 /// name, in both themes; ringed in the accent colour while the console is shown (as the tab it
 /// stands for).
-fn console_button(ui: &mut Ui, pal: &Pal, on: bool) -> egui::Response {
+fn console_button(ui: &mut Ui, pal: &Pal, on: bool, label: &str) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(vec2(CONSOLE_BTN, TOOL_BTN.y), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let p = ui.painter();
@@ -13601,7 +13682,7 @@ fn console_button(ui: &mut Ui, pal: &Pal, on: bool) -> egui::Response {
         p.rect_stroke(pill, CornerRadius::from(7.0), Stroke::new(1.0_f32, Color32::from_white_alpha(28)), egui::StrokeKind::Middle);
     }
     let font = FontId::new(13.0, FontFamily::Monospace);
-    let text = p.layout_no_wrap("Console".into(), font, ink);
+    let text = p.layout_no_wrap(label.into(), font, ink);
     // a prompt, ">_", then its name
     let x = pill.center().x - (12.0 + 8.0 + text.size().x) / 2.0;
     let c = pos2(x + 4.0, pill.center().y);
@@ -14225,6 +14306,10 @@ fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert("inter".into(), std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../assets/fonts/Inter-Regular.ttf"))));
     fonts.font_data.insert("inter-semibold".into(), std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../assets/fonts/Inter-SemiBold.ttf"))));
+    // the icons of terminal themes (a distro's logo, a folder, a git branch, the Powerline arrows), for
+    // the terminal's text: last of the monospace fonts, so it's used only where the others have nothing
+    fonts.font_data.insert("nerd-symbols".into(), std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../assets/fonts/SymbolsNerdFontMono-Regular.ttf"))));
+    fonts.families.entry(FontFamily::Monospace).or_default().push("nerd-symbols".into());
     let regular = fonts.families.entry(FontFamily::Proportional).or_default();
     regular.insert(0, "inter".into());
     let mut bold = regular.clone();

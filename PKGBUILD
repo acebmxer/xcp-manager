@@ -48,5 +48,6 @@ package() {
   install -Dm644 packaging/xcp-manager.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/xcp-manager.svg"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 assets/fonts/LICENSE-Inter.txt "$pkgdir/usr/share/licenses/$pkgname/LICENSE-Inter.txt"
+  install -Dm644 assets/fonts/LICENSE-NerdFontsSymbols.txt "$pkgdir/usr/share/licenses/$pkgname/LICENSE-NerdFontsSymbols.txt"
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
 }
