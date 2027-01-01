@@ -266,7 +266,7 @@ pub fn check(conn: &dyn Connection, ask: &Ask, brand: &str) -> Checked {
         },
     };
     if !hosts.is_empty() {
-        let names: Vec<String> = hosts.iter().map(|h| if h.coordinator { format!("{} (the coordinator)", h.name) } else { h.name.clone() }).collect();
+        let names: Vec<String> = hosts.iter().map(|h| if h.coordinator { format!("{} (the master)", h.name) } else { h.name.clone() }).collect();
         let order = match names.as_slice() {
             [one] => one.clone(),
             [first, rest @ ..] => format!("{} first, then {}", first, and_list(&rest.iter().map(String::as_str).collect::<Vec<_>>())),
@@ -468,7 +468,7 @@ pub fn run(conn: &dyn Connection, plan: &Plan, up: &UpgradeRun, restarting: &dyn
                 let i = r.begin(format!("{}: waiting for you to start it from the installer", h.name));
                 if !up.ask(Prompt { name: h.name.clone(), coordinator: h.coordinator, again: false }) {
                     if h.coordinator {
-                        let out = fail(i, "stopped: the coordinator is upgraded before the others".into());
+                        let out = fail(i, "stopped: the master is upgraded before the others".into());
                         undo();
                         return out;
                     }
@@ -521,7 +521,7 @@ pub fn run(conn: &dyn Connection, plan: &Plan, up: &UpgradeRun, restarting: &dyn
         };
         if !upgraded && h.coordinator {
             undo();
-            return Err(format!("{} is still on {}: the others aren't upgraded before the coordinator is (its console shows what the installer said)", h.name, before.0));
+            return Err(format!("{} is still on {}: the others aren't upgraded before the master is (its console shows what the installer said)", h.name, before.0));
         }
         if upgraded {
             done.push(h.name.clone());
@@ -790,7 +790,7 @@ impl UpgradeDialog {
     /// Before it starts: what it does (and what to have ready, behind a link), the servers, how,
     /// what becomes of the VMs that can't move, and the checks.
     fn form(&mut self, ui: &mut Ui, pal: &Pal, v: &UpgradeView) {
-        ui.add(egui::Label::new(egui::RichText::new("Moves every server to a new major version (XCP-ng 8.3 to 9.0), one at a time, the coordinator first. Each one's VMs move to the other servers while it's reinstalled, and come back after.").color(pal.ink_soft)).wrap());
+        ui.add(egui::Label::new(egui::RichText::new("Moves every server to a new major version (XCP-ng 8.3 to 9.0), one at a time, the master first. Each one's VMs move to the other servers while it's reinstalled, and come back after.").color(pal.ink_soft)).wrap());
         let text = if self.before { "Hide what to have ready" } else { "Before you start  ›" };
         if ui.link(egui::RichText::new(text).size(12.5).color(pal.link)).clicked() {
             self.before = !self.before;
@@ -806,7 +806,7 @@ impl UpgradeDialog {
             for (i, h) in v.hosts.iter().enumerate() {
                 let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
                 let p = ui.painter();
-                let name = if h.coordinator { format!("{}   (coordinator)", h.name) } else { h.name.clone() };
+                let name = if h.coordinator { format!("{}   (master)", h.name) } else { h.name.clone() };
                 p.text(pos2(r.min.x + 2.0, r.center().y), Align2::LEFT_CENTER, name, FontId::proportional(13.5), pal.ink);
                 let (what, col) = match (&target, going.contains(&h.rref), self.checked.is_some()) {
                     _ if !h.up => (format!("{} {}  ·  off", v.brand, h.version), pal.red),
@@ -1097,7 +1097,7 @@ mod tests {
         });
         let out = run(&conn, &plan, &up, &|_, _| {});
         t.join().unwrap();
-        assert!(out.unwrap_err().contains("the coordinator is upgraded before the others"));
+        assert!(out.unwrap_err().contains("the master is upgraded before the others"));
         // put back as it was: taking VMs, nothing upgraded
         let d = conn.fetch(0).unwrap();
         assert!(d.hosts.iter().all(|h| h.version == "8.3.0" && h.enabled));

@@ -205,7 +205,7 @@ impl NetworkDialog {
             transcript.push_str(&format!("$ xe network-param-set uuid=(the network) MTU={}\n", mtu));
         }
         if let Some((card, tag)) = &x.vlan {
-            transcript.push_str(&format!("$ xe vlan-destroy uuid=(its VLAN on each server)\n$ xe pool-vlan-create network-uuid=(the network) pif-uuid=(the coordinator's {}) vlan={}\n", card, tag));
+            transcript.push_str(&format!("$ xe vlan-destroy uuid=(its VLAN on each server)\n$ xe pool-vlan-create network-uuid=(the network) pif-uuid=(the master's {}) vlan={}\n", card, tag));
         }
         transcript.push_str(&format!("Error code: {}\n", e.code));
         for d in e.details.iter().filter(|d| !d.trim().is_empty()) {
@@ -229,7 +229,7 @@ impl NetworkDialog {
         let quote = |v: &str| if v.is_empty() || v.contains(|c: char| c.is_whitespace() || c == '"') { format!("\"{}\"", v.replace('"', "\\\"")) } else { v.to_string() };
         let mut transcript = format!("$ xe network-create name-label={} MTU={}\n", quote(&nw.name), nw.mtu);
         if let Some((card, tag)) = &nw.vlan {
-            transcript.push_str(&format!("$ xe pool-vlan-create network-uuid=(the new network) pif-uuid=(the coordinator's {}) vlan={}\n", card, tag));
+            transcript.push_str(&format!("$ xe pool-vlan-create network-uuid=(the new network) pif-uuid=(the master's {}) vlan={}\n", card, tag));
         }
         transcript.push_str(&format!("Error code: {}\n", e.code));
         for d in e.details.iter().filter(|d| !d.trim().is_empty()) {

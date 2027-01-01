@@ -80,13 +80,62 @@ System, Optional features, OpenSSH Client).
 1. Open **Terminal**. The address is the VM's first one that its guest tools
    report; if it has several, pick another below the box. With no guest tools, type
    the address.
-2. Type the username and password, then **Connect**. They are asked each time,
-   and the app remembers only the last username until it closes. The password
-   goes to `ssh` through its environment: never on a command line or in a file.
+2. Type the username and password (or import a key, below), then **Connect**.
+   They are asked each time unless you tick **Save in the keychain**, and the
+   app remembers only the last username until it closes. The password goes to
+   `ssh` through its environment: never on a command line or in a file.
 3. The first time you log in to a VM, its SSH key is remembered (in
    `vms_known_hosts`, in the app's settings folder) and the terminal says so.
    After that, a VM whose key changed is refused. If you reinstalled the VM, remove its line from that
    file.
+
+**Saved logins.** Tick **Save in the keychain** (off by default) before
+**Connect** to keep the login in the system's keychain (on Linux, the Secret
+Service: GNOME Keyring or KWallet; on Windows, the Credential Manager). It is
+kept under the address and the username. The next time the Terminal opens, the
+last login used at that address is filled in and waits for **Connect**. With
+several usernames at one address, **Saved** beside the username lists them, the
+last used first. **Forget** removes the login from the keychain. The app's own
+list of saved logins (`terminal_logins` in the settings folder) holds only the
+address, the username and whether a key is saved. **Open in** never passes a saved
+password or key.
+
+**SSH keys.** **Choose private key…** takes a private key file (OpenSSH or PEM); its
+public key, if it sits beside it as `name.pub`, is taken too, or choose it with
+**Choose public key…**. If the key has a passphrase, type it (it is asked each
+time; **Save the key's passphrase too** keeps it, off by default). The key is kept
+in the keychain only with **Save in the keychain**. With a key and a password, the key is
+tried first, then the password. `ssh` needs a key as a file, so the app writes one in a
+folder only your account can read and removes it as soon as `ssh` has read it, when the
+login fails or is cancelled, when the session ends, and when the app closes. If the app
+was killed, the next start removes what was left.
+
+**A server's terminal.** A server has a **Terminal** too, to its management address,
+with the same login form (the username starts as `root`). If SSH is switched off on the
+server, the app switches it on for the terminal and off again when the terminal is
+closed or has ended; a server with SSH already on is left as it is. If the app is lost
+meanwhile, the server's own timeout (1 hour) switches SSH off. **Activities** has a line
+each time SSH is switched on or off there. It is shown for a server that answers.
+
+**Switching SSH by hand.** A server's **Actions** has **Switch SSH On** (or **Switch SSH Off**
+while it is on). Switched on this way, SSH stays on until you switch it off: the
+server's own timeout is set to none. It needs a root login and a server version that
+has the setting, and it is greyed out with View only (and says why). There is a line
+for it in **History** and **Activities**. If you switch SSH by hand while a
+Terminal that the app switched SSH on for is open, what you chose stands when that
+terminal closes: the app doesn't switch it off.
+
+**Open in on a server with SSH off.** The other program needs SSH too, and the app can't
+tell when that program is closed. So when you pick a program in **Open in** on a server and
+its SSH is off, the app asks "SSH is off on this server. Switch it on?". **Yes** switches it
+on for 1 hour (the server's own timeout then switches it off) and starts the program once it is on;
+**No** does nothing. If it can't be switched on, it says why and starts nothing. You can switch it
+off sooner with **Switch SSH Off** in **Actions**; that also puts the server's timeout back as it
+was before the hour. **Switch SSH On** in **Actions** after that has no limit, and the hour is
+gone. If SSH is already on (a Terminal in the app switched it on, or you did), nothing is asked and
+the program starts. There is a line in **History** and **Activities**. XenServer's manual says that
+switching SSH off refuses new logins and doesn't end open ones; it doesn't say the same for the
+timeout running out, and that has not been tried here. The app never ends a session itself.
 
 What it does:
 
@@ -107,7 +156,8 @@ What it does:
   no program asking for it, the mouse selects and the wheel goes back, as below.
   **View only** lets no mouse through.
 - Lines, corners and blocks (the frames of `htop` or `mc`, shades, half blocks)
-  are drawn by the app itself, so they join up at any text size.
+  are drawn by the app itself, so they join up at any text size; dashed lines
+  are drawn as dashes.
 - The mouse wheel goes back up to 5,000 lines; Shift+Page Up and Page Down too.
   Ctrl and the mouse wheel change the text size. Typing takes you back to the
   bottom.
@@ -134,10 +184,15 @@ Termius may ignore it: pick it again. It is off with **View only**, and for the
 demo server. The app writes no line in
 Activities for it and doesn't remember the program.
 
+With Termius you need no password or key in xcp-manager: leave them empty and
+fill in only the address and the username. Termius opens at its own login step,
+where you pick your SSH key from the list of keys saved in Termius (the **Public
+Key** tab) and continue, or type the password (the **Password** tab). Both ways
+work. That screen can look a little different from one time to the next.
+
 **View only** turns the terminal off: nothing is typed or pasted, and no login is
 made.
 
-Not there yet: a saved login, using an SSH key, and a terminal for a server.
 Japanese, Chinese and Korean text shows as squares (no font for it is built in),
 and bold text is a brighter colour, not thicker letters.
 
@@ -148,6 +203,6 @@ and bold text is a brighter colour, not thicker letters.
 - A new Windows 11 VM with Secure Boot and a virtual TPM, up to the disk page of
   Windows setup.
 
-**Terminal** has not been tried on a real VM yet, nor on Windows. **Open in** was run against Konsole, GNOME Terminal, kitty, Alacritty, Tilix, Xfce Terminal and xterm with a stand-in `ssh` only; Termius was tried on Linux with it already open (it logged in); with it closed, only a stand-in was tried. PuTTY and the Windows programs have not been tried. **Paste the clipboard** on a Windows VM has not been tried. **Screenshot** has
+**Terminal** (saved logins, keys and a server's terminal included) has not been tried on a real VM or pool yet, nor on Windows; the key file's rights on Windows are not confirmed. **Open in** was run against Konsole, GNOME Terminal, kitty, Alacritty, Tilix, Xfce Terminal and xterm with a stand-in `ssh` only; Termius was tried on Linux on a real VM, open and closed, logging in with a password and with a key chosen in Termius. PuTTY and the Windows programs have not been tried. **Paste the clipboard** on a Windows VM has not been tried. **Screenshot** has
 not been tried on a real console yet, and **Copy** has not been tried on Wayland
 or Windows. The other actions on this page are not confirmed on a real pool.

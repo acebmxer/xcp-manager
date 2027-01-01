@@ -258,7 +258,7 @@ impl App {
         if let (true, Some(t)) = (h.is_up(), h.boot_time) {
             left.push(Fact::new("Up for", fmt_duration(now - t)));
         }
-        left.push(Fact::new("Role", if !d.is_pool() { "Standalone server" } else if h.is_master { "Pool coordinator" } else { "Pool member" }));
+        left.push(Fact::new("Role", if h.is_master { "Pool master" } else { "Pool member" }));
         // (its CPUs and memory are in Capacity, its VMs over their list)
         let right = vec![Fact::new("Version", or(&h.version, "Unknown").to_string()), Fact { copy: true, ..Fact::new("Address", h.address.clone()) }];
         let vms_title = format!("VMs on this server  ·  {} of {} running", running, here.len());
@@ -501,7 +501,7 @@ impl App {
                     key: format!("host:{}:{}", s.id, h.rref),
                     icon: this.host_icon(h),
                     name: h.name.clone(),
-                    aside: if h.is_master { "coordinator".into() } else { String::new() },
+                    aside: if h.is_master { "master".into() } else { String::new() },
                     cpu,
                     state: this.host_state(h).1,
                     mem: if h.is_up() { format!("{} of {}", fmt_bytes(h.mem_total - h.mem_free), fmt_bytes(h.mem_total)) } else { String::new() },

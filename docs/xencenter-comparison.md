@@ -27,14 +27,14 @@ Spotted a mistake? [Open an issue](https://github.com/acebmxer/xcp-manager/issue
 
 | | xcp-manager | XenCenter |
 |---|:---:|:---:|
-| Connect to a pool (its other servers lead to the coordinator) | ✅ | ✅ |
+| Connect to a pool (its other servers lead to the master) | ✅ | ✅ |
 | Overview: servers, VMs, load, capacity | ✅ | ✅ |
 | Install updates: one server, or the whole pool one server at a time, its VMs moved off first and its high availability turned off and back on | ✅ | ✅ |
 | Schedule them for a day and time | ✅ | ❌ |
 | Change every server's root password | ✅ | ✅ |
 | Server status report, for support | ✅ | ✅ |
 | Create a pool; add or remove a server | ❌ | ✅ |
-| Make another server the coordinator | ❌ | ✅ |
+| Make another server the master | ❌ | ✅ |
 | High availability | ❌ | ✅ |
 | Workload Balancing | ❌ | ✅ |
 | Disaster recovery | ❌ | ✅ |
@@ -51,7 +51,7 @@ Spotted a mistake? [Open an issue](https://github.com/acebmxer/xcp-manager/issue
 | Restart the toolstack | ✅ | ✅ |
 | Back up and restore | ✅ | ✅ |
 | Its text console | ✅ | ✅ |
-| Turn SSH access on or off | ❌⁵ | ✅ |
+| Turn SSH access on or off | ✅⁵ | ✅ |
 | IP address, DNS and hostname | ✅ | ✅ |
 | Renew its certificate | ✅ | ✅ |
 | Its USB devices, and the VM each is passed to | ✅ | ✅ |
@@ -174,7 +174,8 @@ Spotted a mistake? [Open an issue](https://github.com/acebmxer/xcp-manager/issue
 3. While the app is open; always, with the Helper VM.
 4. Built, but not tried on a real pool yet. Other rows come from the original app and haven't all
    been tried on XCP-ng yet.
-5. The app switches SSH on by itself where it needs it (to look at a server's disks for *Whole
-   disk*, and for beta updates), after asking, and off again. There's no switch for it to use by hand.
+5. Switch SSH On and Switch SSH Off are in a server's Actions. The app also switches SSH on by itself where it needs it
+   (to look at a server's disks for *Whole disk*, for beta updates, and for a server's Terminal), after asking,
+   and off again. Built, but not tried on a real pool yet.
 6. The app doesn't install them. The generalize script (Make Template shows its command) installs
    the guest agent from the guest tools ISO in the DVD drive, or from the system's package.

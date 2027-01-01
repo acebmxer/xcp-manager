@@ -197,10 +197,10 @@ pub fn describe(m: &XenMessage, obj: &str) -> Said {
         "GRACE_LICENSE" => said(format!("{} is on a grace license", it), "It can't get a full license for now"),
         "LICENSE_SERVER_UNREACHABLE" | "LICENSE_SERVER_UNAVAILABLE" => said("The license server can't be reached".to_string(), ""),
         "PBD_PLUG_FAILED_ON_SERVER_START" => said(format!("{} couldn't mount a storage when it started", it), ""),
-        "HOST_CLOCK_SKEW_DETECTED" => said(format!("{} clock differs from the pool coordinator's", its), "Set both to the same time server (NTP)"),
+        "HOST_CLOCK_SKEW_DETECTED" => said(format!("{} clock differs from the pool master's", its), "Set both to the same time server (NTP)"),
         "HOST_CLOCK_WENT_BACKWARDS" => said(format!("{} clock went backwards", its), ""),
         "FAILED_LOGIN_ATTEMPTS" => said(format!("Failed logins on {}", it), ""),
-        "POOL_MASTER_TRANSITION" => said(format!("{} is the pool coordinator now", it), ""),
+        "POOL_MASTER_TRANSITION" => said(format!("{} is the pool master now", it), ""),
         "MULTIPATH_PERIODIC_ALERT" => said(format!("{} lost some paths to its storage", it), ""),
         "UPDATES_FEATURE_EXPIRED" => said(format!("{} can't get updates any more", it), "Its subscription for updates ran out"),
         n if n.starts_with("HOST_SERVER_CERTIFICATE_EXPIRING") || n.starts_with("HOST_INTERNAL_CERTIFICATE_EXPIRING") || n.starts_with("POOL_CA_CERTIFICATE_EXPIRING") => {

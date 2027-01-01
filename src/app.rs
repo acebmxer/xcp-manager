@@ -186,6 +186,8 @@ enum Msg {
     SrRepaired { sid: u32, sr: String, name: String, auto: bool, result: Result<Vec<(String, Result<(), ApiError>)>, ApiError> },
     /// A look for a server's disks ended (its dialog, by its token, may be closed meanwhile).
     DisksLooked { sid: u32, host: String, token: String, result: Result<(), ApiError> },
+    /// What was done to a server's SSH (for its terminal, or by hand): switched on, off again, or left on.
+    HostSsh { sid: u32, server: String, host: String, name: String, note: crate::sshswitch::Note },
     /// Reconnect ended (with `address`, the new one asked for): see `Reconnected`.
     SrReconnected { sid: u32, sr: String, name: String, address: Option<String>, result: Result<Reconnected, ApiError> },
     /// A snapshot job on VM `vm` ended (taking one, reverting to one, deleting one): its log line,
@@ -388,6 +390,32 @@ struct LogEntry {
     /// For a job the app takes through several steps: what closing the app now would leave
     /// half done (the step under way finishes on the server, the rest doesn't happen).
     if_closed: Option<String>,
+}
+
+impl LogEntry {
+    fn new(sid: u32, server: &str, obj_ref: Option<&str>, obj: &str, text: &str, status: &str) -> LogEntry {
+        LogEntry {
+            time: clock_text(),
+            sid,
+            server: server.into(),
+            obj_ref: obj_ref.map(String::from),
+            obj: obj.into(),
+            text: text.into(),
+            status: status.into(),
+            started: Instant::now(),
+            progress: (status == "In progress").then(Progress::new),
+            activity: status == "In progress",
+            quiet: false,
+            at_once: false,
+            if_closed: None,
+        }
+    }
+
+    /// A line that isn't a job but is worth seeing under Activities too (a server gone or back, SSH
+    /// switched on or off for a terminal).
+    fn noticed(sid: u32, server: &str, obj_ref: Option<&str>, obj: &str, text: &str, status: &str) -> LogEntry {
+        LogEntry { activity: true, ..LogEntry::new(sid, server, obj_ref, obj, text, status) }
+    }
 }
 
 /// Activities opened by itself for what the user started (the log's lines from `from` on): once
@@ -893,6 +921,8 @@ enum Intent {
     PowerOn(u32, Option<String>),
     /// Ask before putting a server in maintenance mode, or taking it out: pool, server.
     AskMaintenance(u32, String),
+    /// Switch a server's SSH on (true) or off (false) by hand: pool, server.
+    SwitchSsh(u32, String, bool),
     /// Move a VM (to this server, when it was dropped on one).
     MoveVm(u32, String, Option<String>),
     /// Move a running VM live, as said (Migrate to Server).
@@ -1592,7 +1622,7 @@ impl App {
         });
         let mut on: Vec<&HostInfo> = x.links.iter().filter(|l| l.1).filter_map(|l| d.host(&l.0)).filter(|h| h.is_up()).collect();
         on.sort_by_key(|h| h.is_master);
-        let order = on.iter().map(|h| if h.is_master && d.is_pool() { format!("{} (the coordinator, last)", h.name) } else { h.name.clone() }).collect();
+        let order = on.iter().map(|h| if h.is_master { format!("{} (the master, last)", h.name) } else { h.name.clone() }).collect();
         // a share mounted as files (NFS, SMB, ISO libraries) is let go of by hand on a server (as
         // root: only for a uuid that is one, never other text typed on its shell)
         let command = (matches!(x.kind.as_str(), "nfs" | "iso" | "smb" | "cifs") && crate::reconnect::is_uuid(&x.uuid)).then(|| format!("umount -f -l /run/sr-mount/{}", x.uuid));
@@ -3410,21 +3440,7 @@ impl App {
     }
 
     fn add_log(&mut self, sid: u32, server: &str, obj_ref: Option<&str>, obj: &str, text: &str, status: &str) -> usize {
-        self.log.push(LogEntry {
-            time: clock_text(),
-            sid,
-            server: server.into(),
-            obj_ref: obj_ref.map(String::from),
-            obj: obj.into(),
-            text: text.into(),
-            status: status.into(),
-            started: Instant::now(),
-            progress: (status == "In progress").then(Progress::new),
-            activity: status == "In progress",
-            quiet: false,
-            at_once: false,
-            if_closed: None,
-        });
+        self.log.push(LogEntry::new(sid, server, obj_ref, obj, text, status));
         self.log.len() - 1
     }
 
@@ -3466,8 +3482,7 @@ impl App {
 
     /// Something worth seeing under Activities that wasn't a job (a server gone, or back).
     fn notice(&mut self, sid: u32, server: &str, obj_ref: Option<&str>, obj: &str, text: &str, status: &str) {
-        let i = self.add_log(sid, server, obj_ref, obj, text, status);
-        self.log[i].activity = true;
+        self.log.push(LogEntry::noticed(sid, server, obj_ref, obj, text, status));
     }
 
     /// Notes that a VM or template named `name` is being made on server `sid` (what already has
@@ -3842,7 +3857,7 @@ impl App {
                             let why = if e.code == "VDI_IN_USE" || e.details.join(" ").to_lowercase().contains("in use") {
                                 "A VM still has a disc from this library in its DVD drive. Eject it first, then try again.".to_string()
                             } else if e.code == "SR_HAS_NO_PBDS" {
-                                "It isn't mounted on the pool's coordinator, so the pool can't look at it. Repair mounts it again.".to_string()
+                                "It isn't mounted on the pool's master, so the pool can't look at it. Repair mounts it again.".to_string()
                             } else if !forget && e.code == "CONNECTION" && e.details.join(" ").contains("still going on the server") {
                                 // the share doesn't answer where the servers mounted it
                                 "It hasn't answered in 2 minutes: its server may have a new address, or be off. Reconnect, beside its tabs, mounts it again on each server.".to_string()
@@ -3886,6 +3901,14 @@ impl App {
                         s.next_refresh = Instant::now();
                     }
                 }
+                Msg::HostSsh { sid, server, host, name, note } => {
+                    self.tool_busy.remove(&format!("ssh:{}", host));
+                    // (the server's data is read again, for the menu to say how its SSH stands now)
+                    if let Some(s) = self.server_mut(sid) {
+                        s.next_refresh = Instant::now();
+                    }
+                    self.notice(sid, &server, Some(&host), &name, &note.text, if note.failed { "Failed" } else { "Done" });
+                }
                 Msg::DisksLooked { sid, host, token, result } => {
                     let waits = matches!(&self.dialog, Dialog::WholeDisk(dl) if dl.token == token);
                     // (closed before it was done: nothing to say)
@@ -3914,7 +3937,7 @@ impl App {
                     let d = self.server(sid).and_then(|s| s.data.as_ref());
                     let x = d.and_then(|d| d.sr(&sr));
                     let nfs = x.map_or(false, |x| x.share.starts_with("NFS"));
-                    let coordinator = d.and_then(|d| d.hosts.iter().find(|h| h.is_master)).map(|h| h.name.clone()).unwrap_or_else(|| "the coordinator".into());
+                    let coordinator = d.and_then(|d| d.hosts.iter().find(|h| h.is_master)).map(|h| h.name.clone()).unwrap_or_else(|| "the master".into());
                     let was = x.map(|x| x.address()).unwrap_or_default();
                     let key = format!("sr:{}", sr);
                     // (the activity's line, and how its dialog says it)
@@ -5224,18 +5247,12 @@ impl App {
                     cats[1].children.push(Node::new(format!("srv:{}", id), format!("{}  (not connected)", s.conn.hostname()), IconKind::ServerDown, Kind::Server, Some(id), None));
                     continue;
                 };
-                if d.is_pool() {
-                    let mut pn = Node::new(format!("srv:{}", id), s.name(), IconKind::Pool, Kind::Pool, Some(id), None);
-                    pn.note = s.login_note();
-                    cats[0].children.push(pn);
-                }
+                let mut pn = Node::new(format!("srv:{}", id), s.name(), IconKind::Pool, Kind::Pool, Some(id), None);
+                pn.note = s.login_note();
+                cats[0].children.push(pn);
                 for h in &d.hosts {
                     let icon = self.host_icon(h);
-                    let mut hn = Node::new(format!("host:{}:{}", id, h.rref), h.name.clone(), icon, Kind::Host, Some(id), Some(h.rref.clone()));
-                    if !d.is_pool() {
-                        hn.note = s.login_note();
-                    }
-                    cats[1].children.push(hn);
+                    cats[1].children.push(Node::new(format!("host:{}:{}", id, h.rref), h.name.clone(), icon, Kind::Host, Some(id), Some(h.rref.clone())));
                 }
                 for v in &d.vms {
                     cats[2].children.push(Node::new(format!("vm:{}:{}", id, v.rref), Self::vm_text(s, v), Self::vm_icon(s, v), Kind::Vm, Some(id), Some(v.rref.clone())));
@@ -5295,34 +5312,22 @@ impl App {
                 // Each server holds its VMs (and, not drawn, its own storage: local disks, DVD
                 // drives, USB); the pool holds the VMs that aren't running anywhere (and, not drawn,
                 // the shared storage, the templates and the networks, each in a folder).
-                let mut top;
-                if d.is_pool() {
-                    let icon = if s.state == ConnState::Reconnecting { IconKind::ServerDown } else { IconKind::Pool };
-                    top = Node::new(skey, format!("{}{}", s.name(), suffix), icon, Kind::Pool, Some(id), None);
-                    for h in &d.hosts {
-                        let icon = self.host_icon(h);
-                        let mut hn = Node::new(format!("host:{}:{}", id, h.rref), h.name.clone(), icon, Kind::Host, Some(id), Some(h.rref.clone()));
-                        hn.children.extend(vms.iter().filter(|v| v.home() == Some(h.rref.as_str())).map(|v| vm_node(v)));
-                        hn.children.extend(srs.iter().filter(|x| x.host.as_deref() == Some(h.rref.as_str())).map(|x| sr_node(x)));
-                        top.children.push(hn);
-                    }
-                    top.children.extend(vms.iter().filter(|v| v.home().and_then(|h| d.host(h)).is_none()).map(|v| vm_node(v)));
-                    if !tpls.is_empty() {
-                        top.children.push(folder("tpls", "Templates", tpls.clone()));
-                    }
-                    let shared: Vec<Node> = srs.iter().filter(|x| x.host.as_deref().and_then(|h| d.host(h)).is_none()).map(|x| sr_node(x)).collect();
-                    if !shared.is_empty() {
-                        top.children.push(folder("srs", "Shared Storage", shared));
-                    }
-                } else {
-                    let h = &d.hosts[0];
-                    let icon = if s.state == ConnState::Reconnecting { IconKind::ServerDown } else { IconKind::Host };
-                    top = Node::new(skey, format!("{}{}", h.name, suffix), icon, Kind::Host, Some(id), Some(h.rref.clone()));
-                    top.children.extend(vms.iter().map(|v| vm_node(v)));
-                    top.children.extend(srs.iter().map(|x| sr_node(x)));
-                    if !tpls.is_empty() {
-                        top.children.push(folder("tpls", "Templates", tpls.clone()));
-                    }
+                let icon = if s.state == ConnState::Reconnecting { IconKind::ServerDown } else { IconKind::Pool };
+                let mut top = Node::new(skey, format!("{}{}", s.name(), suffix), icon, Kind::Pool, Some(id), None);
+                for h in &d.hosts {
+                    let icon = self.host_icon(h);
+                    let mut hn = Node::new(format!("host:{}:{}", id, h.rref), h.name.clone(), icon, Kind::Host, Some(id), Some(h.rref.clone()));
+                    hn.children.extend(vms.iter().filter(|v| v.home() == Some(h.rref.as_str())).map(|v| vm_node(v)));
+                    hn.children.extend(srs.iter().filter(|x| x.host.as_deref() == Some(h.rref.as_str())).map(|x| sr_node(x)));
+                    top.children.push(hn);
+                }
+                top.children.extend(vms.iter().filter(|v| v.home().and_then(|h| d.host(h)).is_none()).map(|v| vm_node(v)));
+                if !tpls.is_empty() {
+                    top.children.push(folder("tpls", "Templates", tpls.clone()));
+                }
+                let shared: Vec<Node> = srs.iter().filter(|x| x.host.as_deref().and_then(|h| d.host(h)).is_none()).map(|x| sr_node(x)).collect();
+                if !shared.is_empty() {
+                    top.children.push(folder("srs", "Shared Storage", shared));
                 }
                 top.note = s.login_note();
                 if !nets.is_empty() {
@@ -5496,6 +5501,23 @@ impl App {
                     }
                 }
                 Intent::PowerOn(sid, host) => self.power_on(sid, host, ctx),
+                Intent::SwitchSsh(sid, host, on) => {
+                    let Some(s) = self.server(sid) else { continue };
+                    let Some(name) = s.data.as_ref().and_then(|d| d.host(&host)).map(|h| h.name.clone()) else { continue };
+                    let (conn, server, tx, ctx) = (s.conn.clone(), s.name(), self.tx.clone(), ctx.clone());
+                    if !self.tool_busy.insert(format!("ssh:{}", host)) {
+                        continue;
+                    }
+                    // (a terminal that switched it on leaves it as it is now, when it ends)
+                    if let Some(view) = self.terminals.get(&(sid, host.clone())) {
+                        view.ssh_by_hand();
+                    }
+                    std::thread::spawn(move || {
+                        let note = crate::sshswitch::switch_by_hand(conn.as_ref(), &host, &name, on);
+                        let _ = tx.send(Msg::HostSsh { sid, server, host, name, note });
+                        ctx.request_repaint();
+                    });
+                }
                 Intent::AskMaintenance(sid, host) => {
                     let Some(d) = self.server(sid).and_then(|s| s.data.as_ref()) else { continue };
                     let Some(h) = d.host(&host) else { continue };
@@ -6880,7 +6902,7 @@ impl App {
     /// connected (not just listed after failing).
     fn root_of(&self, sel: &Node) -> Option<(u32, bool)> {
         let sid = sel.sid?;
-        if !matches!(sel.kind, Kind::Pool | Kind::Host) || sel.key != format!("srv:{}", sid) {
+        if sel.kind != Kind::Pool || sel.key != format!("srv:{}", sid) {
             return None;
         }
         self.server(sid).map(|s| (sid, s.state != ConnState::Disconnected))
@@ -6903,7 +6925,7 @@ impl App {
             let tip = if waking {
                 "Turning on…".to_string()
             } else if pool {
-                let by = s.data.as_ref().and_then(|d| d.hosts.iter().find(|x| x.is_master)).map_or("the pool's coordinator".to_string(), |c| format!("{}, the pool's coordinator", c.name));
+                let by = s.data.as_ref().and_then(|d| d.hosts.iter().find(|x| x.is_master)).map_or("the pool's master".to_string(), |c| format!("{}, the pool's master", c.name));
                 format!("Tries to turn {} on with Wake-on-LAN, sent by {} (as XenCenter does)", h.name, by)
             } else if known {
                 format!("Tries to turn {} on with Wake-on-LAN, sent from this computer: it only reaches the server on the same network", h.name)
@@ -6981,8 +7003,12 @@ impl App {
         let pal = self.pal;
         let console_to = self.tabs_for(sel).contains(&Tab::Console).then(|| if current == Tab::Console { self.before_console } else { Tab::Console });
         let terminal_to = self.tabs_for(sel).contains(&Tab::Terminal).then(|| if current == Tab::Terminal { self.before_console } else { Tab::Terminal });
-        // (a terminal is for a VM that runs)
-        let terminal_on = self.vm_of(sel).map_or(false, |(_, _, v)| matches!(v.power, PowerState::Running | PowerState::Paused));
+        // (a terminal is for a VM that runs, or a server that answers)
+        let terminal_on = match self.host_of(sel) {
+            Some((_, h)) => h.live && !h.unreachable,
+            None => self.vm_of(sel).map_or(false, |(_, _, v)| matches!(v.power, PowerState::Running | PowerState::Paused)),
+        };
+        let terminal_off = if sel.kind == Kind::Host { "The server isn't answering" } else { "Start the VM first" };
         let vm = self.vm_of(sel).map(|(s, _, v)| (s.id, v.rref.clone()));
         // each power action shown: which, whether it can run, and its Force partner's
         let actions: Vec<(usize, bool, Option<(usize, bool)>)> = match self.vm_of(sel).map(|x| x.2) {
@@ -7026,6 +7052,9 @@ impl App {
                 (true, true) => (true, "It's off, or something's under way on it"),
             })
         });
+        // a server's SSH, for Switch SSH On/Off: how it stands (None: the app can't switch it), and whether that's under way
+        let ssh_now = self.host_of(sel).and_then(|(_, h)| h.ssh);
+        let ssh_busy = self.host_of(sel).map_or(false, |(_, h)| self.tool_busy.contains(&format!("ssh:{}", h.rref)));
         let root = self.root_of(sel).map(|(sid, connected)| (sid, if connected { "Disconnect" } else { "Remove" }, self.server(sid).map(|s| s.name()).unwrap_or_default()));
         // a server: Power On while it's off (or its pool, through it, doesn't answer); else
         // Maintenance Mode, Restart and Shut Down, while it's on and nothing's under way on it
@@ -7054,14 +7083,10 @@ impl App {
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(free).layout(egui::Layout::right_to_left(egui::Align::Center)));
         let ui = &mut child;
         ui.spacing_mut().item_spacing.x = TOOL_GAP;
-        // a connection's Actions: its tools (the pool's, and its server's when it's one on its
-        // own), then Disconnect (Remove, once it's disconnected)
+        // a pool's Actions: its tools, then Disconnect (Remove, once it's disconnected)
         if let Some((sid, label, name)) = &root {
             let on = *label == "Disconnect" && self.server(*sid).map_or(false, |s| s.data.is_some());
-            let mut entries = self.pool_entries(*sid, on);
-            if let Some((_, h)) = self.host_of(sel) {
-                entries.extend(self.host_entries(*sid, &h.rref, h.is_up()));
-            }
+            let entries = self.pool_entries(*sid, on);
             let tip = format!("Change the root password, a status report, disconnect from {}…", name);
             let shot = (self.shot_path.is_some() && self.shot_show == "pool-actions").then(|| self.pool_entries(*sid, on));
             let r = actions_menu_tip(ui, &pal, &tip, |ui| {
@@ -7100,7 +7125,7 @@ impl App {
                 }
                 if let Some(to) = terminal_to {
                     let label = if current == Tab::Terminal { "Leave Terminal" } else { "Terminal" };
-                    tools::tool_entries(ui, &pal, vec![("console", label, Intent::Tab(to), terminal_on, "Start the VM first")], out);
+                    tools::tool_entries(ui, &pal, vec![("console", label, Intent::Tab(to), terminal_on, terminal_off)], out);
                     ui.separator();
                 }
             }
@@ -7124,6 +7149,23 @@ impl App {
                     if r.inner {
                         out.push(Intent::MigrateVms(*sid, href.clone()));
                     }
+                }
+                let (label, to) = if ssh_now == Some(true) { ("Switch SSH Off", false) } else { ("Switch SSH On", true) };
+                let (ok, why) = if crate::conn::view_only() {
+                    (false, "View only is on, so nothing is changed. You can turn it off in Settings.")
+                } else if ssh_now.is_none() {
+                    (false, "The app can't switch SSH on this server: it needs a root login, and a version that has this setting")
+                } else if ssh_busy {
+                    (false, "It's being switched")
+                } else {
+                    (*on, "It's off, or something's under way on it")
+                };
+                let r = ui.scope(|ui| tools::action_row(ui, &pal, tools::Icon::Glyph("key", pal.accent), label, "", ok, why));
+                if ok {
+                    r.response.on_hover_text(if to { "Turn SSH on, and leave it on until it's switched off" } else { "Turn SSH off" });
+                }
+                if r.inner {
+                    out.push(Intent::SwitchSsh(*sid, href.clone(), to));
                 }
                 if let Some(rows) = tools {
                     ui.separator();
@@ -7224,7 +7266,7 @@ impl App {
             // (drawn right to left: Terminal, then Console on its left)
             if let Some(to) = terminal_to {
                 let on = current == Tab::Terminal;
-                let tip = if on { "Back to where you were" } else if terminal_on { "Log in to it over SSH, to work in it" } else { "Start the VM first" };
+                let tip = if on { "Back to where you were" } else if terminal_on { "Log in to it over SSH, to work in it" } else { terminal_off };
                 if ui.add_enabled_ui(terminal_on, |ui| console_button(ui, &pal, on, "Terminal")).inner.on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
                     out.push(Intent::Tab(to));
                 }
@@ -7450,10 +7492,10 @@ impl App {
                 let t = sel.rref.as_deref().and_then(|r| d.user_template(r));
                 (t.map_or_else(|| sel.text.clone(), |t| t.name.clone()), join(vec![Some("template".into()), t.map(|t| t.os.clone()), recon]))
             }
-            (Kind::Pool, Some((s, d))) => (s.name(), join(vec![Some(format!("{} servers", d.hosts.len())), recon])),
+            (Kind::Pool, Some((s, d))) => (s.name(), join(vec![Some(if d.hosts.len() == 1 { "1 server".to_string() } else { format!("{} servers", d.hosts.len()) }), recon])),
             (Kind::Host, Some((_, d))) => {
                 let h = sel.rref.as_deref().and_then(|r| d.host(r));
-                let role = h.filter(|h| h.is_master).map(|_| "pool coordinator".to_string());
+                let role = h.filter(|h| h.is_master).map(|_| "pool master".to_string());
                 (h.map(|h| h.name.clone()).unwrap_or_default(), join(vec![role, recon]))
             }
             (_, Some(_)) => (sel.text.clone(), join(vec![recon])),
@@ -7478,7 +7520,7 @@ impl App {
             Kind::Folder => vec![Tab::Storage],
             _ if !has_data => vec![Tab::General, Tab::Logs],
             Kind::Vm => vec![Tab::Overview, Tab::Performance, Tab::Snapshots, Tab::Console, Tab::Terminal, Tab::Logs, Tab::Details],
-            Kind::Host => vec![Tab::Overview, Tab::Performance, Tab::Storage, Tab::Console, Tab::Logs, Tab::Details],
+            Kind::Host => vec![Tab::Overview, Tab::Performance, Tab::Storage, Tab::Console, Tab::Terminal, Tab::Logs, Tab::Details],
             Kind::Pool => vec![Tab::Overview, Tab::Storage, Tab::Logs, Tab::Details, Tab::Helper],
             _ => vec![Tab::General, Tab::Logs],
         }
@@ -7766,7 +7808,7 @@ impl App {
                     vec![
                         row("Name", s.name()),
                         row("State", state),
-                        row("Pool coordinator", master.map(|h| format!("{}  ({})", h.name, h.address)).unwrap_or_default()),
+                        row("Pool master", master.map(|h| format!("{}  ({})", h.name, h.address)).unwrap_or_default()),
                         row("Version", d.versions().join(", ")),
                         row("Servers", n.to_string()),
                         row("Virtual machines", format!("{} ({} running)", d.vms.len(), running)),
@@ -7796,7 +7838,7 @@ impl App {
                             row("Name", h.name.clone()),
                             row("Description", h.description.clone()),
                             row("Address", h.address.clone()),
-                            row("Role", if h.is_master { "Pool coordinator".into() } else { "Pool member".into() }),
+                            row("Role", if h.is_master { "Pool master".into() } else { "Pool member".into() }),
                             row(
                                 "Status",
                                 if !h.live {
@@ -9612,11 +9654,16 @@ impl App {
         });
     }
 
-    /// A VM's SSH terminal: its login, then its session. It's for a VM that runs; the session goes
-    /// on while another tab or VM is shown (`terminals`), and ends with Close Terminal, `exit` or
-    /// the VM going off.
+    /// A VM's or a server's SSH terminal: its login, then its session. It's for a VM that runs or a
+    /// server that answers; the session goes on while another tab or VM is shown (`terminals`), and
+    /// ends with Close Terminal, `exit` or the VM going off. A server's has its SSH switched on for
+    /// the while (`sshswitch::Hold`), if it's off.
     fn terminal_tab(&mut self, ui: &mut Ui, sel: &Node, out: &mut Vec<Intent>) {
         let pal = self.pal;
+        if sel.kind == Kind::Host {
+            self.host_terminal_tab(ui, sel);
+            return;
+        }
         let Some((sid, vref, name, _, power)) = self.console_target(sel).filter(|_| sel.kind == Kind::Vm) else { return };
         let note = |ui: &mut Ui, text: &str| {
             ui.vertical_centered(|ui| {
@@ -9641,6 +9688,48 @@ impl App {
         let key = (sid, vref.clone());
         let view = self.terminals.entry(key.clone()).or_insert_with(|| crate::terminal::TerminalView::new(&name, ips.clone()));
         view.set_addresses(ips);
+        if view.ui(ui, &pal, allow_keyboard) == crate::terminal::Done::Close {
+            self.terminals.remove(&key);
+        }
+    }
+
+    /// A server's terminal: the same login, to its management address.
+    fn host_terminal_tab(&mut self, ui: &mut Ui, sel: &Node) {
+        let pal = self.pal;
+        let Some((s, h)) = self.host_of(sel) else { return };
+        let (sid, host, name, address, answers, demo, conn) = (s.id, h.rref.clone(), h.name.clone(), h.address.clone(), h.live && !h.unreachable, s.conn.is_demo(), s.conn.clone());
+        let note = |ui: &mut Ui, text: &str| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(80.0);
+                ui.label(egui::RichText::new(text).size(15.0).color(pal.ink_soft));
+            });
+        };
+        let key = (sid, host.clone());
+        if !answers && !self.terminals.contains_key(&key) {
+            note(ui, "The server isn't answering, so its terminal can't be used.");
+            return;
+        }
+        if demo {
+            note(ui, "The demo server has no SSH: its servers aren't real.");
+            return;
+        }
+        if !crate::terminal::has_ssh() {
+            note(ui, crate::terminal::no_ssh_help());
+            return;
+        }
+        let allow_keyboard = matches!(self.dialog, Dialog::None);
+        let (tx, server) = (self.tx.clone(), self.server(sid).map(|s| s.name()).unwrap_or_default());
+        let view = self.terminals.entry(key.clone()).or_insert_with(|| {
+            // (what is done to the server's SSH goes to Activities, also after the terminal is gone)
+            let say = {
+                let (host, name) = (host.clone(), name.clone());
+                Arc::new(move |n: crate::sshswitch::Note| {
+                    let _ = tx.send(Msg::HostSsh { sid, server: server.clone(), host: host.clone(), name: name.clone(), note: n });
+                })
+            };
+            crate::terminal::TerminalView::new(&name, vec![address.clone()]).for_host(crate::terminal::HostLogin { conn, host: host.clone(), name: name.clone(), say })
+        });
+        view.set_addresses(vec![address]);
         if view.ui(ui, &pal, allow_keyboard) == crate::terminal::Done::Close {
             self.terminals.remove(&key);
         }
@@ -10688,7 +10777,7 @@ impl App {
                     let while_ = if *reboot { "While it restarts" } else { "While it's off" };
                     if *coordinator {
                         ui.add_space(8.0);
-                        crate::newvm::alert(ui, &pal, false, "It's the pool's coordinator.", &format!("{}, the pool's other servers can't be managed, from this app or XenCenter.", while_), None);
+                        crate::newvm::alert(ui, &pal, false, "It's the pool's master.", &format!("{}, the pool's other servers can't be managed, from this app or XenCenter.", while_), None);
                     } else if *alone {
                         ui.add_space(8.0);
                         let until = if *reboot { "until it's back, in a few minutes" } else { "until it's back on" };
@@ -10738,7 +10827,7 @@ impl App {
                     }
                     if *coordinator {
                         ui.add_space(4.0);
-                        soft(ui, "It stays the pool's coordinator: the pool is still managed through it.".into());
+                        soft(ui, "It stays the pool's master: the pool is still managed through it.".into());
                     }
                     if !moving.is_empty() || !stopping.is_empty() {
                         ui.add_space(4.0);
@@ -11772,7 +11861,11 @@ impl eframe::App for App {
             .keys()
             .filter(|(sid, vm)| match self.server(*sid) {
                 None => true,
-                Some(s) => s.data.as_ref().map_or(false, |d| d.vm(vm).map_or(true, |v| !matches!(v.power, PowerState::Running | PowerState::Paused))),
+                // (a server's terminal: the key is the server's own, and it goes when the server stops answering)
+                Some(s) => s.data.as_ref().map_or(false, |d| match d.host(vm) {
+                    Some(h) => !h.live || h.unreachable,
+                    None => d.vm(vm).map_or(true, |v| !matches!(v.power, PowerState::Running | PowerState::Paused)),
+                }),
             })
             .cloned()
             .collect();
@@ -13152,7 +13245,7 @@ fn mounted_on_up<'a>(d: &'a PoolData, x: &'a SrInfo) -> impl Iterator<Item = &'a
 /// Where a storage is mounted, in words.
 fn sr_status(d: &PoolData, x: &SrInfo) -> String {
     let name = |h: &str| match d.host(h) {
-        Some(h) if h.is_master && d.is_pool() => format!("{} (coordinator)", h.name),
+        Some(h) if h.is_master => format!("{} (master)", h.name),
         Some(h) => h.name.clone(),
         None => h.to_string(),
     };
@@ -14428,6 +14521,15 @@ mod tests {
         assert!(VmChange::Resources { vcpus: 2, cores_per_socket: 1, memory: 1 << 30 }.is_setting());
         assert!(!VmChange::AddDisk { name: "Data".into(), size: 1 << 30, sr: "sr".into() }.is_setting());
         assert!(!VmChange::GrowDisk { vdi: "vdi".into(), size: 1 << 30 }.is_setting());
+    }
+
+    #[test]
+    fn a_noticed_line_is_under_activities_and_a_plain_finished_one_is_only_in_history() {
+        // (the lines of SSH switched on and off for a terminal are noticed: a plain "Done" line isn't listed)
+        let shown = |e: &LogEntry| e.activity && !e.quiet;
+        assert!(shown(&LogEntry::noticed(1, "pool", Some("host-a"), "host-a", "SSH was switched on on host-a for a terminal", "Done")));
+        assert!(shown(&LogEntry::noticed(1, "pool", Some("host-a"), "host-a", "SSH is still switched on on host-a", "Failed")));
+        assert!(!shown(&LogEntry::new(1, "pool", Some("host-a"), "host-a", "Looked for the disks", "Done")));
     }
 
     #[test]

@@ -8,7 +8,10 @@
 //! The session goes on while another tab or VM is shown, and ends with Close Terminal, `exit`,
 //! the VM going off or the app closing.
 
-use crate::app::{dialog_button, dialog_button_response, text_field, Look};
+use crate::app::{dialog_button, dialog_button_response, text_field, tick, Look};
+use crate::sshkey::{KeyLogin, TempKey};
+use crate::sshswitch::{Hold, Note};
+use crate::termlogins::{self, Saved, Secrets};
 use crate::console::{follow_pointer, keep_keys};
 use crate::theme::Pal;
 use eframe::egui::{self, Align2, Color32, CornerRadius, Event, FontId, Key, Modifiers, Rect, Sense, Stroke, Ui};
@@ -17,6 +20,7 @@ use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize}
 use std::io::{Read, Write};
 use std::num::NonZeroU16;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -107,11 +111,14 @@ struct Session {
     size: (u16, u16),
     /// How it ended, once it has.
     code: Option<u32>,
+    /// The key's files, while they may be needed: gone once ssh ends (they go at the login too).
+    key: Option<TempKey>,
 }
 
 impl Session {
-    fn start(address: &str, user: &str, password: &str, ctx: &egui::Context, (rows, cols): (u16, u16)) -> Result<Session, String> {
-        let (args, env) = crate::ssh::login(password, KNOWN)?;
+    fn start(address: &str, user: &str, password: &str, key: Option<&KeyLogin>, ctx: &egui::Context, (rows, cols): (u16, u16)) -> Result<Session, String> {
+        let temp = key.map(TempKey::create).transpose()?;
+        let (args, env) = crate::ssh::login(password, key.map_or("", |k| k.passphrase.as_str()), temp.as_ref(), KNOWN)?;
         let pair = native_pty_system().openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).map_err(|e| format!("A terminal couldn't be opened: {}", e))?;
         let mut cmd = CommandBuilder::new("ssh");
         cmd.args(args);
@@ -151,7 +158,7 @@ impl Session {
                 ctx.request_repaint();
             });
         }
-        Ok(Session { master: pair.master, writer, child, parser, seen, eof, size: (rows, cols), code: None })
+        Ok(Session { master: pair.master, writer, child, parser, seen, eof, size: (rows, cols), code: None, key: temp })
     }
 
     fn send(&mut self, bytes: &[u8]) {
@@ -180,6 +187,8 @@ impl Session {
                     self.child.wait().map_or(255, |s| s.exit_code())
                 }
             });
+            // (the key's files go as soon as ssh is done with them)
+            self.key = None;
         }
         self.code
     }
@@ -439,6 +448,13 @@ fn ended_text(code: u32, screen: &str) -> String {
     }
 }
 
+/// The arrow at the right of a drop-down button, drawn (the font has no ▾).
+fn chevron(ui: &Ui, pal: &Pal, resp: &egui::Response, enabled: bool) {
+    let c = pos2(resp.rect.right() - 16.0, resp.rect.center().y);
+    let ink = if enabled { pal.ink_soft } else { pal.ink_faint };
+    ui.painter().add(egui::Shape::line(vec![pos2(c.x - 3.5, c.y - 1.5), pos2(c.x, c.y + 2.0), pos2(c.x + 3.5, c.y - 1.5)], Stroke::new(1.6_f32, ink)));
+}
+
 // ------------------------------------------------------------------------------- the view
 
 pub struct TerminalView {
@@ -470,6 +486,64 @@ pub struct TerminalView {
     mouse_at: Option<(u16, u16)>,
     /// When Paste in the right-click menu asked for the clipboard (it comes as a paste event a moment later).
     paste_asked: Option<Instant>,
+    /// The key imported for this login (its passphrase is asked apart), the name of its file, and the passphrase.
+    key: Option<KeyLogin>,
+    key_name: String,
+    passphrase: String,
+    /// The tick "Save in the keychain", and with it the key's passphrase.
+    save: bool,
+    save_passphrase: bool,
+    /// The saved logins at the address (last used first), whether there's a keychain (None: not asked yet).
+    saved: Vec<Saved>,
+    keychain: Option<bool>,
+    /// The login form's first look is done (the saved login is filled in).
+    started: bool,
+    /// What the keychain, the key chooser and the save say, coming from threads.
+    jobs: (Sender<Job>, Receiver<Job>),
+    /// A problem with the keychain or a key file, for the form.
+    form_problem: Option<String>,
+    /// For a server's terminal: where SSH is switched on, and the login waiting for it.
+    host: Option<HostLogin>,
+    hold: Option<Hold>,
+    pending: Option<Pending>,
+    /// Open in on a server with SSH off: the program waiting for the answer to the question.
+    open_ask: Option<crate::openin::Found>,
+    /// Its SSH is being looked at or switched on for Open in.
+    open_busy: bool,
+}
+
+/// How long a server's SSH may stay on for a terminal: its own timeout switches it off if the app is lost.
+const HOST_LIMIT: Duration = Duration::from_secs(3600);
+
+/// What a thread tells the login form.
+enum Job {
+    Available(bool),
+    Loaded { address: String, user: String, secrets: Option<Secrets> },
+    Stored(Result<(), String>, String),
+    Key(Result<(String, Option<String>, String), String>),
+    Public(Result<String, String>),
+    /// A server's SSH was looked at for Open in: whether it's off (so the question is asked).
+    OpenChecked(crate::openin::Found, Option<bool>),
+    /// SSH was switched on for Open in, or why not: the program is started.
+    OpenSwitched(crate::openin::Found, Note),
+}
+
+/// A server's terminal: SSH is kept on on it while the terminal is open (`sshswitch::Hold`).
+#[derive(Clone)]
+pub struct HostLogin {
+    pub conn: Arc<dyn crate::conn::Connection>,
+    pub host: String,
+    pub name: String,
+    /// Tells the Activities list what was done to its SSH.
+    pub say: Arc<dyn Fn(Note) + Send + Sync>,
+}
+
+/// A login waiting for a server's SSH to come on.
+struct Pending {
+    address: String,
+    user: String,
+    password: String,
+    key: Option<KeyLogin>,
 }
 
 impl TerminalView {
@@ -493,10 +567,119 @@ impl TerminalView {
             sel: None,
             copied: None,
             open_error: None,
+            open_ask: None,
+            open_busy: false,
             mouse_held: None,
             mouse_at: None,
             paste_asked: None,
             seen: 0,
+            key: None,
+            key_name: String::new(),
+            passphrase: String::new(),
+            save: false,
+            save_passphrase: false,
+            saved: vec![],
+            keychain: None,
+            started: false,
+            jobs: channel(),
+            form_problem: None,
+            host: None,
+            hold: None,
+            pending: None,
+        }
+    }
+
+    /// The terminal of a server (its SSH is kept on while it's open); its users are mostly root.
+    pub fn for_host(mut self, host: HostLogin) -> TerminalView {
+        self.host = Some(host);
+        if self.user.is_empty() {
+            self.user = "root".into();
+        }
+        self
+    }
+
+    /// Runs `work` in a thread (the keychain and the file chooser may wait) and hands what it gives to the form.
+    fn job(&self, ctx: &egui::Context, work: impl FnOnce() -> Job + Send + 'static) {
+        let (tx, ctx) = (self.jobs.0.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(work());
+            ctx.request_repaint();
+        });
+    }
+
+    /// Fills the form from the keychain's login for `user` at the address (it waits for Connect).
+    fn load_saved(&self, ctx: &egui::Context, user: &str) {
+        let (address, user) = (self.address.trim().to_string(), user.to_string());
+        self.job(ctx, move || {
+            let secrets = termlogins::load(&address, &user);
+            Job::Loaded { address, user, secrets }
+        });
+    }
+
+    /// What the threads have told: the keychain's state, a saved login, a key chosen.
+    fn take_jobs(&mut self) {
+        while let Ok(j) = self.jobs.1.try_recv() {
+            match j {
+                Job::Available(a) => self.keychain = Some(a),
+                Job::Loaded { address, user, secrets } => {
+                    // (the form may have moved on to another login while the keychain was asked)
+                    if address == self.address.trim() && user == self.user.trim() {
+                        match secrets {
+                            Some(s) => {
+                                self.password = s.password;
+                                self.key = (!s.private.is_empty()).then(|| KeyLogin { private: s.private, public: s.public, passphrase: String::new() });
+                                self.key_name = if self.key.is_some() { "the saved key".into() } else { String::new() };
+                                self.save_passphrase = !s.passphrase.is_empty();
+                                self.passphrase = s.passphrase;
+                                self.save = true;
+                            }
+                            None => self.form_problem = Some("The keychain has nothing for that login, or it can't be read.".into()),
+                        }
+                    }
+                }
+                Job::Stored(r, address) => {
+                    match r {
+                        Ok(()) => self.saved = termlogins::at(&address),
+                        Err(e) => self.form_problem = Some(format!("It couldn't be saved in the keychain: {}", e)),
+                    }
+                }
+                Job::Key(Ok((private, public, name))) => {
+                    self.key = Some(KeyLogin { private, public, passphrase: String::new() });
+                    self.key_name = name;
+                    self.form_problem = None;
+                }
+                Job::Key(Err(e)) => self.form_problem = Some(e),
+                Job::Public(Ok(p)) => {
+                    if let Some(k) = self.key.as_mut() {
+                        k.public = Some(p);
+                    }
+                    self.form_problem = None;
+                }
+                Job::Public(Err(e)) => self.form_problem = Some(e),
+                Job::OpenChecked(p, off) => {
+                    self.open_busy = false;
+                    if off == Some(true) {
+                        self.open_ask = Some(p);
+                    } else {
+                        // (on, or not known: as for any other login, the program is started)
+                        self.open_error = crate::openin::open(&p, self.address.trim(), self.user.trim()).err();
+                    }
+                }
+                Job::OpenSwitched(p, note) => {
+                    self.open_busy = false;
+                    if let Some(h) = &self.host {
+                        (h.say)(note.clone());
+                    }
+                    self.open_error = if note.failed { Some(format!("{} Nothing was opened.", note.text)) } else { crate::openin::open(&p, self.address.trim(), self.user.trim()).err() };
+                }
+            }
+        }
+    }
+
+    /// SSH on the server was switched by hand while this terminal is open: it stays as it is when the terminal ends.
+    pub fn ssh_by_hand(&self) {
+        if let Some(h) = &self.hold {
+            h.switched_by_hand();
         }
     }
 
@@ -525,6 +708,7 @@ impl TerminalView {
 
     /// What's drawn: the login, or the session.
     pub fn ui(&mut self, ui: &mut Ui, pal: &Pal, allow_keyboard: bool) -> Done {
+        self.take_jobs();
         if self.session.is_some() {
             self.session_ui(ui, pal, allow_keyboard)
         } else {
@@ -536,12 +720,28 @@ impl TerminalView {
     fn login_ui(&mut self, ui: &mut Ui, pal: &Pal) {
         let view_only = crate::conn::view_only();
         let mut go = false;
-        ui.vertical_centered(|ui| {
+        if !self.started {
+            // (the first look: whether there's a keychain, and the login saved last at this address)
+            self.started = true;
+            self.job(ui.ctx(), || Job::Available(crate::secrets::available()));
+            self.saved = termlogins::at(self.address.trim());
+            if let Some(first) = self.saved.first().cloned() {
+                self.user = first.user.clone();
+                self.load_saved(ui.ctx(), &first.user);
+            }
+        }
+        if self.pending.is_some() {
+            self.waiting_ui(ui, pal);
+            return;
+        }
+        // (scrolls when the window is too low for the whole form: the buttons stay reachable)
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| ui.vertical_centered(|ui| {
             ui.add_space(50.0);
             ui.allocate_ui_with_layout(vec2(380.0, 10.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                 ui.label(egui::RichText::new(format!("Log in to {}", self.name)).size(17.0).color(pal.ink));
                 ui.add_space(4.0);
-                ui.label(egui::RichText::new("Over SSH, with a user of the VM and its password.").size(12.0).color(pal.ink_soft));
+                let of = if self.host.is_some() { "the server" } else { "the VM" };
+                ui.label(egui::RichText::new(format!("Over SSH, with a user of {} and its password or key.", of)).size(12.0).color(pal.ink_soft));
                 ui.add_space(12.0);
                 let hint = "Address";
                 ui.label(egui::RichText::new(hint).size(12.0).color(pal.ink_soft));
@@ -561,19 +761,43 @@ impl TerminalView {
                 }
                 ui.add_space(8.0);
                 ui.label(egui::RichText::new("Username").size(12.0).color(pal.ink_soft));
-                let u = text_field(ui, pal, &mut self.user, 380.0, false);
+                let (u, picked) = ui
+                    .horizontal(|ui| {
+                        let room = if self.saved.is_empty() { 380.0 } else { 270.0 };
+                        let u = text_field(ui, pal, &mut self.user, room, false);
+                        (u, if self.saved.is_empty() { None } else { self.saved_ui(ui, pal) })
+                    })
+                    .inner;
+                if let Some(user) = picked {
+                    self.user = user.clone();
+                    self.password = String::new();
+                    self.key = None;
+                    self.key_name = String::new();
+                    self.passphrase = String::new();
+                    self.load_saved(ui.ctx(), &user);
+                }
                 ui.add_space(8.0);
                 ui.label(egui::RichText::new("Password").size(12.0).color(pal.ink_soft));
                 let p = text_field(ui, pal, &mut self.password, 380.0, true);
-                ui.label(egui::RichText::new("It is asked each time, and isn't saved.").size(12.0).color(pal.ink_faint));
+                ui.add_space(8.0);
+                self.key_ui(ui, pal, view_only);
+                let keychain = self.keychain != Some(false);
+                ui.add_space(8.0);
+                let mut save = self.save && keychain;
+                let ticked = ui.add_enabled_ui(keychain, |ui| tick(ui, pal, &mut save, "Save in the keychain")).inner;
+                if !keychain {
+                    ticked.on_disabled_hover_text("There's no keychain to keep it in (on Linux, the Secret Service: GNOME Keyring or KWallet).");
+                }
+                self.save = save;
+                if self.save && self.key.is_some() {
+                    tick(ui, pal, &mut self.save_passphrase, "Save the key's passphrase too");
+                }
+                let hint = if self.save { "It is saved under this address and username, and filled in next time." } else { "It isn't saved unless you tick Save in the keychain." };
+                ui.label(egui::RichText::new(hint).size(12.0).color(pal.ink_faint));
                 if u.lost_focus() || p.lost_focus() || a.lost_focus() {
                     go = ui.input(|i| i.key_pressed(Key::Enter)) && self.can_connect();
                 }
                 ui.add_space(12.0);
-                if let Some(p) = &self.problem {
-                    ui.label(egui::RichText::new(p).size(13.0).color(pal.red));
-                    ui.add_space(8.0);
-                }
                 if view_only {
                     ui.label(egui::RichText::new("View only is on, so the terminal is closed. You can turn it off in Settings.").size(13.0).color(pal.ink_soft));
                     ui.add_space(8.0);
@@ -583,15 +807,118 @@ impl TerminalView {
                         go = true;
                     }
                     self.open_in_ui(ui, pal);
+                    if self.saved.iter().any(|s| s.user == self.user.trim()) && dialog_button(ui, pal, "trash", "Forget", Look::Plain, true) {
+                        self.forget(ui.ctx());
+                    }
                 });
-                if let Some(e) = &self.open_error {
+                // (what went wrong: on lines of their own under the buttons, wrapped to the form's width)
+                for problem in [&self.problem, &self.form_problem, &self.open_error].into_iter().flatten() {
                     ui.add_space(8.0);
-                    ui.label(egui::RichText::new(e).size(13.0).color(pal.red));
+                    ui.add(egui::Label::new(egui::RichText::new(problem).size(13.0).color(pal.red)).wrap());
                 }
             });
-        });
+        }));
         if go && !view_only {
             self.connect(ui);
+        }
+    }
+
+    /// The saved users at this address, last used first, as a list to pick from: the one picked.
+    fn saved_ui(&mut self, ui: &mut Ui, pal: &Pal) -> Option<String> {
+        let resp = dialog_button_response(ui, pal, "console", "Saved     ", Look::Plain, true);
+        chevron(ui, pal, &resp, true);
+        let resp = resp.on_hover_text("Logins saved in the keychain for this address, the last used first.");
+        let popup = ui.make_persistent_id("saved-logins");
+        if resp.clicked() {
+            egui::Popup::toggle_id(ui.ctx(), popup);
+        }
+        let saved = self.saved.clone();
+        crate::app::drop_down(popup, &resp, false, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+            saved
+                .iter()
+                .find(|s| ui.selectable_label(s.user == self.user.trim(), if s.key { format!("{} (with a key)", s.user) } else { s.user.clone() }).clicked())
+                .map(|s| s.user.clone())
+        })
+        .flatten()
+    }
+
+    /// The key: choose a private key file (its public key beside it is taken too), or a public one.
+    fn key_ui(&mut self, ui: &mut Ui, pal: &Pal, view_only: bool) {
+        ui.label(egui::RichText::new("SSH key (instead of a password, or with it)").size(12.0).color(pal.ink_soft));
+        ui.horizontal_wrapped(|ui| {
+            let label = if self.key.is_some() { "Replace private key…" } else { "Choose private key…" };
+            if dialog_button(ui, pal, "key", label, Look::Plain, !view_only) {
+                self.job(ui.ctx(), || {
+                    let dialog = rfd::AsyncFileDialog::new().set_title("Choose your private SSH key");
+                    let Some(file) = pollster::block_on(dialog.pick_file()) else { return Job::Key(Err(String::new())) };
+                    let path = file.path().to_path_buf();
+                    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    Job::Key(crate::sshkey::read_private(&path).map(|(private, public)| (private, public, name)))
+                });
+            }
+            if self.key.is_some() {
+                if dialog_button(ui, pal, "key", "Choose public key…", Look::Plain, !view_only) {
+                    self.job(ui.ctx(), || {
+                        let dialog = rfd::AsyncFileDialog::new().set_title("Choose the public key (.pub)");
+                        let Some(file) = pollster::block_on(dialog.pick_file()) else { return Job::Public(Err(String::new())) };
+                        Job::Public(crate::sshkey::read_public(file.path()))
+                    });
+                }
+                if dialog_button(ui, pal, "trash", "Remove key", Look::Plain, true) {
+                    self.key = None;
+                    self.key_name = String::new();
+                    self.passphrase = String::new();
+                }
+            }
+        });
+        if let Some(k) = &self.key {
+            let with = if k.public.is_some() { "with its public key" } else { "without a public key" };
+            ui.label(egui::RichText::new(format!("Key: {} ({}).", self.key_name, with)).size(12.0).color(pal.ink_faint));
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new("Key passphrase (leave empty if it has none)").size(12.0).color(pal.ink_soft));
+            text_field(ui, pal, &mut self.passphrase, 380.0, true);
+        }
+        // (a cancelled chooser says nothing)
+        if self.form_problem.as_deref() == Some("") {
+            self.form_problem = None;
+        }
+    }
+
+    /// Removes the saved login of this address and username, from the keychain and the list.
+    fn forget(&mut self, ctx: &egui::Context) {
+        let (address, user) = (self.address.trim().to_string(), self.user.trim().to_string());
+        self.saved.retain(|s| s.user != user);
+        self.save = false;
+        self.save_passphrase = false;
+        self.password = String::new();
+        self.key = None;
+        self.key_name = String::new();
+        self.passphrase = String::new();
+        self.job(ctx, move || {
+            termlogins::forget(&address, &user);
+            Job::Stored(Ok(()), address)
+        });
+    }
+
+    /// What's shown while a server's SSH is being switched on for the login.
+    fn waiting_ui(&mut self, ui: &mut Ui, pal: &Pal) {
+        let mut cancel = false;
+        ui.vertical_centered(|ui| {
+            ui.add_space(80.0);
+            ui.label(egui::RichText::new("Switching SSH on…").size(15.0).color(pal.ink_soft));
+            ui.label(egui::RichText::new("It is switched off again when the terminal closes.").size(12.0).color(pal.ink_faint));
+            ui.add_space(12.0);
+            cancel = dialog_button(ui, pal, "close", "Cancel", Look::Plain, true);
+        });
+        if cancel {
+            // (what the login had goes with it; SSH goes off again in its thread)
+            self.pending = None;
+            self.hold = None;
+            return;
+        }
+        if self.hold.as_mut().map_or(true, |h| h.ready()) {
+            let Some(p) = self.pending.take() else { return };
+            self.launch(ui, p);
         }
     }
 
@@ -602,9 +929,7 @@ impl TerminalView {
         let why = crate::openin::why_not(self.address.trim(), self.user.trim(), !programs.is_empty());
         // (the label's room at the right is for the arrow: drawn, as the app's other drop-downs do, because the font has no ▾)
         let resp = dialog_button_response(ui, pal, "console", "Open in     ", Look::Plain, why.is_none());
-        let c = pos2(resp.rect.right() - 16.0, resp.rect.center().y);
-        let ink = if why.is_none() { pal.ink_soft } else { pal.ink_faint };
-        ui.painter().add(egui::Shape::line(vec![pos2(c.x - 3.5, c.y - 1.5), pos2(c.x, c.y + 2.0), pos2(c.x + 3.5, c.y - 1.5)], Stroke::new(1.6_f32, ink)));
+        chevron(ui, pal, &resp, why.is_none());
         let resp = match &why {
             Some(w) => resp.on_disabled_hover_text(w.as_str()),
             None => resp.on_hover_text("Open this login in another program. That program asks for the password, and keeps its own list of known machines."),
@@ -621,24 +946,101 @@ impl TerminalView {
         })
         .flatten();
         if let Some(p) = picked {
-            self.open_error = crate::openin::open(&p, self.address.trim(), self.user.trim()).err();
+            self.open_error = None;
+            match self.host.clone() {
+                // (a server's SSH may be off: the program is started once it's known to be on)
+                Some(h) if !self.open_busy => {
+                    self.open_busy = true;
+                    self.job(ui.ctx(), move || Job::OpenChecked(p, h.conn.ssh_enabled(&h.host).map(|on| !on)));
+                }
+                Some(_) => {}
+                None => self.open_error = crate::openin::open(&p, self.address.trim(), self.user.trim()).err(),
+            }
+        }
+        self.open_ask_ui(ui, pal);
+    }
+
+    /// The question when Open in finds a server's SSH off: switched on for the hour, the program is started.
+    fn open_ask_ui(&mut self, ui: &mut Ui, pal: &Pal) {
+        let (Some(p), Some(h)) = (self.open_ask.clone(), self.host.clone()) else { return };
+        let (mut yes, mut no) = (false, false);
+        crate::app::dialog_window(ui.ctx(), "Switch SSH on?").show(ui.ctx(), |ui| {
+            ui.set_max_width(440.0);
+            ui.label(format!("SSH is off on this server. Switch it on? Switch it off again with Switch SSH Off in Actions when you're done, or it turns off by itself after {}.", crate::sshswitch::how_long(HOST_LIMIT)));
+            ui.add_space(12.0);
+            crate::app::dialog_buttons(ui, |ui| {
+                if dialog_button(ui, pal, "close", "No", Look::Plain, true) {
+                    no = true;
+                }
+                if dialog_button(ui, pal, "check", "Yes", Look::Primary, true) {
+                    yes = true;
+                }
+            });
+        });
+        if yes || no {
+            self.open_ask = None;
+        }
+        if yes {
+            self.open_busy = true;
+            self.job(ui.ctx(), move || Job::OpenSwitched(p, crate::sshswitch::switch_for_a_while(h.conn.as_ref(), &h.host, &h.name, HOST_LIMIT)));
         }
     }
 
     fn can_connect(&self) -> bool {
-        !self.address.trim().is_empty() && !self.user.trim().is_empty() && !self.password.is_empty()
+        !self.address.trim().is_empty() && !self.user.trim().is_empty() && (!self.password.is_empty() || self.key.is_some())
     }
 
-    /// Starts the session with what the login has. The password is gone from here once ssh has it.
+    /// Takes the login the form has: saves it if ticked, and starts the session (on a server, once
+    /// its SSH is on). What the form held is gone from here then.
     fn connect(&mut self, ui: &Ui) {
         let (address, user) = (self.address.trim().to_string(), self.user.trim().to_string());
+        let key = self.key.clone().map(|mut k| {
+            k.passphrase = self.passphrase.clone();
+            k
+        });
+        let pending = Pending { address: address.clone(), user: user.clone(), password: std::mem::take(&mut self.password), key };
+        self.key = None;
+        self.key_name = String::new();
+        self.passphrase = String::new();
+        let keep_passphrase = self.save_passphrase;
+        if self.save && self.keychain != Some(false) {
+            let secrets = Secrets {
+                password: pending.password.clone(),
+                private: pending.key.as_ref().map_or(String::new(), |k| k.private.clone()),
+                public: pending.key.as_ref().and_then(|k| k.public.clone()),
+                passphrase: if keep_passphrase { pending.key.as_ref().map_or(String::new(), |k| k.passphrase.clone()) } else { String::new() },
+            };
+            self.job(ui.ctx(), move || Job::Stored(termlogins::save(&address, &user, &secrets), address));
+        } else if self.saved.iter().any(|s| s.user == user) {
+            self.job(ui.ctx(), move || {
+                termlogins::used(&address, &user);
+                Job::Stored(Ok(()), address)
+            });
+        }
+        self.form_problem = None;
+        match &self.host {
+            Some(h) => {
+                let (ctx, say) = (ui.ctx().clone(), h.say.clone());
+                let wake = ctx.clone();
+                self.hold = Some(Hold::start(h.conn.clone(), h.host.clone(), h.name.clone(), HOST_LIMIT, move || wake.request_repaint(), move |n| {
+                    say(n);
+                    ctx.request_repaint();
+                }));
+                self.pending = Some(pending);
+            }
+            None => self.launch(ui, pending),
+        }
+    }
+
+    /// Starts the session with the login. The password is gone from here once ssh has it.
+    fn launch(&mut self, ui: &Ui, login: Pending) {
         let area = ui.available_rect_before_wrap();
         let grid = self.grid(ui, Rect::from_min_size(area.min, vec2(area.width() - 16.0, (area.height() - 40.0).max(1.0))));
-        self.was_known = crate::ssh::known_hosts(KNOWN).and_then(|f| std::fs::read_to_string(f).ok()).map_or(false, |c| known_has(&c, &address));
-        match Session::start(&address, &user, &self.password, ui.ctx(), grid) {
+        self.was_known = crate::ssh::known_hosts(KNOWN).and_then(|f| std::fs::read_to_string(f).ok()).map_or(false, |c| known_has(&c, &login.address));
+        match Session::start(&login.address, &login.user, &login.password, login.key.as_ref(), ui.ctx(), grid) {
             Ok(s) => {
                 if let Ok(mut l) = LAST_USER.lock() {
-                    *l = user;
+                    *l = login.user.clone();
                 }
                 self.session = Some(s);
                 self.problem = None;
@@ -648,10 +1050,12 @@ impl TerminalView {
                 self.sel = None;
                 ui.memory_mut(|m| m.request_focus(screen_id()));
             }
-            Err(e) => self.problem = Some(e),
+            Err(e) => {
+                // (SSH goes off again if this switched it on)
+                self.hold = None;
+                self.problem = Some(e);
+            }
         }
-        // (ssh has it now, or the login failed and it's asked again)
-        self.password = String::new();
     }
 
     fn session_ui(&mut self, ui: &mut Ui, pal: &Pal, allow_keyboard: bool) -> Done {
@@ -661,9 +1065,8 @@ impl TerminalView {
             ui.add_space(8.0);
             let who = format!("{}@{}", self.user.trim(), self.address.trim());
             ui.label(egui::RichText::new(who).size(13.0).color(pal.ink_soft));
-            if let Some(why) = &self.ended {
-                ui.label(egui::RichText::new(why).size(13.0).color(pal.red));
-            } else if self.key_taken {
+            // (why it ended is long: it has a line of its own under the strip, so the buttons stay)
+            if self.ended.is_none() && self.key_taken {
                 ui.label(egui::RichText::new("First connection: its key was remembered.").size(13.0).color(pal.ink_faint));
             }
             if self.copied.map_or(false, |t| t.elapsed() < Duration::from_millis(1500)) {
@@ -682,12 +1085,24 @@ impl TerminalView {
                     // (the login again, with the address and the user kept; the password is asked again)
                     self.problem = self.ended.take();
                     self.session = None;
+                    // (a saved login is filled in again, as when the Terminal was opened)
+                    let user = self.user.trim().to_string();
+                    if self.saved.iter().any(|s| s.user == user) {
+                        self.load_saved(ui.ctx(), &user);
+                    }
                 }
                 self.open_in_ui(ui, pal);
             });
         });
         if self.session.is_none() || done == Done::Close {
             return done;
+        }
+        if let Some(why) = &self.ended {
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                ui.add(egui::Label::new(egui::RichText::new(why).size(13.0).color(pal.red)).wrap());
+            });
+            ui.add_space(4.0);
         }
         // the screen is dark in both themes (colours made for a light background aren't what programs
         // expect): its colours are the dark theme's, and the strip above it follows the theme
@@ -712,6 +1127,8 @@ impl TerminalView {
         if self.ended.is_none() {
             if let Some(code) = session.ended() {
                 self.ended = Some(ended_text(code, &session.text()));
+                // (SSH on a server goes off again once its terminal is over)
+                self.hold = None;
             }
         }
         let (mouse_mode, mouse_enc) = session.parser.lock().map(|p| (p.screen().mouse_protocol_mode(), p.screen().mouse_protocol_encoding())).unwrap_or_default();
@@ -1102,7 +1519,7 @@ mod tests {
         std::fs::write(&fake, "#!/bin/sh\necho \"ARGS:$*\"\necho \"ENV:$SVM_ASKPASS_SECRET\"\nexit 3\n").unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::env::set_var("PATH", format!("{}:{}", dir.display(), std::env::var("PATH").unwrap_or_default()));
-        let mut s = Session::start("10.0.0.5", "root", "s3cret-pw", &egui::Context::default(), (24, 80)).unwrap();
+        let mut s = Session::start("10.0.0.5", "root", "s3cret-pw", None, &egui::Context::default(), (24, 80)).unwrap();
         let began = Instant::now();
         while s.ended().is_none() && began.elapsed() < Duration::from_secs(10) {
             std::thread::sleep(Duration::from_millis(20));
@@ -1136,7 +1553,7 @@ mod tests {
             std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         std::env::set_var("PATH", format!("{}:{}", dir.display(), std::env::var("PATH").unwrap_or_default()));
-        let mut s = Session::start("127.0.0.1", &user, &password, &egui::Context::default(), (24, 80)).unwrap();
+        let mut s = Session::start("127.0.0.1", &user, &password, None, &egui::Context::default(), (24, 80)).unwrap();
         let wait = |s: &mut Session, what: &str| {
             let began = Instant::now();
             while !s.text().contains(what) && s.ended().is_none() && began.elapsed() < Duration::from_secs(20) {
@@ -1155,13 +1572,80 @@ mod tests {
         }
         assert_eq!(s.ended(), Some(0), "{}", s.text());
         // (a wrong password: ssh ends with 255, and the reason is said)
-        let mut bad = Session::start("127.0.0.1", &user, "not-the-password", &egui::Context::default(), (24, 80)).unwrap();
+        let mut bad = Session::start("127.0.0.1", &user, "not-the-password", None, &egui::Context::default(), (24, 80)).unwrap();
         let began = Instant::now();
         while bad.ended().is_none() && began.elapsed() < Duration::from_secs(20) {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert_eq!(bad.ended(), Some(255));
         assert!(ended_text(255, &bad.text()).contains("password isn't right"), "{}", bad.text());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With a real ssh server (run by hand, in a container that has one: SVM_TEST_SSH_USER is a login
+    /// on 127.0.0.1 and SVM_TEST_SSH_KEY a private key file it accepts, SVM_TEST_SSH_PASSPHRASE its
+    /// passphrase, if any): the login through the key works with no password, the key's files are gone
+    /// once it has logged in (ssh runs the removal itself) while the session goes on, a key the server
+    /// doesn't know is refused, and its files are gone when the login has failed.
+    #[cfg(unix)]
+    #[test]
+    #[ignore]
+    fn a_real_login_with_a_key_works_and_leaves_no_key_file() {
+        let user = std::env::var("SVM_TEST_SSH_USER").unwrap();
+        let (private, public) = crate::sshkey::read_private(std::path::Path::new(&std::env::var("SVM_TEST_SSH_KEY").unwrap())).unwrap();
+        let passphrase = std::env::var("SVM_TEST_SSH_PASSPHRASE").unwrap_or_default();
+        let dir = std::env::temp_dir().join(format!("svm-real-key-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // (the askpass is this test's stand-in: it prints what the app's own would, by the prompt)
+        let ask = dir.join("ask.sh");
+        std::fs::write(&ask, "#!/bin/sh
+case \"$1\" in *assphrase*) echo \"$SVM_ASKPASS_PASSPHRASE\";; *) echo \"$SVM_ASKPASS_SECRET\";; esac\n").unwrap();
+        let wrap = dir.join("ssh");
+        std::fs::write(&wrap, format!("#!/bin/sh\nSSH_ASKPASS={} exec /usr/bin/ssh \"$@\"\n", ask.display())).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for f in [&ask, &wrap] {
+                std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        std::env::set_var("PATH", format!("{}:{}", dir.display(), std::env::var("PATH").unwrap_or_default()));
+        let wait_for = |s: &mut Session, what: &str| {
+            let began = Instant::now();
+            while !s.text().contains(what) && s.ended().is_none() && began.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(s.text().contains(what), "no {:?} on: {}", what, s.text());
+        };
+        let key = KeyLogin { private: private.clone(), public: public.clone(), passphrase };
+        let mut s = Session::start("127.0.0.1", &user, "", Some(&key), &egui::Context::default(), (24, 80)).unwrap();
+        let file = s.key.as_ref().unwrap().path().to_path_buf();
+        assert!(file.exists());
+        wait_for(&mut s, "$");
+        s.send(b"echo RESULT$((6*7))\r");
+        wait_for(&mut s, "RESULT42");
+        // (ssh has removed them itself: the session is still open)
+        assert!(s.ended().is_none() && !file.exists(), "the key's file is still there after the login");
+        s.send(b"exit\r");
+        let began = Instant::now();
+        while s.ended().is_none() && began.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(s.ended(), Some(0), "{}", s.text());
+        assert!(!file.parent().unwrap().exists());
+        // (a key the server doesn't know: refused, and the folder goes with the end of the login)
+        let other = dir.join("other");
+        let made = std::process::Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-f"]).arg(&other).status().unwrap();
+        assert!(made.success());
+        let (wrong, _) = crate::sshkey::read_private(&other).unwrap();
+        let mut bad = Session::start("127.0.0.1", &user, "", Some(&KeyLogin { private: wrong, ..KeyLogin::default() }), &egui::Context::default(), (24, 80)).unwrap();
+        let folder = bad.key.as_ref().unwrap().path().parent().unwrap().to_path_buf();
+        let began = Instant::now();
+        while bad.ended().is_none() && began.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(bad.ended(), Some(255), "{}", bad.text());
+        assert!(!folder.exists(), "the key's folder is still there after a failed login");
+        assert!(ended_text(255, &bad.text()).contains("key isn't one it knows"), "{}", bad.text());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

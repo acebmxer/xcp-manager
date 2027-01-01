@@ -12,7 +12,8 @@ const H: Arm = 2;
 const D: Arm = 3;
 
 /// The arms (left, right, up, down) of the box-drawing characters U+2500..=U+257F that are made of
-/// straight arms. The dashed ones are drawn as solid lines. The arcs and the diagonals are apart.
+/// straight arms (the dashed ones as the solid line they break up, see `dashes`). The arcs and the
+/// diagonals are apart.
 fn arms(code: u32) -> Option<[Arm; 4]> {
     let a = |l, r, u, d| Some([l, r, u, d]);
     match code {
@@ -125,6 +126,16 @@ fn arms(code: u32) -> Option<[Arm; 4]> {
         0x257D => a(N, N, L, H),
         0x257E => a(H, L, N, N),
         0x257F => a(N, N, H, L),
+        _ => None,
+    }
+}
+
+/// How many dashes a dashed line character has (U+2504..=U+250B: three or four, U+254C..=U+254F: two).
+fn dashes(code: u32) -> Option<i32> {
+    match code {
+        0x2504..=0x2507 => Some(3),
+        0x2508..=0x250B => Some(4),
+        0x254C..=0x254F => Some(2),
         _ => None,
     }
 }
@@ -248,6 +259,35 @@ pub fn shapes(ch: char, rect: Rect, ppp: f32, fg: Color32, bg: Color32) -> Optio
             stroke(end(if against_double { End::Near } else { End::Past(reach) }), -(thick(arm) / 2), thick(arm));
         }
     }
+    if let Some(n) = dashes(code) {
+        // a dashed line is the solid one cut into `n` equal periods (whole pixels), each a dash and a gap;
+        // the gap is split over the period's two ends (so two cells side by side have the same gap at their
+        // edge as inside) and is at least a pixel, as is the dash, wherever the cell has two pixels a period
+        let horizontal = arms[0] != N;
+        let len = if horizontal { wp } else { hp };
+        let mut across = (0, 0);
+        for s in &out {
+            if let Shape::Rect(r) = s {
+                let r = r.rect;
+                let (b0, b1) = if horizontal { (r.min.y - rect.min.y, r.max.y - rect.min.y) } else { (r.min.x - rect.min.x, r.max.x - rect.min.x) };
+                across = ((b0 * ppp).round() as i32, (b1 * ppp).round() as i32);
+            }
+        }
+        let mut dashes = vec![];
+        for k in 0..n {
+            let (from, to) = (k * len / n, (k + 1) * len / n);
+            let period = to - from;
+            if period < 2 {
+                // (no room for a gap: the line stays whole)
+                dashes = vec![(0, len)];
+                break;
+            }
+            let gap = ((period as f32 / 3.0).round() as i32).max(1);
+            let (before, after) = (gap / 2, gap - gap / 2);
+            dashes.push((from + before, to - after));
+        }
+        return Some(dashes.into_iter().map(|(s, e)| if horizontal { px_rect(s, across.0, e, across.1) } else { px_rect(across.0, s, across.1, e) }).collect());
+    }
     Some(out)
 }
 
@@ -369,6 +409,68 @@ mod tests {
     }
 
     #[test]
+    fn a_dashed_line_is_broken_into_its_dashes_with_the_same_gap_at_the_cell_edges() {
+        // (count the runs of filled pixels along the middle row / column)
+        let runs = |row: Vec<bool>| row.windows(2).filter(|w| !w[0] && w[1]).count() + usize::from(row[0]);
+        for (ch, n) in [('\u{2504}', 3), ('\u{2508}', 4), ('\u{254C}', 2), ('\u{2505}', 3), ('\u{2509}', 4), ('\u{254D}', 2)] {
+            let g = raster(ch, 12.0, 24.0);
+            let mid: Vec<bool> = g.iter().find(|r| r.iter().any(|&b| b)).unwrap().clone();
+            assert_eq!(runs(mid.clone()), n, "{}: {}", ch, show(ch, 12.0, 24.0));
+            assert!(!mid[0] || !mid[11], "{}: a dash at both edges of the cell", ch);
+        }
+        for (ch, n) in [('\u{2506}', 3), ('\u{250A}', 4), ('\u{254E}', 2), ('\u{2507}', 3), ('\u{250B}', 4), ('\u{254F}', 2)] {
+            let g = raster(ch, 12.0, 24.0);
+            let x = (0..12).find(|&x| g.iter().any(|r| r[x])).unwrap();
+            let col: Vec<bool> = g.iter().map(|r| r[x]).collect();
+            assert_eq!(runs(col.clone()), n, "{}: {}", ch, show(ch, 12.0, 24.0));
+            assert!(!col[0] || !col[23], "{}: a dash at both edges of the cell", ch);
+        }
+        // (the solid line still is one piece)
+        let solid: Vec<bool> = raster('\u{2500}', 12.0, 24.0).iter().find(|r| r.iter().any(|&b| b)).unwrap().clone();
+        assert!(solid.iter().all(|&b| b));
+    }
+
+    #[test]
+    fn dashes_and_gaps_are_whole_pixels_of_at_least_one_in_small_cells() {
+        // the runs of filled (or empty) pixels along a line: (filled?, length)
+        let runs = |line: &[bool]| {
+            let mut v: Vec<(bool, usize)> = vec![];
+            for &b in line {
+                match v.last_mut() {
+                    Some(l) if l.0 == b => l.1 += 1,
+                    _ => v.push((b, 1)),
+                }
+            }
+            v
+        };
+        // a cell 10 pixels wide (and 20 high), at the scales a screen has
+        for ppp in [1.0f32, 1.25, 1.5] {
+            for (code, n, horizontal) in [
+                (0x2504u32, 3usize, true), (0x2505, 3, true), (0x2508, 4, true), (0x2509, 4, true), (0x254C, 2, true), (0x254D, 2, true),
+                (0x2506, 3, false), (0x2507, 3, false), (0x250A, 4, false), (0x250B, 4, false), (0x254E, 2, false), (0x254F, 2, false),
+            ] {
+                let ch = char::from_u32(code).unwrap();
+                let g = raster_at(ch, 10.0, 20.0, ppp);
+                let line: Vec<bool> = if horizontal {
+                    let y = (0..20).find(|&y| g[y].iter().any(|&b| b)).unwrap();
+                    g[y].clone()
+                } else {
+                    let x = (0..10).find(|&x| g.iter().any(|r| r[x])).unwrap();
+                    g.iter().map(|r| r[x]).collect()
+                };
+                let r = runs(&line);
+                let dashes: Vec<&(bool, usize)> = r.iter().filter(|x| x.0).collect();
+                assert_eq!(dashes.len(), n, "U+{:04X} at {}: {:?}", code, ppp, r);
+                // every dash a pixel or more, every gap inside the cell a pixel or more
+                assert!(r.iter().all(|x| x.1 >= 1));
+                // at the cell's two ends together, a gap of a pixel or more (beside the next cell's)
+                let edges = r.first().filter(|x| !x.0).map_or(0, |x| x.1) + r.last().filter(|x| !x.0).map_or(0, |x| x.1);
+                assert!(edges >= 1, "U+{:04X} at {}: no gap at the edge: {:?}", code, ppp, r);
+            }
+        }
+    }
+
+    #[test]
     fn a_line_runs_edge_to_edge_so_the_next_cell_joins_it() {
         for (w, h) in [(9.0, 18.0), (10.0, 21.0), (7.0, 15.0), (13.0, 26.0)] {
             let g = raster('─', w, h);
@@ -448,7 +550,8 @@ mod tests {
             let (w, h) = ((9.0 * ppp).round(), (18.0 * ppp).round());
             for code in 0x2500..=0x256Cu32 {
                 let ch = char::from_u32(code).unwrap();
-                if (0x256D..=0x2573).contains(&code) {
+                // (the arcs and diagonals have their own tests, the dashed lines theirs)
+                if (0x256D..=0x2573).contains(&code) || dashes(code).is_some() {
                     continue;
                 }
                 let g = raster_at(ch, w, h, ppp);

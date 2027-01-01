@@ -16,12 +16,38 @@ All notable changes to xcp-manager are listed here. The format follows
   `exit` or the VM going off; the VM's key is remembered at the first login. The password reaches
   ssh through its environment only. View only turns it off. Where there's no `ssh`, the tab says
   how to get it. It has an icon font built in (Symbols Nerd Font Mono, about 2.6 MB), so the icons of
-  prompt themes (Oh My Zsh, Powerlevel10k, Starship) show. Saved logins,
-  SSH keys and servers come next. The screen is dark in both themes. A program that asks for the
+  prompt themes (Oh My Zsh, Powerlevel10k, Starship) show. The screen is dark in both themes. A program that asks for the
   mouse (vim, tmux, htop) gets clicks, drags and the wheel, and Shift selects text as usual; View only
   lets none through. A right-click in the terminal opens Copy and Paste (Shift+right-click while a
   program has the mouse). Line-drawing and block characters are drawn by the app, so they join up at any
-  size and none shows as a square. Not tried on a real VM yet.
+  size and none shows as a square; dashed ones are drawn as dashes, each dash and each gap at least one whole pixel wide so they show in small cells too. Not tried on a real VM yet.
+- Saved logins in the Terminal: a **Save in the keychain** tick on the login form (off by default)
+  keeps the password under the address and the username, in the system's keychain; opening the
+  Terminal again fills in the last one used and waits for Connect. With several usernames at an
+  address, a **Saved** list offers them, the last used first, and **Forget** removes one. An SSH
+  key can be imported (the private key file, and its public key beside it or chosen by hand); it is
+  kept in the keychain too, with its passphrase only if that is ticked. With a key and a password
+  both, the key is tried first. ssh needs a key as a file: one is made in a folder only this
+  account can read, and it is removed as soon as ssh has read it, when the login fails or is
+  cancelled, when the session ends, and at the app's next start if it was left. A saved password, key
+  or passphrase never goes in a log, an error text, a command line or the settings file; the app's
+  own list of saved logins holds only the address, the username and whether there is a key. Open in
+  still passes the address and username only. Not tried on a real VM yet, nor on Windows.
+- A Terminal for a server (a tab beside Console, same login form, to its management address). If SSH
+  is off on the server, it is switched on for the terminal and off again when the terminal closes or
+  ends; if it was already on, it stays on. A crash ends it by the server's own SSH timeout (1 hour). SSH switched on by hand from Actions has no limit.
+  Activities has a line each time SSH is switched on or off. Not tried on a real pool yet.
+- Open in on a server with SSH off asks "SSH is off on this server. Switch it on? Switch it off again with
+  Switch SSH Off in Actions when you're done, or it turns off by itself after 1 hour." Yes switches it on
+  for 1 hour and starts the program; No does nothing; a failed switch says why and starts nothing.
+  With SSH already on nothing is asked. Switch SSH Off in Actions puts the server's timeout back as it
+  was before the hour; Switch SSH On has no limit. Activities and History have a line. Not tried on a
+  real pool yet.
+- Switch SSH On / Switch SSH Off in a server's Actions: switches its SSH on (for good: its timeout is
+  set to none) or off by hand, with a line in History and Activities. Greyed out with View only, and
+  where the app can't switch SSH through the API (needs a root login and a version with the setting).
+  If SSH is switched by hand while a Terminal that switched it on is open, the choice by hand stands
+  when that terminal closes. Not tried on a real pool yet.
 - Open in, beside Connect and above a running terminal: starts the VM's SSH login in another program
   found on the computer (Termius, PuTTY, Konsole, GNOME Terminal, kitty and others; on Windows also
   KiTTY, MobaXterm, Tabby and Windows Terminal). It needs the address and the username; the other
@@ -39,6 +65,12 @@ All notable changes to xcp-manager are listed here. The format follows
 
 ### Changed
 
+- A single server is its own pool, as it is on the server: the tree shows the pool with the server under
+  it (the pool's name, or the server's when the pool has none), the server's role reads "Pool
+  master", and it has Console, Terminal and its own Actions like any pool server; the pool has the
+  pool's tabs and Actions, Disconnect included. The separate "Standalone server" display is gone.
+- The pool's first server is called the pool master everywhere a person sees it (labels, role text,
+  dialogs, tooltips, error texts, the demo and the manual), not the coordinator.
 - The Helper page's Machine line shows the Helper VM's own release (like 0.3.1), not its internal
   program number; a helper that sends no release (the original's) still shows its version.
 - sha2 (the certificate pins' and downloads' checksums) is updated to 0.11.

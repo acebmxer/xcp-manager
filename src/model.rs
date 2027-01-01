@@ -1809,9 +1809,6 @@ impl PoolData {
     pub fn any_enabled_host(&self) -> bool {
         self.hosts.iter().any(|h| h.enabled)
     }
-    pub fn is_pool(&self) -> bool {
-        !self.name.is_empty() || self.hosts.len() != 1
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2374,7 +2371,7 @@ impl IsoLibrary {
     pub fn xe_command(&self, reattach: Option<&str>) -> String {
         let quote = |v: &str| if v.is_empty() || v.contains(|c: char| c.is_whitespace() || c == '"') { format!("\"{}\"", v.replace('"', "\\\"")) } else { v.to_string() };
         let mut parts = match reattach {
-            Some(uuid) => vec!["xe pbd-create".to_string(), format!("sr-uuid={}", uuid), "host-uuid=<coordinator>".into()],
+            Some(uuid) => vec!["xe pbd-create".to_string(), format!("sr-uuid={}", uuid), "host-uuid=<master>".into()],
             None => vec![
                 "xe sr-create".to_string(),
                 "type=iso".into(),
@@ -2658,7 +2655,7 @@ mod iso_tests {
         assert_eq!(cmd, "xe sr-create type=iso content-type=iso shared=true name-label=\"ISO Library\" device-config:location=//nas/isos device-config:type=cifs device-config:vers=3.0 device-config:username=joao device-config:cifspassword=********");
         assert!(!cmd.contains("s3cret"));
         let again = smb("//nas/isos").xe_command(Some("1234"));
-        assert!(again.starts_with("xe pbd-create sr-uuid=1234 host-uuid=<coordinator> device-config:location=//nas/isos"), "{}", again);
+        assert!(again.starts_with("xe pbd-create sr-uuid=1234 host-uuid=<master> device-config:location=//nas/isos"), "{}", again);
         assert!(!again.contains("s3cret"));
     }
 

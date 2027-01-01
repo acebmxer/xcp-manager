@@ -37,8 +37,10 @@ mod secrets;
 mod shown;
 mod single;
 mod ssh;
+mod sshkey;
 mod sshswitch;
 mod termbox;
+mod termlogins;
 mod terminal;
 mod theme;
 mod update;
@@ -78,11 +80,14 @@ fn main() -> eframe::Result {
     }
     // asked by ssh for a password (see ssh.rs): say it, and end
     if std::env::var_os(ssh::ASKPASS).is_some() {
-        if let Ok(p) = std::env::var(ssh::ASKPASS_SECRET) {
+        // (ssh gives the question as its argument)
+        if let Some(p) = ssh::answer(&std::env::args().nth(1).unwrap_or_default()) {
             println!("{}", p);
         }
         return Ok(());
     }
+    // (what a crash left of an SSH key's files)
+    sshkey::sweep();
     // --screenshot <file.png>: start with the demo server, draw about 120 frames, save the window, exit.
     // --show home|welcome|objects|networks|storage|isos|search|logs|vm|console|add-server|confirm|about|iso|
     // iso-advanced|iso-error|iso-disconnect|iso-describe|iso-upload|

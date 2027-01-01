@@ -743,7 +743,7 @@ pub fn confirm_host(name: &str, updates: usize, beta: bool, ha: bool) -> Vec<Str
 /// What Update the pool will do: the servers in order, and the same lines for them all.
 pub fn confirm_pool(plan: &XcpPoolPlan, ha: bool) -> Vec<String> {
     let mut l = vec![];
-    let order: Vec<String> = plan.hosts.iter().enumerate().map(|(i, h)| format!("{}{}", h.name, if i == 0 { " (coordinator)" } else { "" })).collect();
+    let order: Vec<String> = plan.hosts.iter().enumerate().map(|(i, h)| format!("{}{}", h.name, if i == 0 { " (master)" } else { "" })).collect();
     l.push(format!("Servers, one after the other in this order: {}.", order.join(", ")));
     let n: usize = plan.hosts.iter().map(|h| h.updates).sum();
     let beta = plan.hosts.iter().any(|h| h.beta);
@@ -1383,16 +1383,16 @@ impl PoolView {
         }
         // (never a guess: the other servers wait until the coordinator is known to be up to date)
         let read = match self.xcp_found.as_ref().and_then(|f| f.iter().find(|h| h.host == *master)) {
-            None => return Some(format!("{}'s updates haven't been read yet: the other servers wait until the pool's coordinator is known to be up to date.", name)),
+            None => return Some(format!("{}'s updates haven't been read yet: the other servers wait until the pool's master is known to be up to date.", name)),
             Some(h) => &h.result,
         };
         if !*up {
-            return Some(format!("{} is the pool's coordinator and is off: it must be on, and updated first, before this server.", name));
+            return Some(format!("{} is the pool's master and is off: it must be on, and updated first, before this server.", name));
         }
         match read {
-            Err(_) => Some(format!("{}'s updates couldn't be read: the other servers wait until the pool's coordinator is known to be up to date.", name)),
-            Ok(p) if !p.is_empty() => Some(format!("{} is the pool's coordinator and has updates waiting: update it first, then this server.", name)),
-            Ok(_) if *pending_restart => Some(format!("{} is the pool's coordinator and has to restart first, for updates already installed: restart it, then update this server.", name)),
+            Err(_) => Some(format!("{}'s updates couldn't be read: the other servers wait until the pool's master is known to be up to date.", name)),
+            Ok(p) if !p.is_empty() => Some(format!("{} is the pool's master and has updates waiting: update it first, then this server.", name)),
+            Ok(_) if *pending_restart => Some(format!("{} is the pool's master and has to restart first, for updates already installed: restart it, then update this server.", name)),
             Ok(_) => None,
         }
     }
@@ -1624,7 +1624,7 @@ impl PoolUpdateDialog {
                     ui.add_space(4.0);
                     if v.xcp {
                         let how = format!(
-                            "Updates every server that has something waiting then, the coordinator first, as Update the pool does: each in maintenance mode, restarted, then back. Beta updates: {}. ISOs ejected first: {}. If a VM can't move, it asks you before touching any server, and the update waits for your answer.",
+                            "Updates every server that has something waiting then, the master first, as Update the pool does: each in maintenance mode, restarted, then back. Beta updates: {}. ISOs ejected first: {}. If a VM can't move, it asks you before touching any server, and the update waits for your answer.",
                             if v.beta { "included" } else { "not included" },
                             if self.eject { "yes" } else { "no" }
                         );
@@ -1804,7 +1804,7 @@ impl PoolUpdateDialog {
         egui::Frame::new().fill(pal.surface).corner_radius(CornerRadius::from(8.0)).inner_margin(egui::Margin::from(egui::vec2(10.0, 8.0))).line(egui::Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 6.0;
-            ui.label(egui::RichText::new("Updates every server that has something waiting, one at a time, the pool's coordinator first. Each goes through the steps of its own Update button. It stops at the first one that fails and leaves the rest alone. If high availability is on, it is turned off before the first server is touched and on again, as it was, once every server is back up, enabled and live.").size(12.5).color(pal.ink_soft));
+            ui.label(egui::RichText::new("Updates every server that has something waiting, one at a time, the pool's master first. Each goes through the steps of its own Update button. It stops at the first one that fails and leaves the rest alone. If high availability is on, it is turned off before the first server is touched and on again, as it was, once every server is back up, enabled and live.").size(12.5).color(pal.ink_soft));
             if !v.isos.is_empty() {
                 ui.label(egui::RichText::new(format!("Running VMs with an ISO mounted ({}):", v.isos.len())).size(12.5).color(pal.ink));
                 for x in v.isos.iter().take(8) {
@@ -1859,7 +1859,7 @@ impl PoolUpdateDialog {
                     ui.label(egui::RichText::new(format!("Reading its updates…{}", how_long)).color(pal.ink_soft));
                 });
                 if secs >= 5 {
-                    ui.label(egui::RichText::new("The coordinator asks each server which updates it lacks before it answers: the first time after a fetch, that can take several minutes.").size(12.0).color(pal.ink_faint));
+                    ui.label(egui::RichText::new("The master asks each server which updates it lacks before it answers: the first time after a fetch, that can take several minutes.").size(12.0).color(pal.ink_faint));
                 }
                 return;
             }
@@ -1921,7 +1921,7 @@ impl PoolUpdateDialog {
         let Some(Ok(found)) = &v.found else { return };
         let needs = found.hosts.iter().any(|h| h.needs_restart()) || v.hosts.iter().any(|h| h.3);
         if needs {
-            crate::app::tick(ui, pal, &mut self.restart, "Restart the servers that need it, one at a time, the coordinator first");
+            crate::app::tick(ui, pal, &mut self.restart, "Restart the servers that need it, one at a time, the master first");
             if self.restart {
                 ui.indent("stuck", |ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;
@@ -2600,7 +2600,7 @@ mod tests {
         let conn = crate::conn::DemoConnection::new();
         let mut plan = XcpPoolPlan { hosts: ["host-a", "host-b"].iter().map(|h| host_plan(&conn, h)).collect(), skipped: vec!["pico".into()], eject: true, isos: vec![IsoVm { vm: "v".into(), name: "n".into(), iso: "i".into() }] };
         let l = confirm_pool(&plan, false);
-        assert!(l[0].contains("demo-host-01 (coordinator), demo-host-02") && l[1].starts_with("10 updates are installed in all."), "{:?}", l);
+        assert!(l[0].contains("demo-host-01 (master), demo-host-02") && l[1].starts_with("10 updates are installed in all."), "{:?}", l);
         assert!(l.iter().any(|x| x.contains("ejected first, and aren't mounted again")) && l.iter().any(|x| x.contains("Not touched, nothing waiting: pico")));
         assert!(!l.iter().any(|x| x.contains("High availability")) && !l.iter().any(|x| x.contains("beta")));
         plan.eject = false;
@@ -2618,7 +2618,7 @@ mod tests {
         assert!(l[1].contains("must be open") && l[1].contains("kept awake"), "{:?}", l);
         assert!(l.iter().any(|x| x.contains("read again")) && l.iter().any(|x| x.contains("asks you before any server is touched")), "{:?}", l);
         // then what Update the pool says
-        assert!(l.iter().any(|x| x.contains("demo-host-01 (coordinator)")) && l.iter().any(|x| x.contains("High availability is turned off")), "{:?}", l);
+        assert!(l.iter().any(|x| x.contains("demo-host-01 (master)")) && l.iter().any(|x| x.contains("High availability is turned off")), "{:?}", l);
         assert!(confirm_scheduled(&plan, false, "x", false)[1].contains("on a computer that's awake"));
     }
 
@@ -2879,7 +2879,7 @@ mod tests {
         };
         // the coordinator has updates: the other is held, the coordinator isn't
         let v = view(found(2, 3), false);
-        assert!(v.master_first("host-b").unwrap().contains("tico is the pool's coordinator and has updates waiting"));
+        assert!(v.master_first("host-b").unwrap().contains("tico is the pool's master and has updates waiting"));
         assert_eq!(v.master_first("host-a"), None);
         // it has none but must restart for updates installed before
         let v = view(found(0, 3), true);
