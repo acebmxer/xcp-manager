@@ -44,7 +44,7 @@ zbus = { version = "5", default-features = false, features = ["blocking-api", "a
 
 [target.'cfg(windows)'.dependencies]
 wgpu = { version = "25.0", default-features = false, features = ["dx12", "wgsl"] }
-windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] } # the screens' area (place.rs)
+windows-sys = { version = "0.101", features = ["Win32_UI_WindowsAndMessaging"] } # the screens' area (place.rs)
 
 [target.'cfg(target_os = "macos")'.dependencies]
 winit = "0.30"
