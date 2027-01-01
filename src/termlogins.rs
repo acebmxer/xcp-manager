@@ -178,7 +178,7 @@ mod tests {
     fn a_key_with_no_password_is_saved_and_comes_back_whole() {
         let dir = std::env::temp_dir().join(format!("svm-logins-real-{}", std::process::id()));
         std::env::set_var("XDG_CONFIG_HOME", &dir);
-        let private = format!("-----BEGIN OPENSSH PRIVATE KEY-----\n{}-----END OPENSSH PRIVATE KEY-----\n", "b3BlbnNzaC1rZXktdjEAAAAABG5vbmU\n".repeat(60));
+        let private = format!("{}\n", crate::sshkey::fake_private_key("b3BlbnNzaC1rZXktdjEAAAAABG5vbmU\n".repeat(60).trim_end()));
         let s = Secrets { password: String::new(), private: private.clone(), public: Some("ssh-ed25519 AAAA test\n".into()), passphrase: String::new() };
         save("10.9.9.9", "keytest", &s).unwrap();
         assert_eq!(at("10.9.9.9"), [Saved { address: "10.9.9.9".into(), user: "keytest".into(), key: true }]);

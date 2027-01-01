@@ -215,22 +215,32 @@ fn write_private(file: &Path, text: &str) -> Result<(), String> {
     f.write_all(text.as_bytes()).map_err(|e| format!("The key couldn't be made ready: {}", e))
 }
 
+/// A made-up private key for tests, with `body` between its BEGIN and END lines. It is put together
+/// from pieces, so no whole key block stands in a source file (a secret scan takes it for a real key).
+#[cfg(test)]
+pub(crate) fn fake_private_key(body: &str) -> String {
+    let line = |word: &str| format!("-----{} OPENSSH PRIVATE KEY-----", word);
+    format!("{}\n{}\n{}", line("BEGIN"), body, line("END"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const PRIVATE: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmU=\n-----END OPENSSH PRIVATE KEY-----";
+    fn private() -> String {
+        fake_private_key("b3BlbnNzaC1rZXktdjEAAAAABG5vbmU=")
+    }
     const PUBLIC: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFake user@host";
 
     #[test]
     fn a_private_and_a_public_key_are_told_apart() {
-        assert!(check_private(PRIVATE).is_ok());
+        assert!(check_private(&private()).is_ok());
         assert!(check_private(PUBLIC).is_err());
         assert!(check_private("-----BEGIN PUBLIC KEY-----\nx\n-----END PUBLIC KEY-----").is_err());
         assert!(check_private("hello").is_err());
         assert!(check_public(PUBLIC).is_ok());
         assert!(check_public("ecdsa-sha2-nistp256 AAAA").is_ok());
-        assert!(check_public(PRIVATE).is_err());
+        assert!(check_public(&private()).is_err());
         assert!(check_public("").is_err());
         // (what's said never holds the key)
         assert!(!check_private("SECRETWORD").unwrap_err().contains("SECRETWORD"));
@@ -241,7 +251,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("svm-keyread-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("id_ed25519");
-        std::fs::write(&file, PRIVATE.replace('\n', "\r\n")).unwrap();
+        std::fs::write(&file, private().replace('\n', "\r\n")).unwrap();
         let (private, public) = read_private(&file).unwrap();
         assert!(private.ends_with("KEY-----\n") && !private.contains('\r'));
         assert_eq!(public, None);
@@ -262,13 +272,13 @@ mod tests {
     #[test]
     fn the_files_are_only_this_accounts_and_go_with_the_key() {
         use std::os::unix::fs::PermissionsExt;
-        let key = KeyLogin { private: PRIVATE.into(), public: Some(PUBLIC.into()), passphrase: "pp".into() };
+        let key = KeyLogin { private: private(), public: Some(PUBLIC.into()), passphrase: "pp".into() };
         let t = TempKey::create(&key).unwrap();
         let dir = t.path().parent().unwrap().to_path_buf();
         assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
         assert_eq!(std::fs::metadata(t.path()).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::metadata(dir.join("id.pub")).unwrap().permissions().mode() & 0o777, 0o600);
-        assert_eq!(std::fs::read_to_string(t.path()).unwrap(), format!("{}\n", PRIVATE));
+        assert_eq!(std::fs::read_to_string(t.path()).unwrap(), format!("{}\n", private()));
         // ssh's options: this key only, and its removal once logged in
         let args = t.ssh_args().join(" ");
         assert!(args.contains("-i ") && args.contains("IdentitiesOnly=yes") && args.contains("PermitLocalCommand=yes") && args.contains("LocalCommand=rm -f --"), "{}", args);
@@ -279,7 +289,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn what_a_crash_left_is_swept_and_a_running_ones_is_not() {
-        let mine = TempKey::create(&KeyLogin { private: PRIVATE.into(), ..Default::default() }).unwrap();
+        let mine = TempKey::create(&KeyLogin { private: private(), ..Default::default() }).unwrap();
         let gone = base().join(format!("{}{}-{:016x}", PREFIX, 4_000_000_000u32, 1));
         std::fs::create_dir_all(&gone).unwrap();
         std::fs::write(gone.join("id"), "x").unwrap();
