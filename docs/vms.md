@@ -42,7 +42,10 @@ The clipboard works differently for each kind of VM:
   Type one line at a time: a line typed while the last command still runs can
   lose letters.
 
-Ctrl+V in the console pastes the VM's own clipboard, not yours.
+**Ctrl+Shift+V** in the console does the same as those two: it pastes your
+clipboard on a VM with guest tools and types it on any other. An empty
+clipboard, or one holding a picture, shows a note and sends nothing. View only
+blocks it. Plain Ctrl+V still pastes the VM's own clipboard, not yours.
 
 Also in **Actions** while the console is open: **Send Ctrl+Alt+Del** and **Send
 other keys** (Windows key, Alt+Tab, Linux text consoles and others).

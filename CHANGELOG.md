@@ -7,6 +7,10 @@ All notable changes to xcp-manager are listed here. The format follows
 
 ### Added
 
+- Ctrl+Shift+V in a VM's console pastes this computer's clipboard, the same as Actions: pasted with
+  guest tools, typed without. The keys aren't sent to the VM. With no text on the clipboard a note
+  says so. View only blocks it. Plain Ctrl+V is unchanged (the VM's own clipboard). Not tried on a
+  real VM yet.
 - Screenshot, in a VM's console: a camera icon to the right of the clipboard icon and an entry in
   Actions, above the clipboard ones. A small window shows the VM's screen alone, with Copy (to
   this computer's clipboard; on Wayland it goes through X11, so Save as PNG is there when it

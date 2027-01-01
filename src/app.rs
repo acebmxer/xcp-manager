@@ -7139,7 +7139,7 @@ impl App {
                 tools::tool_entries(ui, &pal, rows, out);
             }
             // while its console's shown: this computer's clipboard pasted (a Windows VM with VM
-            // Tools) or typed there (the only ways it gets there: no key pastes it), and the keys
+            // Tools) or typed there (Actions, or Ctrl+Shift+V, which does the same), and the keys
             // the desktop keeps
             if let Some(c) = console {
                 ui.separator();
@@ -7153,7 +7153,7 @@ impl App {
                     r.response.on_hover_text("A picture of the VM's screen, to copy or save as a PNG file");
                 }
                 if c.vm_tools {
-                    let r = ui.scope(|ui| tools::action_row(ui, &pal, tools::Icon::Glyph("paste", pal.accent), "Paste the clipboard", "", on, why));
+                    let r = ui.scope(|ui| tools::action_row(ui, &pal, tools::Icon::Glyph("paste", pal.accent), "Paste the clipboard", "Ctrl+Shift+V", on, why));
                     if r.inner {
                         c.paste_clipboard(ui.ctx());
                     }
@@ -7166,7 +7166,7 @@ impl App {
                 } else {
                     ("paste", "Types the text on this computer's clipboard, a key for each character: for a Linux console, an installer, a login screen…")
                 };
-                let r = ui.scope(|ui| tools::action_row(ui, &pal, tools::Icon::Glyph(glyph, pal.accent), "Type the clipboard", "", on, why));
+                let r = ui.scope(|ui| tools::action_row(ui, &pal, tools::Icon::Glyph(glyph, pal.accent), "Type the clipboard", "Ctrl+Shift+V", on, why));
                 if r.inner {
                     c.type_clipboard(ui.ctx());
                 }
@@ -10922,7 +10922,7 @@ impl App {
                     heading(ui, "Console");
                     tick(ui, &pal, &mut clipboard_on, "Put what's copied in a console on this computer's clipboard");
                     ui.add_space(2.0);
-                    ui.add(egui::Label::new(egui::RichText::new("Text copied in a console (a Windows VM with guest tools, or text selected on a server's) comes onto this computer's clipboard. No key pastes this computer's clipboard into a console: Type the clipboard, in Actions, types it there.").size(12.0).color(pal.ink_soft)).wrap());
+                    ui.add(egui::Label::new(egui::RichText::new("Text copied in a console (a Windows VM with guest tools, or text selected on a server's) comes onto this computer's clipboard. Ctrl+Shift+V (or Actions › Paste or Type the clipboard) puts this computer's clipboard into a console.").size(12.0).color(pal.ink_soft)).wrap());
                     ui.add_space(18.0);
 
                     heading(ui, "Updates");
