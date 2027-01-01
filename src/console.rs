@@ -2263,6 +2263,15 @@ impl ConsoleView {
         }
     }
 
+    /// The VM's screen as it is now (the live one, also while the window is scrolled back up a text
+    /// console's history), for Screenshot; None before its first picture came.
+    pub fn picture(&self) -> Option<egui::ColorImage> {
+        let r = self.remote.as_ref()?;
+        let sh = r.shared.lock().unwrap();
+        let sc = sh.screen.as_ref().filter(|s| s.width > 0 && s.height > 0 && s.frame.len() == s.width * s.height * 4)?;
+        Some(egui::ColorImage::from_rgba_unmultiplied([sc.width, sc.height], &sc.frame))
+    }
+
     /// Copies a changed screen into the texture the window draws.
     fn upload(&mut self, ctx: &egui::Context) {
         let Some(r) = &self.remote else { return };

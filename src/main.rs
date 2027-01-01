@@ -31,6 +31,7 @@ mod pins;
 mod pool_update;
 mod pool_upgrade;
 mod scrollback;
+mod shot;
 mod secrets;
 mod shown;
 mod single;

@@ -49,6 +49,22 @@ other keys** (Windows key, Alt+Tab, Linux text consoles and others).
 
 If the mouse is held by the console, press Ctrl+Alt to get it back.
 
+## Take a screenshot of a VM's screen
+
+While the console is open, click the camera icon to the right of the clipboard
+icon in the row above the console, or **Actions**, **Screenshot**. A window shows
+a picture of the VM's screen as it was when you clicked, without the app around
+it.
+
+- **Copy** puts the picture on this computer's clipboard, to paste into a chat
+  or a document. On Windows and on Linux with X11 this works as usual. On a Wayland
+  desktop it goes through X11 (XWayland), so if pasting gives nothing, use
+  **Save as PNG** instead.
+- **Save as PNG…** asks where, and suggests your Downloads folder and the VM's
+  name.
+
+A screenshot sends nothing to the VM, so it works with **View only** on.
+
 ## Tried on a real pool
 
 - **Type the clipboard**, one line at a time.
@@ -56,5 +72,6 @@ If the mouse is held by the console, press Ctrl+Alt to get it back.
 - A new Windows 11 VM with Secure Boot and a virtual TPM, up to the disk page of
   Windows setup.
 
-**Paste the clipboard** on a Windows VM has not been tried. The other actions on
-this page are not confirmed on a real pool.
+**Paste the clipboard** on a Windows VM has not been tried. **Screenshot** has
+not been tried on a real console yet, and **Copy** has not been tried on Wayland
+or Windows. The other actions on this page are not confirmed on a real pool.

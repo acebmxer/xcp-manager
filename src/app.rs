@@ -6,6 +6,7 @@ use crate::console::{self, ConsoleView};
 use crate::alerts::{AlertSettings, Severity, Watched, XenMessage};
 use crate::history::{Records, Span};
 use crate::ipconf::{IpAction, IpChange, IpDialog};
+use crate::shot::{ShotAction, ShotDialog};
 use crate::isolib::{mount_trouble, IsoAction, IsoDialog, MountTrouble};
 use crate::wholedisk::{WholeAction, WholeDialog, WholeView};
 use crate::reconnect::{Ended, ReconnectAction, ReconnectDialog, ReconnectView};
@@ -275,6 +276,8 @@ enum Msg {
     ExportPicked(Option<PathBuf>),
     /// The folder chooser for several snapshots' exports closed (None: cancelled).
     ExportFolderPicked(Option<PathBuf>),
+    /// A screenshot's Save dialog closed: None when cancelled, else where it went or why not.
+    ShotSaved(Option<Result<PathBuf, String>>),
     /// An export (job `log`, about `owner`) ended: the bytes saved.
     Exported { sid: u32, owner: String, log: usize, text: String, path: PathBuf, result: Result<u64, ApiError> },
     /// An import (job `log`) ended: the VM or template made, and how starting it went (if asked).
@@ -619,6 +622,8 @@ enum Dialog {
     PickSchedule(Box<PickDialog>),
     /// A server's network card's address (and, on its management card, its hostname).
     Ip(Box<IpDialog>),
+    /// A picture of a VM's screen, to copy or save.
+    Screenshot(Box<ShotDialog>),
     /// A snapshot of each of several VMs: (pool, VM, its name, can hold its memory), the name,
     /// description, and whether those that can hold their memory do.
     TakeSnapshots { vms: Vec<(u32, String, String, bool)>, name: String, description: String, memory: bool, focus: bool },
@@ -737,6 +742,8 @@ struct UpdateDialog {
 }
 
 enum Intent {
+    /// A picture of the shown console's VM (its name) in a window to copy or save.
+    Screenshot(String),
     /// A server's tools (tools.rs): Restart Toolstack, Renew Certificate (internal, from the
     /// alert), Back Up or Restore From Backup, the Server Status Report (of one server, or
     /// all), a pool's Change Root Password.
@@ -2958,6 +2965,25 @@ impl App {
         });
     }
 
+    /// The Save dialog for the screenshot shown, and the PNG written (on a worker thread, so the
+    /// window keeps drawing). It opens in Downloads, as an export does.
+    fn save_screenshot(&mut self, ctx: &egui::Context) {
+        let Dialog::Screenshot(d) = &mut self.dialog else { return };
+        d.saving = true;
+        let (image, name) = (d.image.clone(), format!("{} screenshot.png", crate::xva::clean_name(&d.vm)));
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let dialog = rfd::AsyncFileDialog::new().set_title("Save the screenshot").add_filter("PNG picture", &["png"]).set_directory(crate::xva::downloads()).set_file_name(name);
+            let saved = pollster::block_on(dialog.save_file()).map(|f| {
+                let path = f.path().to_path_buf();
+                let path = if path.extension().is_some() { path } else { path.with_extension("png") };
+                crate::shot::save_png(&path, &image).map(|_| path)
+            });
+            let _ = tx.send(Msg::ShotSaved(saved));
+            ctx.request_repaint();
+        });
+    }
+
     /// The system's folder chooser for several snapshots' exports (on a worker thread too).
     fn pick_export_folder(&mut self, dir: PathBuf, ctx: &egui::Context) {
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
@@ -3980,6 +4006,16 @@ impl App {
                 Msg::ExportPicked(path) => {
                     if let (Some(p), Dialog::Export(d)) = (path, &mut self.dialog) {
                         d.chose(p);
+                    }
+                }
+                Msg::ShotSaved(saved) => {
+                    if let Dialog::Screenshot(d) = &mut self.dialog {
+                        d.saving = false;
+                        d.note = match saved {
+                            Some(Ok(p)) => Some((true, format!("Saved as {}", p.display()))),
+                            Some(Err(e)) => Some((false, format!("Couldn't save it: {}", e))),
+                            None => d.note.take(),
+                        };
                     }
                 }
                 Msg::ExportFolderPicked(path) => {
@@ -5891,6 +5927,10 @@ impl App {
                     }
                 }
                 Intent::View(objects) => self.objects_view = objects,
+                Intent::Screenshot(vm) => match self.console.as_ref().and_then(|c| c.picture()) {
+                    Some(image) => self.dialog = Dialog::Screenshot(Box::new(ShotDialog::new(ctx, image, vm))),
+                    None => self.dialog = Dialog::Message { title: "Screenshot".into(), text: "The console has no picture yet: wait for its screen to appear, then try again.".into() },
+                },
                 Intent::Tab(t) => {
                     if t == Tab::Console && self.tab != Tab::Console {
                         self.before_console = self.tab;
@@ -6912,6 +6952,7 @@ impl App {
             let shot = self.shot_path.is_some() && self.shot_show == "console-actions-windows";
             let vm_tools = (v.tools_installed && v.os.to_lowercase().contains("windows")) || shot;
             q.push(if vm_tools { Quick::Paste } else { Quick::Type });
+            q.push(Quick::Screenshot);
         }
         q
     }
@@ -6996,6 +7037,7 @@ impl App {
         // Shut Down and Start: which, and whether it can run now
         let power_of = |op: &str| ACTIONS.iter().position(|a| a.op == op).map(|i| (i, self.can_run(&ACTIONS[i], sel)));
         let (shut_down, start) = (power_of("clean_shutdown"), power_of("start"));
+        let vm_name = self.vm_of(sel).map(|x| x.2.name.clone()).unwrap_or_default();
         let mut console = if current == Tab::Console { self.console.as_mut() } else { None };
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(free).layout(egui::Layout::right_to_left(egui::Align::Center)));
         let ui = &mut child;
@@ -7103,6 +7145,13 @@ impl App {
                 ui.separator();
                 let on = c.connected();
                 let why = "The console isn't connected";
+                let r = ui.scope(|ui| tools::action_row(ui, &pal, tools::Icon::Glyph("camera", pal.accent), "Screenshot", "", on, why));
+                if r.inner {
+                    out.push(Intent::Screenshot(vm_name.clone()));
+                }
+                if on {
+                    r.response.on_hover_text("A picture of the VM's screen, to copy or save as a PNG file");
+                }
                 if c.vm_tools {
                     let r = ui.scope(|ui| tools::action_row(ui, &pal, tools::Icon::Glyph("paste", pal.accent), "Paste the clipboard", "", on, why));
                     if r.inner {
@@ -7173,11 +7222,13 @@ impl App {
                     Quick::CtrlAltDel => ("cad", pal.accent, on),
                     Quick::Paste => ("paste", pal.accent, on),
                     Quick::Type => ("keyboard", pal.accent, on),
+                    Quick::Screenshot => ("camera", pal.accent, on),
                 };
                 if flat_button(ui, glyph, q.label(), Some(tint), ok, true, &pal).clicked() {
                     match q {
                         Quick::ShutDown => out.extend(shut_down.map(|a| Intent::Action(a.0))),
                         Quick::Start => out.extend(start.map(|a| Intent::Action(a.0))),
+                        Quick::Screenshot => out.push(Intent::Screenshot(vm_name.clone())),
                         _ => {
                             if let Some(c) = console.as_deref_mut() {
                                 match q {
@@ -9683,6 +9734,7 @@ impl App {
         // from the snapshot schedule dialogs, and Take Snapshot for several VMs
         let (mut sched_edit, mut sched_pick) = (None, None);
         let mut ip_action: Option<IpAction> = None;
+        let mut shot_action: Option<ShotAction> = None;
         let mut take_many: Option<(Vec<(u32, String, String, bool)>, String, String, bool)> = None;
         let mut revert_to: Option<(u32, String, bool)> = None;
         let mut delete_snap: Option<(u32, String)> = None;
@@ -9838,6 +9890,7 @@ impl App {
                 let saving = self.ip_busy.contains(&d.pif);
                 ip_action = Some(d.ui(ctx, &pal, saving));
             }
+            Dialog::Screenshot(d) => shot_action = Some(d.ui(ctx, &pal)),
             Dialog::TakeSnapshots { vms, name, description, memory, focus } => {
                 dialog_window(ctx, "Take Snapshots").show(ctx, |ui| {
                     ui.set_width(460.0);
@@ -11441,6 +11494,17 @@ impl App {
             Some(EditAction::Save(sid, x)) => self.save_schedule(sid, x, ctx),
             Some(EditAction::None) | None => {}
         }
+        match shot_action {
+            Some(ShotAction::Close) => self.dialog = Dialog::None,
+            Some(ShotAction::Copy) => {
+                if let Dialog::Screenshot(d) = &mut self.dialog {
+                    ctx.copy_image((*d.image).clone());
+                    d.note = Some((true, "Copied to this computer's clipboard. If it doesn't paste, use Save as PNG.".into()));
+                }
+            }
+            Some(ShotAction::Save) => self.save_screenshot(ctx),
+            Some(ShotAction::None) | None => {}
+        }
         match ip_action {
             Some(IpAction::Close) => self.dialog = Dialog::None,
             Some(IpAction::Save(c)) => self.change_ip(c, ctx),
@@ -11558,23 +11622,8 @@ impl App {
             })
         });
         if let Some(img) = image {
-            let [w, h] = img.size;
-            let mut buf = Vec::with_capacity(w * h * 4);
-            for c in &img.pixels {
-                buf.extend_from_slice(&c.to_array());
-            }
-            if let Some(dir) = std::path::Path::new(&path).parent() {
-                if !dir.as_os_str().is_empty() {
-                    let _ = std::fs::create_dir_all(dir);
-                }
-            }
-            match image::RgbaImage::from_raw(w as u32, h as u32, buf) {
-                Some(rgba) => {
-                    if let Err(e) = rgba.save_with_format(&path, image::ImageFormat::Png) {
-                        eprintln!("Screenshot failed: {}", e);
-                    }
-                }
-                None => eprintln!("Screenshot failed: bad image size"),
+            if let Err(e) = crate::shot::save_png(std::path::Path::new(&path), &img) {
+                eprintln!("Screenshot failed: {}", e);
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -12140,6 +12189,18 @@ impl eframe::App for App {
                         }
                         self.dialog = Dialog::NewNetwork(Box::new(d));
                     }
+                }
+                // (a made-up screen: the demo's consoles are painted text, not a picture)
+                "screenshot" => {
+                    let (w, h) = (1024usize, 768usize);
+                    let bars = [(200u8, 60u8, 60u8), (60, 160, 70), (60, 90, 200), (200, 180, 60)];
+                    let rgba: Vec<u8> = (0..w * h).flat_map(|i| {
+                        let (x, y) = (i % w, i / w);
+                        let (r, g, b) = if y < 48 { (30, 30, 40) } else { bars[x * bars.len() / w] };
+                        let k = 255 - (y as u32 * 90 / h as u32) as u8;
+                        [(r as u32 * k as u32 / 255) as u8, (g as u32 * k as u32 / 255) as u8, (b as u32 * k as u32 / 255) as u8, 255]
+                    }).collect();
+                    self.dialog = Dialog::Screenshot(Box::new(ShotDialog::new(ctx, egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba), "Web Server".into())));
                 }
                 "vm-storage" => out.push(Intent::VmStorage),
                 "new-storage" | "new-storage-inside" | "new-storage-error" => {
@@ -13562,6 +13623,8 @@ enum Quick {
     Paste,
     /// This computer's clipboard typed, a key for each character.
     Type,
+    /// A picture of the VM's screen.
+    Screenshot,
 }
 
 impl Quick {
@@ -13573,6 +13636,7 @@ impl Quick {
             Quick::CtrlAltDel => "Send Ctrl+Alt+Del",
             Quick::Paste => "Paste the clipboard (VM Tools)",
             Quick::Type => "Type the clipboard",
+            Quick::Screenshot => "Screenshot",
         }
     }
 }

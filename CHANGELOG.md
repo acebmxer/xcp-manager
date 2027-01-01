@@ -5,6 +5,13 @@ All notable changes to xcp-manager are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Screenshot, in a VM's console: a camera icon to the right of the clipboard icon and an entry in
+  Actions, above the clipboard ones. A small window shows the VM's screen alone, with Copy (to
+  this computer's clipboard; on Wayland it goes through X11, so Save as PNG is there when it
+  doesn't paste) and Save as PNG. View only doesn't block it, since nothing is sent to the VM.
+
 ### Changed
 
 - The Helper page's Machine line shows the Helper VM's own release (like 0.3.1), not its internal

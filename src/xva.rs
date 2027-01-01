@@ -401,11 +401,16 @@ pub(crate) fn downloads() -> PathBuf {
     }
 }
 
-/// A file name from a VM's name: what a file system won't take replaced, ".xva" after it.
-pub fn file_name(name: &str) -> String {
+/// A VM's name as a file's name: what a file system won't take replaced.
+pub fn clean_name(name: &str) -> String {
     let clean: String = name.chars().map(|c| if "/\\:*?\"<>|".contains(c) || c.is_control() { '-' } else { c }).collect();
     let clean = clean.trim().trim_matches('.').trim();
-    format!("{}.xva", if clean.is_empty() { "VM" } else { clean })
+    (if clean.is_empty() { "VM" } else { clean }).to_string()
+}
+
+/// A file name from a VM's name: ".xva" after it.
+pub fn file_name(name: &str) -> String {
+    format!("{}.xva", clean_name(name))
 }
 
 /// Where a VM named `name` is saved by default: in Downloads, as its name, numbered when that's taken.
