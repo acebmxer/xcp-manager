@@ -47,5 +47,5 @@ stable version instead.
 
 ## Tried on a real system
 
-The app updated itself as an AppImage and as the Fedora package. Updating itself
+The app updated itself as an AppImage (from beta 7 to 0.1.0) and as the Fedora package. Updating itself
 on Windows, Debian or Arch has not been tried.

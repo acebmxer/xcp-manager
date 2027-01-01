@@ -5,6 +5,14 @@ All notable changes to xcp-manager are listed here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The Helper page's Machine line shows the Helper VM's own release (like 0.3.1), not its internal
+  program number; a helper that sends no release (the original's) still shows its version.
+- sha2 (the certificate pins' and downloads' checksums) is updated to 0.11.
+- The manual says Update it works from Helper VM 0.2.0 for full releases (0.3.1 for betas), and that
+  it and the AppImage's self-update to 0.1.0 were tried on real systems.
+
 ## [0.1.0] - 2026-12-31
 
 The first full release of xcp-manager: Simple VM Manager 1.33.0, made for XCP-ng and Xen Orchestra

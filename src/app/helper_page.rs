@@ -665,7 +665,7 @@ fn vm_card(ui: &mut Ui, pal: &Pal, v: &HelperView, now: i64, act: &mut Option<He
     super::overview::panel(ui, pal, |ui| {
         let at = if st.address.is_empty() { String::new() } else { format!(" ({})", st.address) };
         let looked = if st.fresh(now) { format!("looked {}", ago(now - st.last_look)) } else { format!("not heard from for {}: is the VM running?", ago(now - st.last_look).trim_end_matches(" ago")) };
-        status_row(ui, pal, if st.fresh(now) { green } else { orange }, "Machine", &format!("{}{}, version {}: {}", st.machine, at, st.version, looked), None, false);
+        status_row(ui, pal, if st.fresh(now) { green } else { orange }, "Machine", &format!("{}{}, version {}: {}", st.machine, at, st.shown_version(), looked), None, false);
         let claude = if st.claude { "On: it explains serious alerts, writes the weekly review, and words the Advisor's checks" } else { "Off: its review and checks are in plain words ('sudo svm-helper setup' on the VM turns Claude on)" };
         status_row(ui, pal, if st.claude { green } else { grey }, "Claude", claude, None, false);
         let review = match st.review {

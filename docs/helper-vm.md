@@ -30,10 +30,12 @@ asks for a fresh look, and **Dismiss** takes an item off the list.
 ## Update it
 
 When a newer helper comes with the app, the **Helper** tab offers **Update it**.
-The helper must already be 0.3.1 or newer for that. See
+The helper must already be 0.2.0 or newer for that (0.3.1 or newer to take a beta).
+See
 [Updating](../helper-vm/README.md#updating).
 
 ## Tried on a real pool
 
-An earlier beta's setup was run. The current Claude sign-in, the app's Helper
-and Advisor pages with this helper, and **Update it** are not confirmed.
+An earlier beta's setup was run, and **Update it** took a real helper from 0.2.0
+to 0.3.1. The current Claude sign-in and the app's Helper and Advisor pages with
+this helper are not confirmed.

@@ -327,6 +327,17 @@ impl VmStatus {
         !self.release.is_empty() && older(&self.release, LATEST)
     }
 
+    /// The version to show for this helper: its own release (helper-vm/VERSION), or, for a helper
+    /// that sends none (the original's), the version it reports. Its `version` field is the
+    /// program's internal number, not a release.
+    pub fn shown_version(&self) -> &str {
+        if self.release.is_empty() {
+            &self.version
+        } else {
+            &self.release
+        }
+    }
+
     /// Heard from lately (it looks every minute, and says so every five).
     pub fn fresh(&self, now: i64) -> bool {
         now - self.last_look < 15 * 60
@@ -660,6 +671,14 @@ mod tests {
         let n = n.with("ha", "", &NoteChange::Restore, 8).with("claude:plex has too much memory", "", &NoteChange::Explain(" ".into()), 9);
         assert!(!n.dismissed.contains_key("ha") && n.said.is_empty());
         assert_eq!(Notes::parse("not json"), Notes::default());
+    }
+
+    /// The Machine line shows the helper's release, and the reported version only when there is none.
+    #[test]
+    fn the_shown_version_is_the_release_when_there_is_one() {
+        let st = |j: &str| VmStatus::parse(j).unwrap();
+        assert_eq!(st(r#"{"version": "1000.0.0", "release": "0.3.1", "last_look": 5}"#).shown_version(), "0.3.1");
+        assert_eq!(st(r#"{"version": "2.0.3", "last_look": 5}"#).shown_version(), "2.0.3");
     }
 
     /// An update is offered by the Helper VM's own release number, never to the original's helper.
