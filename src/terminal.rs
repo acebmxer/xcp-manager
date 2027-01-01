@@ -8,7 +8,7 @@
 //! The session goes on while another tab or VM is shown, and ends with Close Terminal, `exit`,
 //! the VM going off or the app closing.
 
-use crate::app::{dialog_button, text_field, Look};
+use crate::app::{dialog_button, dialog_button_response, text_field, Look};
 use crate::console::{follow_pointer, keep_keys};
 use crate::theme::Pal;
 use eframe::egui::{self, Align2, Color32, CornerRadius, Event, FontId, Key, Modifiers, Rect, Sense, Stroke, Ui};
@@ -52,8 +52,7 @@ pub enum Done {
 
 /// Whether the computer has an ssh program: in a folder of the PATH.
 pub fn has_ssh() -> bool {
-    let names: &[&str] = if cfg!(windows) { &["ssh.exe"] } else { &["ssh"] };
-    std::env::var_os("PATH").map_or(false, |p| std::env::split_paths(&p).any(|d| names.iter().any(|n| d.join(n).is_file())))
+    crate::ssh::on_path("ssh").is_some()
 }
 
 /// What's said where there's no ssh program, and how to get one.
@@ -445,6 +444,8 @@ pub struct TerminalView {
     sel: Option<Sel>,
     copied: Option<Instant>,
     seen: u64,
+    /// Why the other program wasn't started.
+    open_error: Option<String>,
 }
 
 impl TerminalView {
@@ -467,6 +468,7 @@ impl TerminalView {
             scroll_part: 0.0,
             sel: None,
             copied: None,
+            open_error: None,
             seen: 0,
         }
     }
@@ -549,13 +551,50 @@ impl TerminalView {
                     ui.label(egui::RichText::new("View only is on, so the terminal is closed. You can turn it off in Settings.").size(13.0).color(pal.ink_soft));
                     ui.add_space(8.0);
                 }
-                if dialog_button(ui, pal, "connect", "Connect", Look::Primary, self.can_connect() && !view_only) {
-                    go = true;
+                ui.horizontal(|ui| {
+                    if dialog_button(ui, pal, "connect", "Connect", Look::Primary, self.can_connect() && !view_only) {
+                        go = true;
+                    }
+                    self.open_in_ui(ui, pal);
+                });
+                if let Some(e) = &self.open_error {
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new(e).size(13.0).color(pal.red));
                 }
             });
         });
         if go && !view_only {
             self.connect(ui);
+        }
+    }
+
+    /// The Open in button: a list of the other SSH programs found, to start the login in one of them.
+    /// It has the address and the username; the other program asks for the password.
+    fn open_in_ui(&mut self, ui: &mut Ui, pal: &Pal) {
+        let programs = crate::openin::found();
+        let why = crate::openin::why_not(self.address.trim(), self.user.trim(), !programs.is_empty());
+        // (the label's room at the right is for the arrow: drawn, as the app's other drop-downs do, because the font has no ▾)
+        let resp = dialog_button_response(ui, pal, "console", "Open in     ", Look::Plain, why.is_none());
+        let c = pos2(resp.rect.right() - 16.0, resp.rect.center().y);
+        let ink = if why.is_none() { pal.ink_soft } else { pal.ink_faint };
+        ui.painter().add(egui::Shape::line(vec![pos2(c.x - 3.5, c.y - 1.5), pos2(c.x, c.y + 2.0), pos2(c.x + 3.5, c.y - 1.5)], Stroke::new(1.6_f32, ink)));
+        let resp = match &why {
+            Some(w) => resp.on_disabled_hover_text(w.as_str()),
+            None => resp.on_hover_text("Open this login in another program. That program asks for the password, and keeps its own list of known machines."),
+        };
+        let popup = ui.make_persistent_id("open-in");
+        if resp.clicked() {
+            egui::Popup::toggle_id(ui.ctx(), popup);
+        }
+        // (the list is wider than the button: the names are longer)
+        let mut anchor = resp.clone();
+        anchor.rect.max.x = anchor.rect.max.x.max(anchor.rect.min.x + 210.0);
+        let picked = crate::app::drop_down(popup, &anchor, false, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+            programs.iter().find(|p| ui.selectable_label(false, p.name).clicked()).cloned()
+        })
+        .flatten();
+        if let Some(p) = picked {
+            self.open_error = crate::openin::open(&p, self.address.trim(), self.user.trim()).err();
         }
     }
 
@@ -604,6 +643,9 @@ impl TerminalView {
                 ui.label(egui::RichText::new("Copied").size(13.0).color(pal.green));
                 ui.ctx().request_repaint_after(Duration::from_millis(1600));
             }
+            if let Some(e) = &self.open_error {
+                ui.label(egui::RichText::new(e).size(13.0).color(pal.red));
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(8.0);
                 if dialog_button(ui, pal, "close", "Close Terminal", Look::Plain, true) {
@@ -614,6 +656,7 @@ impl TerminalView {
                     self.problem = self.ended.take();
                     self.session = None;
                 }
+                self.open_in_ui(ui, pal);
             });
         });
         if self.session.is_none() || done == Done::Close {

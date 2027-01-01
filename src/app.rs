@@ -12862,6 +12862,11 @@ pub(crate) enum Look {
 
 /// A dialog button: an icon (a `paint_glyph` name), then its label.
 pub(crate) fn dialog_button(ui: &mut Ui, pal: &Pal, glyph: &str, label: &str, look: Look, enabled: bool) -> bool {
+    dialog_button_response(ui, pal, glyph, label, look, enabled).clicked()
+}
+
+/// `dialog_button`, as the response (for a hover text, or a list that opens under it).
+pub(crate) fn dialog_button_response(ui: &mut Ui, pal: &Pal, glyph: &str, label: &str, look: Look, enabled: bool) -> egui::Response {
     let font = egui::TextStyle::Button.resolve(ui.style());
     let content = 22.0 + ui.painter().layout_no_wrap(label.to_string(), font.clone(), pal.ink).size().x;
     let filled = enabled && look != Look::Plain;
@@ -12886,7 +12891,7 @@ pub(crate) fn dialog_button(ui: &mut Ui, pal: &Pal, glyph: &str, label: &str, lo
     };
     paint_glyph_on(ui.painter(), Rect::from_center_size(pos2(x + 8.0, cy), vec2(16.0, 16.0)), glyph, icon, bg);
     ui.painter().text(pos2(x + 22.0, cy), Align2::LEFT_CENTER, label, font, text);
-    resp.clicked()
+    resp
 }
 
 /// How wide a labelled toolbar button is.

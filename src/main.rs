@@ -27,6 +27,7 @@ mod movevm;
 mod newnet;
 mod newsr;
 mod newvm;
+mod openin;
 mod pins;
 mod pool_update;
 mod pool_upgrade;

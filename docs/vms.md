@@ -105,6 +105,23 @@ What it does:
   **Reconnect** asks for the password again.
 - The demo server's VMs have no terminal.
 
+**Open in** (the drop-down beside **Connect**, and again above a running terminal)
+starts the same login in another program found on this computer, and the app's own
+terminal is not used. On Linux it looks for Termius (also the Flatpak one), PuTTY,
+Konsole, GNOME Terminal, Ptyxis, kitty, Alacritty, WezTerm, Tilix, Xfce Terminal,
+foot and xterm; on Windows for Termius, PuTTY, KiTTY, MobaXterm, Tabby, WezTerm,
+Windows Terminal and a plain console window. Only the ones that are installed
+are listed. It needs the address and the username, and is greyed out until they
+are filled in (hover says what is missing). The other program asks for the
+password itself, and has its own list of known machines: the app's is not used.
+Termius takes a login only from a copy that is already running, so when it is
+closed the app starts it, waits until its window is up (up to 40 seconds, and
+three seconds more), and then sends the login once; the app stays usable while
+it waits. If Termius is slow and the wait runs out, the login is sent anyway and
+Termius may ignore it: pick it again. It is off with **View only**, and for the
+demo server. The app writes no line in
+Activities for it and doesn't remember the program.
+
 **View only** turns the terminal off: nothing is typed or pasted, and no login is
 made.
 
@@ -119,6 +136,6 @@ it.
 - A new Windows 11 VM with Secure Boot and a virtual TPM, up to the disk page of
   Windows setup.
 
-**Terminal** has not been tried on a real VM yet, nor on Windows. **Paste the clipboard** on a Windows VM has not been tried. **Screenshot** has
+**Terminal** has not been tried on a real VM yet, nor on Windows. **Open in** was run against Konsole, GNOME Terminal, kitty, Alacritty, Tilix, Xfce Terminal and xterm with a stand-in `ssh` only; Termius was tried on Linux with it already open (it logged in); with it closed, only a stand-in was tried. PuTTY and the Windows programs have not been tried. **Paste the clipboard** on a Windows VM has not been tried. **Screenshot** has
 not been tried on a real console yet, and **Copy** has not been tried on Wayland
 or Windows. The other actions on this page are not confirmed on a real pool.

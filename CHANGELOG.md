@@ -18,6 +18,12 @@ All notable changes to xcp-manager are listed here. The format follows
   how to get it. It has an icon font built in (Symbols Nerd Font Mono, about 2.6 MB), so the icons of
   prompt themes (Oh My Zsh, Powerlevel10k, Starship) show. Not tried on a real VM yet; saved logins,
   SSH keys and servers come next.
+- Open in, beside Connect and above a running terminal: starts the VM's SSH login in another program
+  found on the computer (Termius, PuTTY, Konsole, GNOME Terminal, kitty and others; on Windows also
+  KiTTY, MobaXterm, Tabby and Windows Terminal). It needs the address and the username; the other
+  program asks for the password. An address or username with a leading dash or odd characters is
+  refused. Off with View only. Termius is started first, and given the login once its window is up, if
+  it was closed (it ignores a login given at its start). PuTTY and the Windows programs are not tried yet.
 - Ctrl+Shift+V in a VM's console pastes this computer's clipboard, the same as Actions: pasted with
   guest tools, typed without. The keys aren't sent to the VM. With no text on the clipboard a note
   says so. View only blocks it. Plain Ctrl+V is unchanged (the VM's own clipboard). Not tried on a

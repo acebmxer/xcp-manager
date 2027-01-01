@@ -50,6 +50,12 @@ pub fn known_hosts(known: &str) -> Option<std::path::PathBuf> {
     Some(p)
 }
 
+/// The file called `name` (`.exe` added on Windows) in a folder of the PATH, if there is one.
+pub fn on_path(name: &str) -> Option<std::path::PathBuf> {
+    let file = if cfg!(windows) && !name.ends_with(".exe") { format!("{}.exe", name) } else { name.to_string() };
+    std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(&file)).find(|f| f.is_file()))
+}
+
 /// The text ssh says when it can't start: no ssh program, or what the system said.
 pub fn not_started(e: &std::io::Error) -> String {
     if e.kind() == std::io::ErrorKind::NotFound {
