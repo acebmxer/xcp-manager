@@ -48,19 +48,20 @@ static START: OnceLock<Instant> = OnceLock::new();
 /// wgpu's options for eframe: egui's defaults with a surface that comes back after sleep.
 pub fn wgpu_options() -> WgpuConfiguration {
     WgpuConfiguration {
-        on_surface_error: Arc::new(on_surface_error),
+        on_surface_status: Arc::new(on_surface_error),
         ..Default::default()
     }
 }
 
-fn on_surface_error(err: wgpu::SurfaceError) -> SurfaceErrorAction {
+fn on_surface_error(err: &wgpu::CurrentSurfaceTexture) -> SurfaceErrorAction {
     let now = START.get_or_init(Instant::now).elapsed().as_millis() as u64;
     if now.saturating_sub(LAST_ERROR_MS.swap(now, Ordering::Relaxed)) > ROW_ENDS_MS {
         ERRORS.store(0, Ordering::Relaxed);
     }
     let n = ERRORS.fetch_add(1, Ordering::Relaxed);
-    if n < 5 && err != wgpu::SurfaceError::Outdated {
-        eprintln!("The window's picture couldn't be drawn ({}); setting it up again", err);
+    // (a hidden or minimized window says Occluded, a resized one Outdated: nothing to report)
+    if n < 5 && !matches!(err, wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Occluded) {
+        eprintln!("The window's picture couldn't be drawn ({:?}); setting it up again", err);
     }
     flush();
     if let Some(ctx) = CTX.get() {
@@ -70,9 +71,9 @@ fn on_surface_error(err: wgpu::SurfaceError) -> SurfaceErrorAction {
         ctx.request_repaint_after(Duration::from_millis(wait));
     }
     match err {
-        wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated | wgpu::SurfaceError::OutOfMemory => SurfaceErrorAction::RecreateSurface,
-        // (Other: something wgpu doesn't name; tried again like a timeout)
-        wgpu::SurfaceError::Timeout | wgpu::SurfaceError::Other => SurfaceErrorAction::SkipFrame,
+        wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => SurfaceErrorAction::RecreateSurface,
+        // (the rest: tried again like a timeout)
+        _ => SurfaceErrorAction::SkipFrame,
     }
 }
 
@@ -114,7 +115,7 @@ pub fn watch(cc: &eframe::CreationContext<'_>) {
     });
     // wgpu's default panics on any error; a lost device makes every call fail, so only log them
     // (the app restarts anyway).
-    rs.device.on_uncaptured_error(Box::new(|e| eprintln!("wgpu error: {}", e)));
+    rs.device.on_uncaptured_error(Arc::new(|e| eprintln!("wgpu error: {}", e)));
 }
 
 /// Pictures dropped since the last frame began (see `Picture`).
@@ -138,7 +139,7 @@ impl Picture {
     }
 
     pub fn size_vec2(&self) -> egui::Vec2 {
-        self.0.as_ref().map(|t| t.size_vec2()).unwrap_or_default()
+        self.0.as_ref().map(|t| t.resolution_vec2()).unwrap_or_default()
     }
 
     pub fn set(&mut self, img: egui::ColorImage, how: egui::TextureOptions) {
@@ -190,10 +191,10 @@ mod tests {
 
     #[test]
     fn a_lost_or_outdated_surface_is_set_up_again() {
-        for e in [wgpu::SurfaceError::Lost, wgpu::SurfaceError::Outdated, wgpu::SurfaceError::OutOfMemory] {
-            assert!(matches!(on_surface_error(e), SurfaceErrorAction::RecreateSurface));
+        for e in [wgpu::CurrentSurfaceTexture::Lost, wgpu::CurrentSurfaceTexture::Outdated] {
+            assert!(matches!(on_surface_error(&e), SurfaceErrorAction::RecreateSurface));
         }
-        assert!(matches!(on_surface_error(wgpu::SurfaceError::Timeout), SurfaceErrorAction::SkipFrame));
+        assert!(matches!(on_surface_error(&wgpu::CurrentSurfaceTexture::Timeout), SurfaceErrorAction::SkipFrame));
     }
 
     /// A picture dropped in a frame is still there when that frame is drawn, and gone in the next.
@@ -213,7 +214,6 @@ mod tests {
     fn the_default_configuration_is_kept_otherwise() {
         let ours = wgpu_options();
         let theirs = WgpuConfiguration::default();
-        assert_eq!(ours.present_mode, theirs.present_mode);
-        assert_eq!(ours.desired_maximum_frame_latency, theirs.desired_maximum_frame_latency);
+        assert_eq!(ours.surface, theirs.surface);
     }
 }

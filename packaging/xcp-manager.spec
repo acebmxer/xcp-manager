@@ -41,6 +41,7 @@ Requires:       libxkbcommon-x11
 Requires:       libwayland-client
 Requires:       libwayland-cursor
 Requires:       libwayland-egl
+Requires:       fontconfig
 Requires:       libX11
 Requires:       libX11-xcb
 Requires:       libXcursor

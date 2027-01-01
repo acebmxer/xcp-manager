@@ -1548,7 +1548,7 @@ impl PoolUpdateDialog {
         }
         let mut action = PoolUpdateAction::None;
         let running = v.run.as_ref().map_or(false, |r| r.ended().is_none());
-        dialog_window(ctx, &format!("Updates for {}", v.name)).id(egui::Id::new("pool-update-dialog")).show(ctx, |ui| {
+        dialog_window(ctx, &format!("Updates for {}", v.name)).id(egui::Id::unique("pool-update-dialog")).show(ctx, |ui| {
             ui.set_width(600.0);
             ui.spacing_mut().item_spacing.y = 8.0;
             let ready = v.run.is_none() && (v.channel.is_some() || v.xcp);

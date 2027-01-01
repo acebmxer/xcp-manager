@@ -177,7 +177,7 @@ impl IpDialog {
 
     pub fn ui(&mut self, ctx: &egui::Context, pal: &Pal, saving: bool) -> IpAction {
         let mut action = IpAction::None;
-        dialog_window(ctx, &format!("IP Address of {}", self.device)).id(egui::Id::new("ip-dialog")).show(ctx, |ui| {
+        dialog_window(ctx, &format!("IP Address of {}", self.device)).id(egui::Id::unique("ip-dialog")).show(ctx, |ui| {
             ui.set_width(500.0);
             ui.spacing_mut().item_spacing.y = 8.0;
             let what = if self.management { "the card the pool manages it through" } else { "one of its network cards" };

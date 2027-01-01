@@ -550,7 +550,7 @@ impl ExportDialog {
                 self.room = Some((dir.clone(), free_space(&dir)));
             }
         }
-        dialog_window(ctx, title).id(egui::Id::new("export-dialog")).show(ctx, |ui| {
+        dialog_window(ctx, title).id(egui::Id::unique("export-dialog")).show(ctx, |ui| {
             ui.set_width(500.0);
             ui.spacing_mut().item_spacing.y = 8.0;
             let what = match self.kind {
@@ -726,7 +726,7 @@ impl ExportManyDialog {
             Err(_) => self.plan = None,
             _ => {}
         }
-        dialog_window(ctx, "Export Snapshots").id(egui::Id::new("export-many-dialog")).show(ctx, |ui| {
+        dialog_window(ctx, "Export Snapshots").id(egui::Id::unique("export-many-dialog")).show(ctx, |ui| {
             ui.set_width(500.0);
             ui.spacing_mut().item_spacing.y = 8.0;
             let what = format!("Saves {} snapshots of '{}' on this computer, each in a file of its own, one after the other. Brought back (New VM, from a file), each comes in as a template.", n, self.of);

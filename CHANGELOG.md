@@ -5,6 +5,18 @@ All notable changes to xcp-manager are listed here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The graphics library is updated (eframe and egui 0.32 to 0.38, wgpu 30). Buttons, corners,
+  spacing and animations keep their look; text is drawn by a new engine, a little sharper and
+  about 2-3% narrower, so a few lines wrap in another place.
+- The window's title bar follows the light or dark theme chosen in the app.
+- On Linux, text selected in a text field goes on the middle-click clipboard (not a password
+  field, not the Terminal).
+- Japanese, Chinese and Korean text is shown with the computer's own fonts, in the Terminal too;
+  without fontconfig and a CJK font it still shows as squares. The deb, rpm and Arch packages
+  now depend on fontconfig.
+
 ## [0.2.0] - 2027-01-01
 
 A Terminal for VMs and servers, and Open in, for SSH; Ctrl+Shift+V and Screenshot in the console; the

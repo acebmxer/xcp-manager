@@ -611,7 +611,7 @@ impl Space {
 /// is too short for that. `key` is the page's (what's under the grid is measured for each).
 fn fitted_page(ui: &mut Ui, key: &str, add: impl FnOnce(&mut Ui, f32, Space) -> f32) {
     let view = ui.available_height();
-    let below_id = egui::Id::new((BELOW, key));
+    let below_id = egui::Id::unique((BELOW, key));
     let below: f32 = ui.data(|d| d.get_temp(below_id)).unwrap_or(28.0);
     egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
         let top = ui.cursor().min.y;
@@ -635,7 +635,7 @@ fn grid(ui: &mut Ui, key: &str, w: f32, out: &mut Vec<Intent>, cards: [Card; 4],
     let gap = 24.0;
     let wide = w >= 720.0;
     let (rows, width): (Vec<&[Card]>, f32) = if wide { (cards.chunks(2).collect(), (w - 20.0) / 2.0) } else { (cards.chunks(1).collect(), w) };
-    let ids: Vec<egui::Id> = (0..rows.len()).map(|i| egui::Id::new(("overview-grid", key, wide, i))).collect();
+    let ids: Vec<egui::Id> = (0..rows.len()).map(|i| egui::Id::unique(("overview-grid", key, wide, i))).collect();
     // each row as tall as it is with all of its rows shown (the frame before), cut down to fit
     let tall: Option<Vec<f32>> = ids.iter().map(|id| card_row_height(ui, *id)).collect();
     let most: Vec<Option<f32>> = match tall {
@@ -758,11 +758,11 @@ fn fact(ui: &mut Ui, pal: &Pal, w: f32, label_w: f32, f: &Fact) -> (egui::Respon
     let gr = Rect::from_min_size(pos2(x, r.center().y - g.size().y / 2.0), g.size());
     p.galley(gr.min, g, col);
     if cut {
-        ui.interact(gr, ui.id().with(("fact", f.label)), Sense::hover()).on_hover_text(text);
+        ui.interact(gr, ui.scope_id().with(("fact", f.label)), Sense::hover()).on_hover_text(text);
     }
     if copy {
         let b = Rect::from_center_size(pos2(gr.max.x + 17.0, r.center().y), vec2(22.0, 22.0));
-        let resp = ui.interact(b, ui.id().with(("copy", f.label)), Sense::click()).on_hover_text("Copy the address");
+        let resp = ui.interact(b, ui.scope_id().with(("copy", f.label)), Sense::click()).on_hover_text("Copy the address");
         if resp.hovered() {
             p.rect_filled(b, CornerRadius::from(5.0), pal.hover);
         }
@@ -776,7 +776,7 @@ fn fact(ui: &mut Ui, pal: &Pal, w: f32, label_w: f32, f: &Fact) -> (egui::Respon
     if let Some((label, enabled)) = f.button {
         let bw = button_w - 14.0;
         let b = Rect::from_min_size(pos2(gr.max.x + 14.0, r.center().y - 12.0), vec2(bw, 24.0));
-        let hit = ui.interact(b, ui.id().with(("fact-button", f.label)), if enabled { Sense::click() } else { Sense::hover() });
+        let hit = ui.interact(b, ui.scope_id().with(("fact-button", f.label)), if enabled { Sense::click() } else { Sense::hover() });
         let hit = if enabled { hit.on_hover_cursor(egui::CursorIcon::PointingHand) } else { hit };
         let hit = if f.button_tip.is_empty() { hit } else { hit.on_hover_text(&f.button_tip) };
         p.rect(b, CornerRadius::from(12.0), if enabled && hit.hovered() { pal.hover } else { Color32::TRANSPARENT }, Stroke::new(1.0_f32, if enabled { pal.accent.gamma_multiply(0.7) } else { pal.border }), egui::StrokeKind::Middle);
@@ -1196,7 +1196,7 @@ fn nic_row(ui: &mut Ui, pal: &Pal, n: &HostNic, traffic: Option<&(String, Vec<f6
         ui.put(pen.shrink(7.0), crate::shown::Spinner::new());
         return false;
     }
-    let resp = ui.interact(pen, ui.id().with(("ip", &n.pif)), if up { Sense::click() } else { Sense::hover() });
+    let resp = ui.interact(pen, ui.scope_id().with(("ip", &n.pif)), if up { Sense::click() } else { Sense::hover() });
     let resp = if up { resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Change its address…") } else { resp.on_hover_text("Its address can be changed once the server answers") };
     if up && resp.hovered() {
         p.rect_filled(pen, CornerRadius::from(6.0), pal.hover);

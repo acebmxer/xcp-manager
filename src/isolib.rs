@@ -293,7 +293,7 @@ pub(crate) fn segmented(ui: &mut Ui, pal: &Pal, options: &[&str], chosen: &mut u
     let mut changed = false;
     for (i, o) in options.iter().enumerate() {
         let pr = Rect::from_min_size(pos2(r.min.x + i as f32 * part, r.min.y), vec2(part, r.height())).shrink(2.5);
-        let resp = ui.interact(pr, ui.id().with(("seg", *o)), Sense::click());
+        let resp = ui.interact(pr, ui.scope_id().with(("seg", *o)), Sense::click());
         let on = *chosen == i;
         if on {
             ui.painter().rect(pr, CornerRadius::from(4.5), pal.surface, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);

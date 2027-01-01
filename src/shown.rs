@@ -12,7 +12,7 @@
 // a minimized window counts, and so do frames that can't be drawn (gpu.rs): the screen off or locked.
 
 use eframe::egui;
-use egui::{emath::lerp, vec2, Color32, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, Widget, WidgetInfo, WidgetType};
+use egui::{emath::lerp, vec2, Color32, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, Widget, WidgetInfo};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -101,7 +101,7 @@ impl Widget for Spinner {
     fn ui(self, ui: &mut Ui) -> Response {
         let size = self.size.unwrap_or_else(|| ui.style().spacing.interact_size.y);
         let (rect, response) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
-        response.widget_info(|| WidgetInfo::new(WidgetType::ProgressIndicator));
+        response.widget_info(|| WidgetInfo::new(egui::Role::ProgressIndicator));
         self.paint_at(ui, rect);
         response
     }

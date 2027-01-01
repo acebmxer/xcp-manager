@@ -1050,8 +1050,8 @@ impl NewVmDialog {
         let refused = !busy && self.error.is_some() && self.trace.is_some();
         // (the form scrolls in a window too short for it all, as with cloud-init's part open;
         // what's under it, and the buttons, stay in view)
-        let room = (ctx.screen_rect().height() - 230.0).max(200.0);
-        dialog_window(ctx, &title).id(egui::Id::new("new-vm")).show(ctx, |ui| {
+        let room = (ctx.content_rect().height() - 230.0).max(200.0);
+        dialog_window(ctx, &title).id(egui::Id::unique("new-vm")).show(ctx, |ui| {
             ui.set_width(WIDTH);
             ui.spacing_mut().item_spacing.y = ROW_GAP;
             // while it's made, and after: what it is instead of the form
@@ -1666,7 +1666,7 @@ impl NewVmDialog {
             frame.show(ui, |ui| {
                 ui.set_width(w);
                 // centred by the width the row took last time
-                let id = ui.id().with("custom-width");
+                let id = ui.scope_id().with("custom-width");
                 let before: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(w);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -1782,7 +1782,7 @@ impl NewVmDialog {
             ui.painter().rect_filled(bar, CornerRadius::from(6.0), pal.rail);
             for (i, m) in modes.iter().enumerate() {
                 let pr = Rect::from_min_size(pos2(bar.min.x + i as f32 * w, bar.min.y), vec2(w, 26.0)).shrink(2.5);
-                let resp = ui.interact(pr, ui.id().with(("boot", i)), if allowed[i] { Sense::click() } else { Sense::hover() });
+                let resp = ui.interact(pr, ui.scope_id().with(("boot", i)), if allowed[i] { Sense::click() } else { Sense::hover() });
                 let on = boot == *m;
                 if on {
                     ui.painter().rect(pr, CornerRadius::from(4.5), pal.surface, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
@@ -1817,7 +1817,7 @@ impl NewVmDialog {
 
 /// A drop-down list as wide as `width`, a text too long for it cut short with "…" (a long ISO
 /// name would otherwise widen the dialog).
-pub(crate) fn combo(id: &str, shown: String, width: f32) -> egui::ComboBox {
+pub(crate) fn combo(id: &str, shown: String, width: f32) -> egui::ComboBox<'_> {
     egui::ComboBox::from_id_salt(id).selected_text(shown).width(width).truncate()
 }
 
@@ -1877,7 +1877,7 @@ pub(crate) fn transcript(ui: &mut Ui, pal: &Pal, tr: &Trace, copied: &mut Option
     });
     ui.add_space(4.0 - ROW_GAP);
     // as tall as the window leaves room for (its title and the buttons still to come)
-    let room = (ui.ctx().screen_rect().height() - ui.min_rect().height() - 160.0).clamp(90.0, 300.0);
+    let room = (ui.ctx().content_rect().height() - ui.min_rect().height() - 160.0).clamp(90.0, 300.0);
     egui::Frame::new().fill(Color32::from_rgb(13, 17, 23)).corner_radius(CornerRadius::from(6.0)).inner_margin(egui::Margin::from(10.0)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         let area = match height {
@@ -1944,7 +1944,7 @@ pub(crate) fn alert(ui: &mut Ui, pal: &Pal, stop: bool, title: &str, text: &str,
         }
     });
     let r = shown.response.rect;
-    let row = ui.fonts(|f| f.row_height(&FontId::proportional(size)));
+    let row = ui.fonts_mut(|f| f.row_height(&FontId::proportional(size)));
     let at = Rect::from_center_size(pos2(r.min.x + 17.0, r.min.y + margin.top as f32 + row / 2.0), vec2(16.0, 16.0));
     paint_glyph(ui.painter(), at, sign, ink);
     clicked
@@ -1958,7 +1958,7 @@ const CARD_GAP: f32 = 4.0;
 /// The size cards' height (room for a title and three lines, with even margins), and where
 /// their titles' middle is.
 fn card_metrics(ui: &Ui) -> (f32, f32) {
-    let (title, line) = ui.fonts(|f| (f.row_height(&FontId::new(CARD_TITLE, FontFamily::Name("bold".into()))), f.row_height(&FontId::proportional(CARD_LINE))));
+    let (title, line) = ui.fonts_mut(|f| (f.row_height(&FontId::new(CARD_TITLE, FontFamily::Name("bold".into()))), f.row_height(&FontId::proportional(CARD_LINE))));
     (2.0 * CARD_PAD + title + CARD_GAP + 3.0 * line, CARD_PAD + title / 2.0)
 }
 
@@ -1971,7 +1971,7 @@ fn size_card(ui: &mut Ui, pal: &Pal, size: egui::Vec2, title: &str, lines: &[Str
     let stroke = if on { Stroke::new(1.6_f32, pal.accent) } else { Stroke::new(1.0_f32, if resp.hovered() { pal.border_strong } else { pal.border }) };
     p.rect(r, CornerRadius::from(8.0), fill, stroke, egui::StrokeKind::Middle);
     let title_font = FontId::new(CARD_TITLE, FontFamily::Name("bold".into()));
-    let (title_h, line_h) = ui.fonts(|f| (f.row_height(&title_font), f.row_height(&FontId::proportional(CARD_LINE))));
+    let (title_h, line_h) = ui.fonts_mut(|f| (f.row_height(&title_font), f.row_height(&FontId::proportional(CARD_LINE))));
     let x = r.center().x;
     p.text(pos2(x, r.min.y + CARD_PAD), Align2::CENTER_TOP, title, title_font, if on { pal.accent } else { pal.ink });
     // fewer lines sit in the middle of the room for three

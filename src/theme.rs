@@ -133,6 +133,7 @@ pub const DARK: Pal = Pal {
 /// egui's own widgets (menus, text boxes, dialogs, tables) in the same colours.
 pub fn visuals(p: &Pal) -> egui::Visuals {
     let mut v = if p.dark { egui::Visuals::dark() } else { egui::Visuals::light() };
+    as_before(&mut v);
     v.panel_fill = p.window;
     v.window_fill = p.surface;
     v.window_stroke = egui::Stroke::new(1.0_f32, p.border);
@@ -148,4 +149,39 @@ pub fn visuals(p: &Pal) -> egui::Visuals {
     v.window_corner_radius = egui::CornerRadius::from(8.0);
     v.menu_corner_radius = egui::CornerRadius::from(6.0);
     v
+}
+
+/// egui 0.38 rounded the buttons' corners more, lit them a little differently and changed a few
+/// other looks; these are what the window had before it (0.32), so the update doesn't change how
+/// it looks. (What doesn't follow the theme's colours is in `as_before_style`.)
+fn as_before(v: &mut egui::Visuals) {
+    let corners = |r: u8| egui::CornerRadius::same(r);
+    let w = &mut v.widgets;
+    w.noninteractive.corner_radius = corners(2);
+    w.inactive.corner_radius = corners(2);
+    w.hovered.corner_radius = corners(3);
+    w.active.corner_radius = corners(2);
+    w.open.corner_radius = corners(2);
+    w.hovered.expansion = 1.0;
+    w.active.expansion = 1.0;
+    if v.dark_mode {
+        w.inactive.weak_bg_fill = Color32::from_gray(60);
+        w.hovered.weak_bg_fill = Color32::from_gray(70);
+        w.active.weak_bg_fill = Color32::from_gray(55);
+        w.inactive.fg_stroke.color = Color32::from_gray(180);
+        w.hovered.fg_stroke.color = Color32::from_gray(240);
+    }
+    v.handle_shape = egui::style::HandleShape::Circle;
+}
+
+/// The same for what isn't the theme's colours: the spacing, how long a fade takes, the monospace
+/// size. Applied to both themes' styles.
+pub fn as_before_style(s: &mut egui::Style) {
+    s.spacing.item_spacing = egui::vec2(8.0, 3.0);
+    s.spacing.button_padding = egui::vec2(4.0, 1.0);
+    s.spacing.interact_size = egui::vec2(40.0, 18.0);
+    s.spacing.scroll.fade.strength = 0.0;
+    s.interaction.resize_grab_radius_side = 5.0;
+    s.animation_time = 1.0 / 12.0;
+    s.text_styles.insert(egui::TextStyle::Monospace, egui::FontId::monospace(12.0));
 }

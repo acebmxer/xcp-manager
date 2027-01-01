@@ -123,7 +123,7 @@ impl BackupDialog {
             }
         }
         let title = if self.restore { "Restore From Backup" } else { "Back Up Server" };
-        dialog_window(ctx, title).id(egui::Id::new("backup-dialog")).show(ctx, |ui| {
+        dialog_window(ctx, title).id(egui::Id::unique("backup-dialog")).show(ctx, |ui| {
             ui.set_width(520.0);
             ui.spacing_mut().item_spacing.y = 8.0;
             if self.restore {
@@ -233,7 +233,7 @@ impl ReportDialog {
     pub fn ui(&mut self, ctx: &egui::Context, pal: &Pal) -> ToolAction {
         let mut action = ToolAction::None;
         let target = self.target();
-        dialog_window(ctx, "Server Status Report").id(egui::Id::new("report-dialog")).show(ctx, |ui| {
+        dialog_window(ctx, "Server Status Report").id(egui::Id::unique("report-dialog")).show(ctx, |ui| {
             ui.set_width(520.0);
             ui.spacing_mut().item_spacing.y = 8.0;
             note(ui, pal, "Gathers each server's logs and settings into a file: what XCP-ng's support asks for, or to look into a problem yourself (a snapshot schedule that didn't run, say). A server takes a few minutes to make its own.");
@@ -318,7 +318,7 @@ impl PasswordDialog {
 
     pub fn ui(&mut self, ctx: &egui::Context, pal: &Pal) -> ToolAction {
         let mut action = ToolAction::None;
-        dialog_window(ctx, "Change Root Password").id(egui::Id::new("password-dialog")).show(ctx, |ui| {
+        dialog_window(ctx, "Change Root Password").id(egui::Id::unique("password-dialog")).show(ctx, |ui| {
             ui.set_width(480.0);
             ui.spacing_mut().item_spacing.y = 8.0;
             note(ui, pal, &format!("Changes the password of '{}' on every server of '{}': the one this app, XenCenter and the servers' own screens log in with.", self.user, self.pool));

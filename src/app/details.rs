@@ -176,7 +176,7 @@ impl App {
         let mut right = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::right_to_left(egui::Align::Center)));
         let tip = if first_read { "Once every field is read" } else { "Save all of it (every field, not only those found) as a spreadsheet (CSV) or a PDF" };
         let up = flat_button(&mut right, "download", "Export", None, !first_read, w < 420.0, &pal).on_hover_text(tip).on_disabled_hover_text(tip);
-        let menu = right.id().with("details-export");
+        let menu = right.scope_id().with("details-export");
         if up.clicked() {
             egui::Popup::toggle_id(right.ctx(), menu);
         }
@@ -254,7 +254,7 @@ mod tests {
     #[test]
     fn marks_found() {
         let job = marked("Memory: memory", "mem", FontId::proportional(13.0), Color32::WHITE, Color32::RED, 100.0);
-        let marks: Vec<&str> = job.sections.iter().filter(|s| s.format.background == Color32::RED).map(|s| &job.text[s.byte_range.clone()]).collect();
+        let marks: Vec<&str> = job.sections.iter().filter(|s| s.format.background == Color32::RED).map(|s| &job.text[s.byte_range.start.0..s.byte_range.end.0]).collect();
         assert_eq!(marks, vec!["Mem", "mem"]);
     }
 }

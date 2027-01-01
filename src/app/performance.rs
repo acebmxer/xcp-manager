@@ -274,7 +274,7 @@ pub(super) fn segmented(ui: &mut Ui, pal: &Pal, labels: &[String], current: usiz
     let mut out = None;
     for (i, (label, w)) in labels.iter().zip(&widths).enumerate() {
         let b = Rect::from_min_size(pos2(x, r.min.y + 3.0), vec2(*w, r.height() - 6.0));
-        let resp = ui.interact(b, ui.id().with(("segmented", i, label.as_str())), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let resp = ui.interact(b, ui.scope_id().with(("segmented", i, label.as_str())), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         let on = i == current;
         if on {
             p.rect_filled(b, CornerRadius::from(7.0), pal.accent);
@@ -364,7 +364,7 @@ fn chart_card(ui: &mut Ui, pal: &Pal, w: f32, c: &Chart, times: &[i64], span: Sp
     let picker = pick.map(|label| {
         let g = p.layout_no_wrap(label.to_string(), FontId::proportional(12.5), pal.ink);
         let b = Rect::from_min_size(pos2(title.max.x + 10.0, title_y - 12.0), vec2(g.size().x + 34.0, 24.0));
-        let resp = ui.interact(b, ui.id().with(("pick", c.title.as_str())), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let resp = ui.interact(b, ui.scope_id().with(("pick", c.title.as_str())), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         let open = egui::Popup::is_id_open(ui.ctx(), resp.id.with("pop"));
         p.rect(b, CornerRadius::from(7.0), if resp.hovered() || open { pal.hover } else { pal.input }, Stroke::new(1.0_f32, if open { pal.accent } else { pal.border_strong }), egui::StrokeKind::Middle);
         p.galley(pos2(b.min.x + 10.0, b.center().y - g.size().y / 2.0), g, pal.ink);
@@ -545,7 +545,7 @@ fn chart_card(ui: &mut Ui, pal: &Pal, w: f32, c: &Chart, times: &[i64], span: Sp
     let size = vec2(inner + 22.0, 10.0 + time.size().y + 6.0 + lines.len() as f32 * 20.0 + 6.0);
     let left = if x > plot.min.x + plot.width() * 0.6 { x - 12.0 - size.x } else { x + 12.0 };
     let b = Rect::from_min_size(pos2(left, plot.min.y + 2.0), size);
-    let screen = ui.ctx().screen_rect();
+    let screen = ui.ctx().content_rect();
     let b = b.translate(vec2((screen.max.x - 4.0 - b.max.x).min(0.0), (screen.max.y - 4.0 - b.max.y).min(0.0)));
     lp.add(egui::epaint::Shadow { offset: [0, 6], blur: 18, spread: 0, color: Color32::from_black_alpha(if pal.dark { 110 } else { 40 }) }.as_shape(b, CornerRadius::from(9.0)));
     lp.rect(b, CornerRadius::from(9.0), pal.input, Stroke::new(1.0_f32, pal.border_strong), egui::StrokeKind::Middle);

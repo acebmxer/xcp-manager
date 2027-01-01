@@ -705,8 +705,8 @@ impl UpgradeDialog {
             self.checked = None;
         }
         let running = v.run.as_ref().map_or(false, |r| r.steps.ended().is_none());
-        let max_h = (ctx.screen_rect().height() - 200.0).max(300.0);
-        dialog_window(ctx, &format!("Rolling Pool Upgrade: {}", v.name)).id(egui::Id::new("pool-upgrade-dialog")).show(ctx, |ui| {
+        let max_h = (ctx.content_rect().height() - 200.0).max(300.0);
+        dialog_window(ctx, &format!("Rolling Pool Upgrade: {}", v.name)).id(egui::Id::unique("pool-upgrade-dialog")).show(ctx, |ui| {
             ui.set_width(600.0);
             ui.spacing_mut().item_spacing.y = 8.0;
             if v.pools.len() > 1 && v.run.is_none() {

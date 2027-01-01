@@ -72,7 +72,7 @@ impl UploadDialog {
     pub fn ui(&mut self, ctx: &egui::Context, pal: &Pal) -> UploadAction {
         let mut action = UploadAction::None;
         let title = format!("Upload to {}", self.lib);
-        dialog_window(ctx, &title).id(egui::Id::new("upload-dialog")).show(ctx, |ui| {
+        dialog_window(ctx, &title).id(egui::Id::unique("upload-dialog")).show(ctx, |ui| {
             ui.set_width(460.0);
             ui.spacing_mut().item_spacing.y = 8.0;
             if self.web {

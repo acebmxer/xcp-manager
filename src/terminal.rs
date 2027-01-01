@@ -39,7 +39,7 @@ static LAST_USER: Mutex<String> = Mutex::new(String::new());
 /// The id of the terminal's screen: while it has keyboard focus, keys go to the session and the
 /// window's own shortcuts are off (as the console's).
 pub fn screen_id() -> egui::Id {
-    egui::Id::new("vm-terminal-screen")
+    egui::Id::unique("vm-terminal-screen")
 }
 
 pub fn has_focus(ctx: &egui::Context) -> bool {
@@ -696,7 +696,7 @@ impl TerminalView {
     /// between the cells of a coloured background.
     fn cell(&self, ui: &Ui) -> (f32, f32) {
         let font = FontId::monospace(self.size);
-        let (w, h) = ui.fonts(|f| (f.glyph_width(&font, 'M'), f.row_height(&font)));
+        let (w, h) = ui.fonts_mut(|f| (f.glyph_width(&font, 'M'), f.row_height(&font)));
         (snap(ui.ctx(), w), snap(ui.ctx(), h))
     }
 
@@ -1370,7 +1370,7 @@ impl TerminalView {
                     let next_empty = !cell.is_wide() && screen.cell(r, c + 1).map_or(false, |n| !n.has_contents() || n.contents() == " ");
                     let room = if cell.is_wide() || next_empty { 2.0 } else { 1.0 };
                     let size = match cell.contents().chars().next() {
-                        Some(ch) if !ch.is_ascii() && cell.contents().chars().count() == 1 => fitted_size(ch, ui.fonts(|f| f.glyph_width(&font, ch)), cw * room, self.size),
+                        Some(ch) if !ch.is_ascii() && cell.contents().chars().count() == 1 => fitted_size(ch, ui.fonts_mut(|f| f.glyph_width(&font, ch)), cw * room, self.size),
                         _ => self.size,
                     };
                     texts.push((pos, rect, cell.contents(), fg, size, cell.underline()));

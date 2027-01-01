@@ -294,7 +294,7 @@ impl App {
                 // its tick box
                 let on = ticks.contains(&(l.sid, l.vm.clone()));
                 let b = Rect::from_center_size(pos2(r.min.x + 9.0, r.center().y), vec2(16.0, 16.0));
-                let resp = ui.interact(b.expand(4.0), ui.id().with(("tick", l.sid, &l.vm)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                let resp = ui.interact(b.expand(4.0), ui.scope_id().with(("tick", l.sid, &l.vm)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
                 if on {
                     p.rect_filled(b, CornerRadius::from(4.0), pal.accent);
                     paint_glyph(&p, b.shrink(1.0), "check", pal.on_accent);
@@ -313,7 +313,7 @@ impl App {
                 if x.scheduled {
                     let c = Rect::from_center_size(pos2(x0 + 8.0, r.center().y), vec2(16.0, 16.0));
                     paint_glyph(&p, c, "clock", pal.ink_soft);
-                    ui.interact(c, ui.id().with(("auto", l.sid, &l.vm)), Sense::hover()).on_hover_text("Taken by its snapshot schedule");
+                    ui.interact(c, ui.scope_id().with(("auto", l.sid, &l.vm)), Sense::hover()).on_hover_text("Taken by its snapshot schedule");
                     x0 += 22.0;
                 }
                 let text = latest_text(l).unwrap_or_default();
@@ -346,7 +346,7 @@ impl App {
                 if old {
                     let w = Rect::from_center_size(pos2(end + 12.0, r.center().y), vec2(16.0, 16.0));
                     paint_glyph(&p, w, "warning", pal.orange);
-                    ui.interact(Rect::from_min_max(r.min, pos2(w.max.x, r.max.y)), ui.id().with(("old", l.sid, &l.vm)), Sense::hover())
+                    ui.interact(Rect::from_min_max(r.min, pos2(w.max.x, r.max.y)), ui.scope_id().with(("old", l.sid, &l.vm)), Sense::hover())
                         .on_hover_text(format!("Older than {} days: an old snapshot slows its VM's disks a little and holds on to everything changed since. Delete it once it's no longer needed.", OLD_DAYS));
                 }
             }

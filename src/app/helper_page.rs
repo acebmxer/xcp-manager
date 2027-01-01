@@ -948,7 +948,7 @@ fn line_switch(ui: &mut Ui, pal: &Pal, on: &mut bool, title: &str, sub: &str, fi
                 ui.label(egui::RichText::new(title).size(14.0).color(pal.ink));
                 if let Some(f) = figure {
                     let mut text = f.to_string();
-                    if ui.add_enabled(*on, egui::TextEdit::singleline(&mut text).desired_width(36.0).horizontal_align(egui::Align::Center)).changed() {
+                    if ui.add_enabled(*on, egui::TextEdit::singleline(&mut text).desired_width(36.0).align(egui::Align2::CENTER_CENTER)).changed() {
                         if let Ok(n) = text.trim().parse::<i64>() {
                             *f = n.clamp(1, 100);
                         }
@@ -1007,7 +1007,7 @@ fn order_ui(ui: &mut Ui, pal: &Pal, x: &mut Settings, d: &PoolData) {
                 if i + 1 < n {
                     ui.label(egui::RichText::new("s before the next").size(12.5).color(pal.ink_soft));
                     let mut text = wait.to_string();
-                    if ui.add(egui::TextEdit::singleline(&mut text).desired_width(38.0).horizontal_align(egui::Align::Center)).on_hover_text("Seconds to wait after this one starts").changed() {
+                    if ui.add(egui::TextEdit::singleline(&mut text).desired_width(38.0).align(egui::Align2::CENTER_CENTER)).on_hover_text("Seconds to wait after this one starts").changed() {
                         if let Ok(w) = text.trim().parse::<i64>() {
                             *wait = w.clamp(0, 3600);
                         }

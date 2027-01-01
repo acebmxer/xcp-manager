@@ -32,7 +32,7 @@ use std::time::{Duration, Instant, SystemTime};
 /// The id of the screen widget: while it has keyboard focus, keys go to the VM and the window's own
 /// shortcuts are off.
 pub fn screen_id() -> egui::Id {
-    egui::Id::new("vm-console-screen")
+    egui::Id::unique("vm-console-screen")
 }
 
 /// The screen shown in a dialog (Reconnect's, of a server being freed), beside the Console tab's.
@@ -2313,7 +2313,7 @@ impl ConsoleView {
         };
         if let Some(img) = img {
             self.uploads += 1;
-            self.tex_size = img.size;
+            self.tex_size = img.resolution();
             match &mut self.texture {
                 Some(t) => t.set(img, egui::TextureOptions::LINEAR),
                 None => self.texture = Some(ctx.load_texture("vm-console", img, egui::TextureOptions::LINEAR).into()),
@@ -3247,7 +3247,7 @@ mod tests {
 
     #[test]
     fn wheel_in_steps() {
-        let ev = |unit, y| Event::MouseWheel { unit, delta: vec2(0.0, y), modifiers: Modifiers::NONE };
+        let ev = |unit, y| Event::MouseWheel { unit, delta: vec2(0.0, y), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown, modifiers: Modifiers::NONE };
         assert_eq!(wheel_steps(&ev(egui::MouseWheelUnit::Line, -1.0)), -1.0);
         assert_eq!(wheel_steps(&ev(egui::MouseWheelUnit::Point, 20.0)), 0.5);
         assert_eq!(wheel_steps(&Event::Copy), 0.0);

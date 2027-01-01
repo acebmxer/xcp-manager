@@ -1042,6 +1042,8 @@ pub struct App {
     pending_update: Option<update::Release>,
     pal: Pal,
     applied_dark: Option<bool>,
+    /// The theme choice the window's title bar was told (see `apply_theme`).
+    title_theme: Option<ThemeMode>,
     tab: Tab,
     /// The tab shown before the console was opened (the Console button opens it, and closes it
     /// back to that).
@@ -1190,6 +1192,8 @@ pub struct App {
     frames: u64,
     shot_ready: bool,
     shot_requested: bool,
+    /// The window's picture for --screenshot, when egui has it.
+    shot_image: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<egui::ColorImage>>>>,
     shot_dialog: bool,
     started: Instant,
     /// Close anyway was chosen: the window goes without asking again.
@@ -1208,7 +1212,7 @@ impl App {
         // a real input method). With the input method left off,
         // winit joins dead keys and Compose sequences itself, and "í" arrives as ordinary text.
         if cfg!(target_os = "linux") {
-            cc.egui_ctx.on_end_pass("no-input-method", std::sync::Arc::new(|ctx: &egui::Context| ctx.output_mut(|o| o.ime = None)));
+            cc.egui_ctx.on_end_pass("no-input-method", std::sync::Arc::new(|ui: &mut egui::Ui| ui.ctx().output_mut(|o| o.ime = None)));
         }
         let shot = start.shot_path.is_some();
         if !shot {
@@ -1276,6 +1280,7 @@ impl App {
             pending_update: None,
             pal: theme::LIGHT,
             applied_dark: None,
+            title_theme: None,
             tab: Tab::Home,
             before_console: Tab::Overview,
             terminals: std::collections::HashMap::new(),
@@ -1352,6 +1357,7 @@ impl App {
             frames: 0,
             shot_ready: false,
             shot_requested: false,
+            shot_image: Default::default(),
             shot_dialog: false,
             started: Instant::now(),
         };
@@ -1424,6 +1430,16 @@ impl App {
     }
 
     fn apply_theme(&mut self, ctx: &egui::Context) {
+        // the title bar is the system's: told the choice made here, or to follow the system's
+        // when that's the choice (egui doesn't pass a chosen theme on to it)
+        if self.title_theme != Some(self.theme_mode) {
+            self.title_theme = Some(self.theme_mode);
+            ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(match self.theme_mode {
+                ThemeMode::System => egui::SystemTheme::SystemDefault,
+                ThemeMode::Light => egui::SystemTheme::Light,
+                ThemeMode::Dark => egui::SystemTheme::Dark,
+            }));
+        }
         let dark = self.wants_dark(ctx);
         if self.applied_dark == Some(dark) {
             return;
@@ -6308,7 +6324,6 @@ impl App {
     /// server doesn't answer; then the last few that ended, and a way to the whole log. `open`:
     /// it opens by itself, as a click on it would (something the user started is under way, logged
     /// from that line on), and shuts by itself once that's ended (see `AutoShut`).
-    #[allow(deprecated)]
     fn activities_button(&self, ui: &mut Ui, open: Option<usize>, out: &mut Vec<Intent>) {
         let pal = self.pal;
         let running: Vec<usize> = (0..self.log.len()).filter(|&i| self.log[i].status == "In progress" && self.log[i].activity).collect();
@@ -6449,26 +6464,24 @@ impl App {
         let body = |ui: &mut Ui, out: &mut Vec<Intent>| {
             egui::Frame::new().inner_margin(egui::Margin::from(egui::vec2(6.0, 4.0))).show(ui, |ui| inner(ui, out));
         };
-        let bar = ui.id(); // (where egui keeps which of this row's menus is open)
         // where it's shown, when it is (egui's menu gives back its contents' answer only as it
         // shuts): for the mouse on it
         let mut shown: Option<Rect> = None;
-        let m = egui::menu::menu_custom_button(ui, egui::Button::new("").frame(false).min_size(vec2(32.0, 30.0)), |ui| {
+        let (m_resp, _) = egui::containers::menu::MenuButton::from_button(egui::Button::new("").frame(false).min_size(vec2(32.0, 30.0))).ui(ui, |ui| {
             body(ui, out);
             shown = Some(ui.min_rect());
         });
-        let r = m.response.rect;
+        let popup_id = egui::Popup::default_response_id(&m_resp);
+        let r = m_resp.rect;
         let ctx = ui.ctx().clone();
-        let auto = egui::Id::new("activities-auto-shut");
+        let auto = egui::Id::unique("activities-auto-shut");
         match (shown, ctx.data(|d| d.get_temp::<AutoShut>(auto))) {
             // shut (a click elsewhere, Esc, its button): nothing left to shut by itself
             (None, Some(_)) => ctx.data_mut(|d| d.remove::<AutoShut>(auto)),
             // a dialog came meanwhile (Reconnect's, back by itself for a server to free): it
             // would only hide that
             (Some(_), Some(_)) if !matches!(self.dialog, Dialog::None) => {
-                let mut state = egui::menu::BarState::load(&ctx, bar);
-                **state = None;
-                state.store(&ctx, bar);
+                egui::Popup::close_id(&ctx, popup_id);
                 ctx.data_mut(|d| d.remove::<AutoShut>(auto));
                 ctx.request_repaint();
             }
@@ -6486,9 +6499,7 @@ impl App {
                     let over = ctx.pointer_hover_pos().is_some_and(|p| shown.expand(10.0).contains(p));
                     let ended = if over { now } else { a.ended.unwrap_or(now) };
                     if now.duration_since(ended) >= AUTO_SHUT {
-                        let mut state = egui::menu::BarState::load(&ctx, bar);
-                        **state = None;
-                        state.store(&ctx, bar);
+                        egui::Popup::close_id(&ctx, popup_id);
                         ctx.data_mut(|d| d.remove::<AutoShut>(auto));
                         ctx.request_repaint();
                     } else {
@@ -6503,20 +6514,16 @@ impl App {
         if let Some(from) = open.filter(|_| shown.is_none()) {
             // opened where a click opens it (as egui's menu does: its frame's edge under the
             // button's), shown from the next frame on; a click elsewhere or Esc closes it as usual
-            let style = ctx.style();
-            let at = pos2(r.left() - egui::Frame::menu(&style).total_margin().left, r.bottom() + style.spacing.menu_spacing);
-            let mut state = egui::menu::BarState::load(&ctx, bar);
-            **state = Some(egui::menu::MenuRoot::new(at, m.response.id));
-            state.store(&ctx, bar);
+            egui::Popup::open_id(&ctx, popup_id);
             ctx.data_mut(|d| d.insert_temp(auto, AutoShut { from, ended: None }));
             ctx.request_repaint();
         }
-        if m.response.hovered() || shown.is_some() {
+        if m_resp.hovered() || shown.is_some() {
             ui.painter().set(slot, egui::epaint::RectShape::filled(r, CornerRadius::from(6.0), pal.hover));
         }
         if self.shot_path.is_some() && matches!(self.shot_show.as_str(), "activities" | "activities-moving" | "exporting" | "importing" | "snapshots-exporting" | "snapshots-deleted") {
             // the check's screenshot shows it open
-            egui::Area::new(egui::Id::new("activities-shot")).order(egui::Order::Foreground).fixed_pos(r.left_bottom() + vec2(0.0, 4.0)).show(ui.ctx(), |ui| {
+            egui::Area::new(egui::Id::unique("activities-shot")).order(egui::Order::Foreground).fixed_pos(r.left_bottom() + vec2(0.0, 4.0)).show(ui.ctx(), |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| body(ui, &mut vec![]));
             });
         }
@@ -6535,7 +6542,7 @@ impl App {
             1 => "Activities: 1 under way".to_string(),
             n => format!("Activities: {} under way", n),
         };
-        m.response.on_hover_text(tip);
+        m_resp.on_hover_text(tip);
     }
 
     /// The unfolded sidebar: search box, the Infrastructure / Objects switch, and the resource tree.
@@ -6555,7 +6562,7 @@ impl App {
                         ui.horizontal(|ui| {
                             let (r, _) = ui.allocate_exact_size(vec2(16.0, 18.0), Sense::hover());
                             paint_search(ui.painter(), r, pal.ink_soft);
-                            let resp = ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search...").frame(false).desired_width(f32::INFINITY));
+                            let resp = ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search...").frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 2))).desired_width(f32::INFINITY));
                             if self.focus_search {
                                 resp.request_focus();
                                 self.focus_search = false;
@@ -6574,7 +6581,7 @@ impl App {
                 let half = r.width() / 2.0;
                 for (i, (label, objects)) in [("Infrastructure", false), ("Objects", true)].into_iter().enumerate() {
                     let hr = Rect::from_min_size(pos2(r.min.x + i as f32 * half, r.min.y), vec2(half, r.height())).shrink(2.5);
-                    let resp = ui.interact(hr, ui.id().with(("view", label)), Sense::click());
+                    let resp = ui.interact(hr, ui.scope_id().with(("view", label)), Sense::click());
                     let on = self.objects_view == objects;
                     if on {
                         ui.painter().rect(hr, CornerRadius::from(5.0), pal.surface, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
@@ -6703,7 +6710,7 @@ impl App {
         if draggable && resp.dragged() {
             // what's held, by the pointer
             if let Some(at) = ui.ctx().pointer_hover_pos() {
-                let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("drag-vm")));
+                let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("drag-vm")));
                 let g = painter.layout_no_wrap(format!("Move '{}' to a server…", node.text), FontId::proportional(12.5), pal.on_accent);
                 let r = Rect::from_min_size(at + vec2(14.0, 10.0), g.size() + vec2(16.0, 8.0));
                 painter.rect_filled(r, CornerRadius::from(6.0), pal.accent);
@@ -7142,7 +7149,7 @@ impl App {
             });
             if let Some(entries) = shot {
                 // the check's screenshot shows it open
-                egui::Area::new(egui::Id::new("pool-actions-shot")).order(egui::Order::Foreground).fixed_pos(pos2(r.max.x - 236.0, r.max.y + 4.0)).show(ui.ctx(), |ui| {
+                egui::Area::new(egui::Id::unique("pool-actions-shot")).order(egui::Order::Foreground).fixed_pos(pos2(r.max.x - 236.0, r.max.y + 4.0)).show(ui.ctx(), |ui| {
                     egui::Frame::menu(ui.style()).show(ui, |ui| {
                         ui.set_max_width(236.0);
                         tools::tool_entries(ui, &pal, entries, &mut vec![]);
@@ -7300,7 +7307,7 @@ impl App {
             let r = actions_menu_tip(ui, &pal, tip, |ui| menu(ui, out, console.as_deref_mut(), tools.take()));
             if shot {
                 // the check's screenshot shows it open
-                egui::Area::new(egui::Id::new("actions-shot")).order(egui::Order::Foreground).fixed_pos(pos2(r.max.x - 256.0, r.max.y + 4.0)).show(ui.ctx(), |ui| {
+                egui::Area::new(egui::Id::unique("actions-shot")).order(egui::Order::Foreground).fixed_pos(pos2(r.max.x - 256.0, r.max.y + 4.0)).show(ui.ctx(), |ui| {
                     egui::Frame::menu(ui.style()).show(ui, |ui| {
                         ui.set_max_width(256.0);
                         menu(ui, &mut vec![], console.as_deref_mut(), shot_tools);
@@ -7479,7 +7486,7 @@ impl App {
                     child.add(crate::shown::Spinner::new().size(13.0));
                 } else {
                     let hit = Rect::from_min_max(pos2(x, r.min.y + 6.0), pos2(pen.max.x, r.max.y - 6.0));
-                    let resp = ui.interact(hit, ui.id().with("rename"), if free { Sense::click() } else { Sense::hover() });
+                    let resp = ui.interact(hit, ui.scope_id().with("rename"), if free { Sense::click() } else { Sense::hover() });
                     let hot = free && resp.hovered();
                     if hot {
                         p.rect_filled(pen, CornerRadius::from(5.0), pal.hover);
@@ -7587,7 +7594,7 @@ impl App {
         for t in tabs {
             let tw = ui.painter().layout_no_wrap(t.label().into(), font.clone(), pal.ink).size().x;
             let r = Rect::from_min_size(pos2(x, row.min.y), vec2(tw + pad, row.height()));
-            let resp = ui.interact(r, ui.id().with(t.label()), Sense::click());
+            let resp = ui.interact(r, ui.scope_id().with(t.label()), Sense::click());
             let on = *t == current;
             let col = if on || resp.hovered() { pal.ink } else { pal.ink_soft };
             ui.painter().text(pos2(r.center().x, r.center().y - 1.0), Align2::CENTER_CENTER, t.label(), font.clone(), col);
@@ -7673,7 +7680,7 @@ impl App {
             let mut divider = false;
             for (s, h) in &hosts {
                 let r = Rect::from_min_size(pos2(list.min.x, y), vec2(list.width(), row_h));
-                let resp = ui.interact(r, ui.id().with(("home-host", s.id, h.rref.as_str())), Sense::click());
+                let resp = ui.interact(r, ui.scope_id().with(("home-host", s.id, h.rref.as_str())), Sense::click());
                 let p = ui.painter();
                 if divider {
                     p.line_segment([pos2(r.min.x + 14.0, r.min.y), pos2(r.max.x - 14.0, r.min.y)], Stroke::new(1.0_f32, pal.border));
@@ -8125,7 +8132,7 @@ impl App {
                 let p = ui.painter().clone();
                 p.rect(r, CornerRadius::from(8.0), pal.surface, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
                 let head = Rect::from_min_size(r.min, vec2(r.width(), HEAD));
-                let hresp = ui.interact(head, ui.id().with(("sec", name.as_str())), Sense::click());
+                let hresp = ui.interact(head, ui.scope_id().with(("sec", name.as_str())), Sense::click());
                 if hresp.hovered() {
                     let round = if open { CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 } } else { CornerRadius::from(8.0) };
                     p.rect_filled(head.shrink(1.0), round, pal.hover);
@@ -8158,7 +8165,7 @@ impl App {
                     let kg = p.layout_job(details::marked(k, q, key_font.clone(), pal.ink_soft, mark, label_w - 10.0));
                     let kr = Rect::from_min_size(pos2(r.min.x + 16.0, rr.center().y - kg.size().y / 2.0), kg.size());
                     if kg.elided {
-                        ui.interact(kr, ui.id().with(("key", name.as_str(), k.as_str())), Sense::hover()).on_hover_text(k.as_str());
+                        ui.interact(kr, ui.scope_id().with(("key", name.as_str(), k.as_str())), Sense::hover()).on_hover_text(k.as_str());
                     }
                     p.galley(kr.min, kg, pal.ink_soft);
                     let vx = r.min.x + 16.0 + label_w;
@@ -8166,7 +8173,7 @@ impl App {
                     let vr = Rect::from_min_size(pos2(vx, rr.center().y - g.size().y / 2.0), g.size());
                     p.galley(vr.min, g, pal.ink);
                     if !v.is_empty() {
-                        let vresp = ui.interact(vr, ui.id().with(("val", name.as_str(), k.as_str())), Sense::click()).on_hover_text(format!("{}\nClick to copy", v));
+                        let vresp = ui.interact(vr, ui.scope_id().with(("val", name.as_str(), k.as_str())), Sense::click()).on_hover_text(format!("{}\nClick to copy", v));
                         if vresp.hovered() {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
@@ -8243,7 +8250,7 @@ impl App {
                 }
             }
             // widths the user set by dragging a header's edge (for this table, this session)
-            let set_id = egui::Id::new(("column-widths", id));
+            let set_id = egui::Id::unique(("column-widths", id));
             let mut set: Vec<Option<f32>> = ui.data(|d| d.get_temp(set_id)).unwrap_or_default();
             set.resize(widths.len(), None);
             for (w, s) in widths.iter_mut().zip(&set) {
@@ -8268,12 +8275,12 @@ impl App {
             }).collect();
             let p = ui.painter().clone();
             // a click on a heading sorts by its column: up, then down, then as it came
-            let sort_id = egui::Id::new(("table-sort", id));
+            let sort_id = egui::Id::unique(("table-sort", id));
             let mut sort: Option<(usize, bool)> = ui.data(|d| d.get_temp(sort_id)).flatten();
             for (i, h) in headers.iter().enumerate() {
                 let sortable = !h.is_empty() && rows.iter().any(|r| r.get(i).and_then(Cell::key).is_some());
                 let cell = Rect::from_min_size(pos2(xs[i] + 4.0, area.min.y), vec2((widths[i] - 8.0).max(1.0), head_h));
-                let resp = if sortable { Some(ui.interact(cell, ui.id().with((id, "head", i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand)) } else { None };
+                let resp = if sortable { Some(ui.interact(cell, ui.scope_id().with((id, "head", i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand)) } else { None };
                 let hot = resp.as_ref().map_or(false, |r| r.hovered());
                 let t = p.text(pos2(xs[i] + pad, area.min.y + head_h / 2.0), Align2::LEFT_CENTER, *h, head_font.clone(), if hot { pal.ink } else { pal.ink_soft });
                 if let Some((_, up)) = sort.filter(|s| s.0 == i) {
@@ -8309,14 +8316,14 @@ impl App {
             for i in 0..widths.len().saturating_sub(1) {
                 let x = xs[i] + widths[i];
                 let grip = Rect::from_min_max(pos2(x - 4.0, area.min.y + 4.0), pos2(x + 4.0, area.min.y + head_h - 4.0));
-                let resp = ui.interact(grip, ui.id().with((id, "grip", i)), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::ResizeColumn);
+                let resp = ui.interact(grip, ui.scope_id().with((id, "grip", i)), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::ResizeColumn);
                 if resp.hovered() || resp.dragged() {
                     p.line_segment([pos2(x, grip.min.y), pos2(x, grip.max.y)], Stroke::new(2.0_f32, pal.accent));
                 } else {
                     p.line_segment([pos2(x, grip.min.y + 4.0), pos2(x, grip.max.y - 4.0)], Stroke::new(1.0_f32, pal.border));
                 }
                 // the width from where the drag began (the same however often a frame is laid out)
-                let from_id = ui.id().with((id, "grip-from", i));
+                let from_id = ui.scope_id().with((id, "grip-from", i));
                 if resp.drag_started() {
                     if let Some(at) = resp.interact_pointer_pos() {
                         ui.data_mut(|d| d.insert_temp(from_id, (widths[i], at.x)));
@@ -8335,25 +8342,25 @@ impl App {
             }
             p.line_segment([pos2(area.min.x, area.min.y + head_h - 0.5), pos2(area.max.x, area.min.y + head_h - 0.5)], Stroke::new(1.0_f32, pal.border));
             // a tick box over a column of them (see `table_head_tick`): ticks every row, or none
-            let head_tick: Option<Ticked> = ui.data(|d| d.get_temp(egui::Id::new(("table-head-tick", id)))).flatten();
+            let head_tick: Option<Ticked> = ui.data(|d| d.get_temp(egui::Id::unique(("table-head-tick", id)))).flatten();
             if let (Some(state), Some(&x0), Some(true)) = (head_tick, xs.first(), headers.first().map(|h| h.is_empty())) {
                 let b = Rect::from_center_size(pos2(x0 + pad + 9.0, area.min.y + head_h / 2.0), vec2(16.0, 16.0));
                 let tip = if state == Ticked::All { "Untick them all" } else { "Tick them all" };
-                let resp = ui.interact(b.expand(4.0), ui.id().with((id, "head-tick")), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
+                let resp = ui.interact(b.expand(4.0), ui.scope_id().with((id, "head-tick")), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
                 paint_tick_box(&p, b, state, resp.hovered(), &pal);
                 if resp.clicked() {
-                    ui.data_mut(|d| d.insert_temp(egui::Id::new(("table-head-ticked", id)), true));
+                    ui.data_mut(|d| d.insert_temp(egui::Id::unique(("table-head-ticked", id)), true));
                 }
             }
             if rows.is_empty() {
                 p.text(pos2(area.min.x + pad, area.min.y + head_h + row_h / 2.0), Align2::LEFT_CENTER, "Nothing to show", font.clone(), pal.ink_soft);
             }
-            let picked: Vec<usize> = ui.data(|d| d.get_temp(egui::Id::new(("table-picked", id)))).unwrap_or_default();
+            let picked: Vec<usize> = ui.data(|d| d.get_temp(egui::Id::unique(("table-picked", id)))).unwrap_or_default();
             // (each row is known by where it is in `rows`, wherever it's shown)
             for (di, &ri) in order.iter().enumerate() {
                 let r = &rows[ri];
                 let rr = Rect::from_min_size(pos2(area.min.x, area.min.y + head_h + di as f32 * row_h), vec2(total_w, row_h));
-                let resp = ui.interact(rr, ui.id().with((id, ri)), if clickable { Sense::click() } else { Sense::hover() });
+                let resp = ui.interact(rr, ui.scope_id().with((id, ri)), if clickable { Sense::click() } else { Sense::hover() });
                 // (the pointer may be on a button in the row, which then counts as hovered instead)
                 let hot = resp.hovered() || ui.rect_contains_pointer(rr);
                 if picked.contains(&ri) {
@@ -8511,7 +8518,7 @@ impl App {
             let gone = deleting.contains(&f.vdi);
             if Some(col) == lib_col {
                 // the library, a link to its page
-                let resp = ui.interact(r, ui.id().with(("lib", row)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Open this library");
+                let resp = ui.interact(r, ui.scope_id().with(("lib", row)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Open this library");
                 let text = lib.clone().unwrap_or_default();
                 let mut job = egui::text::LayoutJob::simple_singleline(text, font.clone(), if resp.hovered() { pal.accent } else { pal.ink });
                 job.wrap = egui::text::TextWrapping { max_width: r.width().max(10.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
@@ -8529,7 +8536,7 @@ impl App {
                 }
                 // a new VM that installs from this ISO
                 let nb = Rect::from_center_size(pos2(r.max.x - 43.0, r.center().y), vec2(26.0, 26.0));
-                let nresp = ui.interact(nb, ui.id().with(("newvm", &f.vdi)), Sense::click()).on_hover_text("Create a VM that installs from this ISO");
+                let nresp = ui.interact(nb, ui.scope_id().with(("newvm", &f.vdi)), Sense::click()).on_hover_text("Create a VM that installs from this ISO");
                 if nresp.hovered() {
                     ui.painter().rect_filled(nb, CornerRadius::from(5.0), pal.border);
                 }
@@ -8540,7 +8547,7 @@ impl App {
                 let held = f.held_by();
                 let can = f.can_delete && held.is_empty();
                 let b = Rect::from_center_size(pos2(r.max.x - 13.0, r.center().y), vec2(26.0, 26.0));
-                let resp = ui.interact(b, ui.id().with(("delete", &f.vdi)), if can { Sense::click() } else { Sense::hover() });
+                let resp = ui.interact(b, ui.scope_id().with(("delete", &f.vdi)), if can { Sense::click() } else { Sense::hover() });
                 let tip = if !held.is_empty() {
                     format!("In the DVD drive of {}, which is running: eject it there before deleting it", held.join(", "))
                 } else if !f.can_delete {
@@ -8608,7 +8615,7 @@ impl App {
                 return;
             }
             let b = Rect::from_center_size(pos2(end + 19.0, r.center().y), vec2(26.0, 26.0));
-            let resp = ui.interact(b, ui.id().with(("describe", &f.vdi)), Sense::click()).on_hover_text("Edit the description");
+            let resp = ui.interact(b, ui.scope_id().with(("describe", &f.vdi)), Sense::click()).on_hover_text("Edit the description");
             if resp.hovered() {
                 ui.painter().rect_filled(b, CornerRadius::from(5.0), pal.border);
             }
@@ -8778,7 +8785,7 @@ impl App {
             }
             let tip = if ready.is_empty() { "No library can take a file now" } else { "Add an .iso file from this computer or from a link on the web" };
             let up = flat_button(&mut child, "upload", "Upload", None, !ready.is_empty(), compact, &pal).on_hover_text(tip).on_disabled_hover_text(tip);
-            let menu = child.id().with("upload-to");
+            let menu = child.scope_id().with("upload-to");
             if up.clicked() {
                 match ready.as_slice() {
                     [(sid, _, x)] => out.push(Intent::Upload(*sid, x.rref.clone())),
@@ -8936,12 +8943,12 @@ impl App {
                 let hit = Rect::from_min_size(pos2(r.min.x, r.center().y - g.size().y / 2.0), g.size());
                 ui.painter().galley(hit.min, g, pal.ink);
                 if !t.full.is_empty() {
-                    ui.interact(hit, ui.id().with(("place", row)), Sense::hover()).on_hover_text(&t.full);
+                    ui.interact(hit, ui.scope_id().with(("place", row)), Sense::hover()).on_hover_text(&t.full);
                 }
             } else if col == end && t.default {
                 let tip = "The pool's default storage: new VMs' disks, suspended VMs' memory and crash dumps go here";
                 let w = host_overview::pill(ui.painter(), &pal, pos2(r.min.x, r.center().y), "Default", pal.green);
-                ui.interact(Rect::from_min_size(pos2(r.min.x, r.center().y - 9.0), vec2(w, 18.0)), ui.id().with(("default", row)), Sense::hover()).on_hover_text(tip);
+                ui.interact(Rect::from_min_size(pos2(r.min.x, r.center().y - 9.0), vec2(w, 18.0)), ui.scope_id().with(("default", row)), Sense::hover()).on_hover_text(tip);
             } else if col == end && t.trouble.is_none() && t.x.size > 0 {
                 // Make Default: faint till the row's under the mouse
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r.expand2(vec2(8.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
@@ -9289,7 +9296,7 @@ impl App {
                     return;
                 }
                 let b = Rect::from_center_size(pos2(r.min.x + 9.0, r.center().y), vec2(16.0, 16.0));
-                let resp = ui.interact(b.expand(4.0), ui.id().with(("pick", &x.rref)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                let resp = ui.interact(b.expand(4.0), ui.scope_id().with(("pick", &x.rref)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
                 paint_tick_box(&p, b, if on.contains(&x.rref) { Ticked::All } else { Ticked::None }, resp.hovered() || hot, &pal);
                 if resp.clicked() {
                     tick = Some(x.rref.clone());
@@ -9302,7 +9309,7 @@ impl App {
                 let icon = Rect::from_min_size(pos2(r.min.x, r.center().y - 8.0), vec2(16.0, 16.0));
                 if x.scheduled {
                     paint_glyph(&p, icon, "clock", pal.accent);
-                    ui.interact(icon, ui.id().with(("auto", &x.rref)), Sense::hover()).on_hover_text("Taken by its snapshot schedule, which deletes it once it has more than it keeps");
+                    ui.interact(icon, ui.scope_id().with(("auto", &x.rref)), Sense::hover()).on_hover_text("Taken by its snapshot schedule, which deletes it once it has more than it keeps");
                 } else {
                     paint_icon(&p, icon, IconKind::Snapshot, &pal, pal.window);
                 }
@@ -9313,13 +9320,13 @@ impl App {
                 let end = r.min.x + 24.0 + g.size().x;
                 p.galley(pos2(r.min.x + 24.0, r.center().y - g.size().y / 2.0), g, colour);
                 if !with_description && !x.description.is_empty() {
-                    ui.interact(Rect::from_min_max(r.min, pos2(end, r.max.y)), ui.id().with(("name", &x.rref)), Sense::hover()).on_hover_text(x.description.as_str());
+                    ui.interact(Rect::from_min_max(r.min, pos2(end, r.max.y)), ui.scope_id().with(("name", &x.rref)), Sense::hover()).on_hover_text(x.description.as_str());
                 }
                 if current {
                     let pill = Rect::from_min_size(pos2(end + 8.0, r.center().y - 9.0), vec2(PILL, 18.0));
                     p.rect_filled(pill, CornerRadius::from(9.0), pal.accent.gamma_multiply(if pal.dark { 0.3 } else { 0.15 }));
                     p.text(pill.center(), Align2::CENTER_CENTER, "Now", FontId::proportional(11.5), pal.accent);
-                    ui.interact(pill, ui.id().with(("now", &x.rref)), Sense::hover()).on_hover_text("The VM's current state comes from this snapshot");
+                    ui.interact(pill, ui.scope_id().with(("now", &x.rref)), Sense::hover()).on_hover_text("The VM's current state comes from this snapshot");
                 }
                 return;
             }
@@ -9335,7 +9342,7 @@ impl App {
                 if chip {
                     let m = Rect::from_center_size(pos2(end + 16.0, r.center().y), vec2(16.0, 16.0));
                     paint_glyph(&p, m, "memory", pal.ink_soft);
-                    ui.interact(m.expand(3.0), ui.id().with(("mem", &x.rref)), Sense::hover()).on_hover_text("Holds its memory too: reverting resumes the VM where it was");
+                    ui.interact(m.expand(3.0), ui.scope_id().with(("mem", &x.rref)), Sense::hover()).on_hover_text("Holds its memory too: reverting resumes the VM where it was");
                 }
                 return;
             }
@@ -9380,7 +9387,7 @@ impl App {
                 return;
             }
             let b = Rect::from_center_size(pos2(end + 19.0, r.center().y), vec2(26.0, 26.0));
-            let resp = ui.interact(b, ui.id().with(("describe", &x.rref)), Sense::click()).on_hover_text("Edit the description");
+            let resp = ui.interact(b, ui.scope_id().with(("describe", &x.rref)), Sense::click()).on_hover_text("Edit the description");
             if resp.hovered() {
                 p.rect_filled(b, CornerRadius::from(5.0), pal.border);
             }
@@ -9480,7 +9487,7 @@ impl App {
             }
             let p = ui.painter().clone();
             let xb = Rect::from_center_size(pos2(r.max.x - 43.0, r.center().y), vec2(26.0, 26.0));
-            let xresp = ui.interact(xb, ui.id().with(("texport", &t.rref)), Sense::click()).on_hover_text("Export this template to a file…");
+            let xresp = ui.interact(xb, ui.scope_id().with(("texport", &t.rref)), Sense::click()).on_hover_text("Export this template to a file…");
             if xresp.hovered() {
                 p.rect_filled(xb, CornerRadius::from(5.0), pal.border);
             }
@@ -9489,7 +9496,7 @@ impl App {
                 export = Some((*sid, t.rref.clone()));
             }
             let cb = Rect::from_center_size(pos2(r.max.x - 73.0, r.center().y), vec2(26.0, 26.0));
-            let cresp = ui.interact(cb, ui.id().with(("tcopy", &t.rref)), Sense::click()).on_hover_text("Copy this template…");
+            let cresp = ui.interact(cb, ui.scope_id().with(("tcopy", &t.rref)), Sense::click()).on_hover_text("Copy this template…");
             if cresp.hovered() {
                 p.rect_filled(cb, CornerRadius::from(5.0), pal.border);
             }
@@ -9498,7 +9505,7 @@ impl App {
                 copy = Some((*sid, t.rref.clone()));
             }
             let nb = Rect::from_center_size(pos2(r.max.x - 103.0, r.center().y), vec2(26.0, 26.0));
-            let nresp = ui.interact(nb, ui.id().with(("tnew", &t.rref)), Sense::click()).on_hover_text("Make a VM from this template…");
+            let nresp = ui.interact(nb, ui.scope_id().with(("tnew", &t.rref)), Sense::click()).on_hover_text("Make a VM from this template…");
             if nresp.hovered() {
                 p.rect_filled(nb, CornerRadius::from(5.0), pal.border);
             }
@@ -9507,7 +9514,7 @@ impl App {
                 new_vm = Some((*sid, t.rref.clone()));
             }
             let b = Rect::from_center_size(pos2(r.max.x - 13.0, r.center().y), vec2(26.0, 26.0));
-            let resp = ui.interact(b, ui.id().with(("tdel", &t.rref)), Sense::click()).on_hover_text("Delete this template…");
+            let resp = ui.interact(b, ui.scope_id().with(("tdel", &t.rref)), Sense::click()).on_hover_text("Delete this template…");
             if resp.hovered() {
                 p.rect_filled(b, CornerRadius::from(5.0), pal.red.gamma_multiply(if pal.dark { 0.25 } else { 0.12 }));
             }
@@ -9578,7 +9585,7 @@ impl App {
             let (sid, _, n, why) = &nets[row];
             // the pencil: Edit Network
             let e = Rect::from_center_size(pos2(r.max.x - 43.0, r.center().y), vec2(26.0, 26.0));
-            let resp = ui.interact(e, ui.id().with(("nedit", &n.rref)), Sense::click()).on_hover_text("Edit this network: its name, description, MTU or VLAN");
+            let resp = ui.interact(e, ui.scope_id().with(("nedit", &n.rref)), Sense::click()).on_hover_text("Edit this network: its name, description, MTU or VLAN");
             if resp.hovered() {
                 ui.painter().rect_filled(e, CornerRadius::from(5.0), pal.hover);
             }
@@ -9588,7 +9595,7 @@ impl App {
             }
             // the bin: red under the mouse; off, saying why, for a card's own network or one in use
             let b = Rect::from_center_size(pos2(r.max.x - 13.0, r.center().y), vec2(26.0, 26.0));
-            let resp = ui.interact(b, ui.id().with(("ndel", &n.rref)), if why.is_none() { Sense::click() } else { Sense::hover() });
+            let resp = ui.interact(b, ui.scope_id().with(("ndel", &n.rref)), if why.is_none() { Sense::click() } else { Sense::hover() });
             let resp = resp.on_hover_text(why.as_deref().unwrap_or("Delete this network…"));
             if why.is_none() && resp.hovered() {
                 ui.painter().rect_filled(b, CornerRadius::from(5.0), pal.red.gamma_multiply(if pal.dark { 0.25 } else { 0.12 }));
@@ -11079,7 +11086,7 @@ impl App {
                                         ui.add_space(12.0);
                                         let at_start = startup.iter().any(|(sh, su)| sh.eq_ignore_ascii_case(h) && su == u);
                                         // one line or two, in the middle of the row
-                                        let (big, small) = ui.fonts(|f| (f.row_height(&egui::TextStyle::Body.resolve(ui.style())), f.row_height(&FontId::proportional(11.5))));
+                                        let (big, small) = ui.fonts_mut(|f| (f.row_height(&egui::TextStyle::Body.resolve(ui.style())), f.row_height(&FontId::proportional(11.5))));
                                         let tall = big + if at_start { small + 1.0 } else { 0.0 };
                                         ui.vertical(|ui| {
                                             ui.spacing_mut().item_spacing.y = 1.0;
@@ -11811,15 +11818,15 @@ impl App {
             && self.field_records.values().all(|e| !e.loading)
             && self.servers.iter().all(|s| (s.busy.is_empty() || matches!(self.shot_show.as_str(), "activities-moving" | "close-asked" | "exporting")) && !s.fetching && s.next_refresh > Instant::now());
         if !self.shot_requested && ((self.shot_ready && self.frames >= 120 && settled && self.started.elapsed() >= Duration::from_secs(wait)) || timed_out) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+            let slot = self.shot_image.clone();
+            ctx.request_screenshot(move |image| {
+                if let Ok(mut s) = slot.lock() {
+                    *s = Some(image);
+                }
+            });
             self.shot_requested = true;
         }
-        let image = ctx.input(|i| {
-            i.raw.events.iter().find_map(|e| match e {
-                egui::Event::Screenshot { image, .. } => Some(image.clone()),
-                _ => None,
-            })
-        });
+        let image = self.shot_image.lock().ok().and_then(|mut s| s.take());
         if let Some(img) = image {
             if let Err(e) = crate::shot::save_png(std::path::Path::new(&path), &img) {
                 eprintln!("Screenshot failed: {}", e);
@@ -11830,7 +11837,8 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    // (before each frame, and also while the window is hidden, when there is no frame)
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         crate::gpu::let_go();
         // the GPU was lost while the computer slept: this window can't draw anymore, so a new copy
         // of the app takes over (reconnecting as at any start) and this one closes; a job that
@@ -11848,6 +11856,10 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = &ui.ctx().clone();
         self.apply_theme(ctx); // follows the system theme when set to "Same as the system"
         // a newer version found: offered when nothing else is asked
         if matches!(self.dialog, Dialog::None) {
@@ -11919,7 +11931,7 @@ impl eframe::App for App {
         let mut out = self.shortcuts(ctx, &sel);
         // files dropped on the window go to the selected ISO library (winit 0.30 delivers drops on
         // Windows, macOS and X11, not on Wayland: there, Upload's file chooser is the way)
-        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         if !dropped.is_empty() {
             out.push(Intent::Dropped(dropped));
         }
@@ -11981,9 +11993,9 @@ impl eframe::App for App {
                     out.push(Intent::Advisor);
                     if let Some(sid) = sel.sid.or(self.servers.first().map(|s| s.id)) {
                         let id = std::env::var("SVM_SHOT_CHECK").unwrap_or_else(|_| "snapshot_schedules".into());
-                        ctx.data_mut(|d| d.insert_temp(egui::Id::new(("advisor-open", sid, id.as_str())), true));
+                        ctx.data_mut(|d| d.insert_temp(egui::Id::unique(("advisor-open", sid, id.as_str())), true));
                         if std::env::var("SVM_SHOT_CONFIRM").is_ok() {
-                            ctx.data_mut(|d| d.insert_temp(egui::Id::new(("advisor-confirm", sid, id.as_str())), true));
+                            ctx.data_mut(|d| d.insert_temp(egui::Id::unique(("advisor-confirm", sid, id.as_str())), true));
                         }
                     }
                 }
@@ -11996,11 +12008,15 @@ impl eframe::App for App {
                 // Web Server's Add USB device, open
                 // Database's Add disk open on demo-host-01's whole disks; finding them on its console;
                 // giving one
-                "whole-disk-add" => ctx.data_mut(|d| d.insert_temp(egui::Id::new(overview::SHOT_WHOLE_ADD), true)),
+                "whole-disk-add" => ctx.data_mut(|d| {
+                    d.insert_temp(egui::Id::unique(overview::SHOT_WHOLE_ADD), true);
+                }),
                 "whole-disk-look" | "whole-disk-ask" => out.extend(sel.sid.map(|sid| Intent::AskWholeDisk(sid, "vm-web".into(), "host-a".into(), None))),
                 "whole-disk-give" => out.extend(sel.sid.map(|sid| Intent::AskWholeDisk(sid, "vm-web".into(), "host-a".into(), Some("sr-whole-host-a-1".into())))),
                 "whole-disk-delete" => out.extend(sel.sid.map(|sid| Intent::AskDeleteVm(sid, "vm-db".into()))),
-                "vm-usb-add" => ctx.data_mut(|d| d.insert_temp(egui::Id::new(overview::SHOT_USB_ADD), true)),
+                "vm-usb-add" => ctx.data_mut(|d| {
+                    d.insert_temp(egui::Id::unique(overview::SHOT_USB_ADD), true);
+                }),
                 // a VM's Snapshots tab whose schedule's last run failed; one on no schedule
                 "snapshots-failed" => out.extend(sel.sid.map(|sid| Intent::OpenVmSnapshots(sid, "vm-db".into()))),
                 "snapshots-unscheduled" => out.extend(sel.sid.map(|sid| Intent::OpenVmSnapshots(sid, "vm-desk".into()))),
@@ -12391,7 +12407,7 @@ impl eframe::App for App {
                 "networks-sorted" => {
                     // sorted by MTU, the largest first (as two clicks on its heading do)
                     out.push(Intent::Networks);
-                    ctx.data_mut(|d| d.insert_temp(egui::Id::new(("table-sort", "all-nets")), Some((3usize, false))));
+                    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(("table-sort", "all-nets")), Some((3usize, false))));
                 }
                 "new-template" => out.push(Intent::NewTemplate),
                 "new-network" | "new-network-error" => {
@@ -12550,24 +12566,26 @@ impl eframe::App for App {
         }
 
         let tools_frame = egui::Frame::new().fill(pal.toolbar).inner_margin(egui::Margin::from(egui::vec2(5.0, 3.0))).stroke(Stroke::new(1.0_f32, pal.border));
-        egui::TopBottomPanel::top("tools").frame(tools_frame).show(ctx, |ui| self.toolbar(ui, &sel, open_activities, &mut out));
+        egui::Panel::top("tools").frame(tools_frame).show(ui, |ui| self.toolbar(ui, &sel, open_activities, &mut out));
 
         // The sidebar folds to a narrow strip of icons, with a short animation.
-        let rail = egui::SidePanel::left("rail").resizable(false).exact_width(RAIL_WIDTH).frame(egui::Frame::new().fill(pal.rail));
-        let full = egui::SidePanel::left("tree").resizable(true).default_width(290.0).width_range(200.0..=560.0).frame(egui::Frame::new().fill(pal.sidebar));
-        let open = self.sidebar_open;
-        egui::SidePanel::show_animated_between(ctx, open, rail, full, |ui, how_expanded| {
-            if how_expanded < 0.5 {
+        let rail = egui::Panel::left("rail").resizable(false).exact_size(RAIL_WIDTH).frame(egui::Frame::new().fill(pal.rail));
+        let full = egui::Panel::left("tree").resizable(true).default_size(290.0).size_range(200.0..=560.0).frame(egui::Frame::new().fill(pal.sidebar));
+        // (egui would also fold it by dragging its edge past the least width, or a double click on
+        // it; only the buttons do, so what it changes here is left out)
+        let mut open = self.sidebar_open;
+        egui::Panel::show_switched(ui, &mut open, rail, full, |ui, expanded| {
+            if !expanded {
                 self.rail(ui, &mut out);
             } else {
                 self.sidebar(ui, &tree, &mut out);
             }
             // (the line round the panel, over its edge and taking no room)
             let edge = ui.clip_rect();
-            ui.painter().with_clip_rect(ctx.screen_rect()).rect_stroke(edge, 0, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
+            ui.painter().with_clip_rect(ctx.content_rect()).rect_stroke(edge, 0, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
         });
 
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(pal.window)).show(ctx, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(pal.window)).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let tabs = self.tabs_for(&sel);
             let current = if tabs.contains(&self.tab) { self.tab } else { tabs[0] };
@@ -12786,8 +12804,8 @@ impl eframe::App for App {
                 Some((_, _, name)) => format!("Drop to upload to {}", name),
                 None => "Select an ISO library first, then drop the file on it".to_string(),
             };
-            let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop-files")));
-            let r = ctx.screen_rect();
+            let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop-files")));
+            let r = ctx.content_rect();
             p.rect_filled(r, 0.0, Color32::from_black_alpha(150));
             p.rect_stroke(r.shrink(14.0), CornerRadius::from(12.0), Stroke::new(2.0_f32, pal.accent), egui::StrokeKind::Middle);
             p.text(r.center(), Align2::CENTER_CENTER, text, FontId::proportional(18.0), Color32::WHITE);
@@ -12818,7 +12836,7 @@ impl eframe::App for App {
         raw.events.push(egui::Event::PointerMoved(at));
         if self.frames % 30 == 15 {
             let up = (self.frames / 30) % 2 == 0;
-            raw.events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, if up { 1.0 } else { -1.0 }), modifiers: Modifiers::NONE });
+            raw.events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, if up { 1.0 } else { -1.0 }), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown, modifiers: Modifiers::NONE });
         }
     }
 
@@ -12872,8 +12890,8 @@ pub(crate) fn dialog_window(ctx: &egui::Context, title: &str) -> DialogWindow {
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-            .frame(egui::Frame::window(&ctx.style()).inner_margin(egui::Margin::from(13.0))),
-        room: (ctx.screen_rect().height() - DIALOG_TITLE).max(100.0),
+            .frame(egui::Frame::window(&ctx.global_style()).inner_margin(egui::Margin::from(13.0))),
+        room: (ctx.content_rect().height() - DIALOG_TITLE).max(100.0),
     }
 }
 
@@ -12892,12 +12910,20 @@ impl DialogWindow {
 
     pub(crate) fn show<R>(self, ctx: &egui::Context, add: impl FnOnce(&mut Ui) -> R) -> Option<egui::InnerResponse<Option<R>>> {
         let room = self.room;
-        self.window.show(ctx, |ui| {
+        // egui 0.38 paints the title bar of the window on top in the colour of an open widget; here
+        // it is the window's own, as it was: while the window is drawn, that colour is the window's,
+        // and what is inside it gets its own back
+        let open = ctx.global_style().visuals.widgets.open.weak_bg_fill;
+        ctx.global_style_mut(|s| s.visuals.widgets.open.weak_bg_fill = s.visuals.window_fill);
+        let shown = self.window.show(ctx, |ui| {
+            ui.visuals_mut().widgets.open.weak_bg_fill = open;
             // (the window is centred, so the room egui offers it is only what is left below its
             // first place: told it may be as tall as the screen, it is moved up to fit)
-            ui.set_max_height(ctx.screen_rect().height());
+            ui.set_max_height(ctx.content_rect().height());
             egui::ScrollArea::vertical().max_height(room).auto_shrink([true, true]).show(ui, add).inner
-        })
+        });
+        ctx.global_style_mut(|s| s.visuals.widgets.open.weak_bg_fill = open);
+        shown
     }
 }
 
@@ -12906,8 +12932,8 @@ impl DialogWindow {
 pub(crate) fn dialog_body<R>(ui: &mut Ui, ctx: &egui::Context, add: impl FnOnce(&mut Ui) -> R) -> R {
     // (the window is centred, so the room egui offers it is only what is left below its first place:
     // told it may be as tall as the screen, it is moved up to fit)
-    ui.set_max_height(ctx.screen_rect().height());
-    egui::ScrollArea::vertical().max_height((ctx.screen_rect().height() - DIALOG_CHROME).max(100.0)).auto_shrink([false, true]).show(ui, add).inner
+    ui.set_max_height(ctx.content_rect().height());
+    egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - DIALOG_CHROME).max(100.0)).auto_shrink([false, true]).show(ui, add).inner
 }
 
 /// A left-aligned field label of fixed width, so the boxes after it line up.
@@ -12924,7 +12950,7 @@ pub(crate) fn text_field(ui: &mut Ui, pal: &Pal, text: &mut String, width: f32, 
     let bg = ui.painter().add(egui::Shape::Noop);
     let row = ui.text_style_height(&egui::TextStyle::Body);
     let pad = egui::Margin::from(egui::vec2(7.0, ((FIELD_HEIGHT - row) / 2.0).max(0.0)));
-    let edit = ui.add_sized([width, FIELD_HEIGHT], egui::TextEdit::singleline(text).password(password).frame(false).margin(pad));
+    let edit = ui.add_sized([width, FIELD_HEIGHT], egui::TextEdit::singleline(text).password(password).frame(egui::Frame::NONE.inner_margin(pad)));
     let stroke = Stroke::new(1.0_f32, if edit.has_focus() { pal.accent } else { pal.border_strong });
     ui.painter().set(bg, egui::epaint::RectShape::new(edit.rect, CornerRadius::from(5.0), pal.input, stroke, egui::StrokeKind::Middle));
     edit
@@ -12948,7 +12974,7 @@ pub(crate) fn tick(ui: &mut Ui, pal: &Pal, on: &mut bool, text: impl Into<egui::
         *on = !*on;
         resp.mark_changed();
     }
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *on, galley.as_ref().map_or("", |g| g.text())));
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *on, galley.as_ref().map_or("", |g| g.text())));
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         let b = Rect::from_center_size(pos2(rect.left() + SIZE / 2.0, rect.center().y), vec2(SIZE, SIZE));
@@ -12976,7 +13002,7 @@ pub(crate) fn search_box(ui: &mut Ui, pal: &Pal, text: &mut String, hint: &str, 
     let bg = ui.painter().add(egui::Shape::Noop);
     let row = ui.text_style_height(&egui::TextStyle::Body);
     let pad = egui::Margin::from(egui::vec2(8.0, 6.0));
-    let edit = ui.add_sized([width, row + 12.0], egui::TextEdit::singleline(text).hint_text(hint).frame(false).margin(pad));
+    let edit = ui.add_sized([width, row + 12.0], egui::TextEdit::singleline(text).hint_text(hint).frame(egui::Frame::NONE.inner_margin(pad)));
     let stroke = Stroke::new(1.0_f32, if edit.has_focus() { pal.accent } else { pal.border_strong });
     ui.painter().set(bg, egui::epaint::RectShape::new(edit.rect, CornerRadius::from(6.0), pal.input, stroke, egui::StrokeKind::Middle));
     edit
@@ -13503,18 +13529,18 @@ pub(crate) fn flat_button(ui: &mut Ui, glyph: &str, label: &str, tint: Option<Co
 /// Tints rows `rows` of the table `id` (by where they are in its `rows`) as the ones ticked, from
 /// this frame on.
 fn table_pick(ui: &Ui, id: &str, rows: Vec<usize>) {
-    ui.data_mut(|d| d.insert_temp(egui::Id::new(("table-picked", id)), rows));
+    ui.data_mut(|d| d.insert_temp(egui::Id::unique(("table-picked", id)), rows));
 }
 
 /// Puts a tick box in the heading of table `id`'s first column (a column of tick boxes, with no
 /// heading), from this frame on: how many of its rows are ticked, None, Some or All.
 fn table_head_tick(ui: &Ui, id: &str, state: Ticked) {
-    ui.data_mut(|d| d.insert_temp(egui::Id::new(("table-head-tick", id)), Some(state)));
+    ui.data_mut(|d| d.insert_temp(egui::Id::unique(("table-head-tick", id)), Some(state)));
 }
 
 /// Whether the tick box in table `id`'s heading was clicked this frame (asked once).
 fn table_head_ticked(ui: &Ui, id: &str) -> bool {
-    ui.data_mut(|d| d.remove_temp::<bool>(egui::Id::new(("table-head-ticked", id)))).unwrap_or(false)
+    ui.data_mut(|d| d.remove_temp::<bool>(egui::Id::unique(("table-head-ticked", id)))).unwrap_or(false)
 }
 
 /// How many of a list's rows are ticked.
@@ -13688,7 +13714,7 @@ fn generalize_steps(ui: &mut Ui, pal: &Pal) {
 /// A command in a box, on one line (cut in the middle when it's longer: all of it on hover), with
 /// Copy beside it ("Copied" for a moment after).
 fn copy_command(ui: &mut Ui, pal: &Pal, command: &str) {
-    let id = egui::Id::new(("copied", command));
+    let id = egui::Id::unique(("copied", command));
     let now = ui.input(|i| i.time);
     let copied = ui.ctx().data(|d| d.get_temp::<f64>(id)).map_or(false, |t| now - t < 2.0);
     if copied {
@@ -13707,7 +13733,7 @@ fn copy_command(ui: &mut Ui, pal: &Pal, command: &str) {
             .show(ui, |ui| {
                 ui.set_width(w - 16.0);
                 let font = FontId::monospace(12.0);
-                let char_w = ui.fonts(|f| f.glyph_width(&font, 'x')).max(1.0);
+                let char_w = ui.fonts_mut(|f| f.glyph_width(&font, 'x')).max(1.0);
                 let shown = elide_middle(command, ((w - 16.0) / char_w).floor() as usize);
                 let r = ui.add(egui::Label::new(egui::RichText::new(&shown).font(font).color(pal.ink)).extend());
                 if shown != command {
@@ -13736,7 +13762,7 @@ fn copy_link_width(ui: &Ui, label: &str) -> f32 {
 /// A link that copies `command`: the copy glyph and `label` ("Copied" with a tick for a moment
 /// after), from `at`'s left, at its mid-height; the command and `tip` on hover.
 fn copy_link_at(ui: &mut Ui, pal: &Pal, at: Rect, label: &str, command: &str, tip: &str) {
-    let id = egui::Id::new(("copied", command));
+    let id = egui::Id::unique(("copied", command));
     let now = ui.input(|i| i.time);
     let copied = ui.ctx().data(|d| d.get_temp::<f64>(id)).map_or(false, |t| now - t < 2.0);
     if copied {
@@ -13746,7 +13772,7 @@ fn copy_link_at(ui: &mut Ui, pal: &Pal, at: Rect, label: &str, command: &str, ti
     let g = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(13.5), col);
     let y = at.center().y;
     let hit = Rect::from_min_size(pos2(at.min.x - 2.0, y - 11.0), vec2(copy_link_width(ui, label) + 4.0, 22.0));
-    let resp = ui.interact(hit, ui.id().with(("copy-link", command)), Sense::click()).on_hover_text(format!("{}.\n\n{}", tip, command)).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let resp = ui.interact(hit, ui.scope_id().with(("copy-link", command)), Sense::click()).on_hover_text(format!("{}.\n\n{}", tip, command)).on_hover_cursor(egui::CursorIcon::PointingHand);
     if resp.hovered() {
         ui.painter().rect_filled(hit, CornerRadius::from(5.0), pal.hover);
     }
@@ -13872,17 +13898,16 @@ const ACTIONS_BTN: f32 = 116.0;
 
 /// The Actions button at the tab row's end: "Actions" and an arrow on a soft grey pill; a click
 /// opens what `add` puts in its menu. Where it is.
-#[allow(deprecated)]
 pub(super) fn actions_menu_tip(ui: &mut Ui, pal: &Pal, tip: &str, add: impl FnOnce(&mut Ui)) -> Rect {
     let slot = ui.painter().add(egui::Shape::Noop);
-    let m = egui::menu::menu_custom_button(ui, egui::Button::new("").frame(false).min_size(vec2(ACTIONS_BTN, TOOL_BTN.y)), |ui| {
+    let (m_resp, m_inner) = egui::containers::menu::MenuButton::from_button(egui::Button::new("").frame(false).min_size(vec2(ACTIONS_BTN, TOOL_BTN.y))).ui(ui, |ui| {
         ui.set_min_width(210.0);
         add(ui);
     });
-    let r = m.response.rect;
-    let open = m.inner.is_some();
+    let r = m_resp.rect;
+    let open = m_inner.is_some();
     let pill = Rect::from_center_size(r.center(), vec2(r.width() - 2.0, 26.0));
-    let fill = pal.ink_soft.gamma_multiply(match (pal.dark, m.response.hovered() || open) {
+    let fill = pal.ink_soft.gamma_multiply(match (pal.dark, m_resp.hovered() || open) {
         (true, false) => 0.18,
         (true, true) => 0.30,
         (false, false) => 0.12,
@@ -13901,7 +13926,7 @@ pub(super) fn actions_menu_tip(ui: &mut Ui, pal: &Pal, tip: &str, add: impl FnOn
     p.galley(pos2(x, pill.center().y - text.size().y / 2.0), text.clone(), pal.ink);
     let c = pos2(x + text.size().x + 10.0, pill.center().y);
     p.add(egui::Shape::line(vec![pos2(c.x - 3.5, c.y - 1.5), pos2(c.x, c.y + 2.0), pos2(c.x + 3.5, c.y - 1.5)], Stroke::new(1.4_f32, pal.ink_soft)));
-    m.response.on_hover_text(tip);
+    m_resp.on_hover_text(tip);
     r
 }
 
@@ -14436,12 +14461,9 @@ impl Lined {
     }
 }
 
-/// Closes the menu the cursor is in. egui 0.32 moved menus to a new API and marks this one
-/// deprecated, but the menus here are still built on the old one (same behavior), so the
-/// one call lives here.
-#[allow(deprecated)]
+/// Closes the menu the cursor is in.
 pub(crate) fn close_menu(ui: &mut Ui) {
-    ui.close_menu();
+    ui.close();
 }
 
 /// A drop-down under a widget (`above`: over it), as wide as it, open while its `popup_id` is (see
@@ -14469,10 +14491,31 @@ pub(crate) fn drop_down<R>(popup_id: egui::Id, anchor: &egui::Response, above: b
 /// they keep their size).
 fn keep_soft_edges(ctx: &egui::Context) {
     ctx.tessellation_options_mut(|o| o.round_rects_to_pixels = false);
-    ctx.style_mut(|s| {
+    ctx.all_styles_mut(theme::as_before_style);
+    ctx.all_styles_mut(|s| {
         s.spacing.menu_margin = egui::Margin::from(5.0);
         s.spacing.window_margin = egui::Margin::from(5.0);
     });
+}
+
+/// Whether a character is Japanese, Chinese or Korean: ideographs, kana, Hangul, their punctuation
+/// and the full-width forms.
+fn is_cjk(c: char) -> bool {
+    matches!(u32::from(c),
+        0x1100..=0x11FF // Hangul Jamo
+        | 0x2E80..=0x2FDF // radicals
+        | 0x3000..=0x30FF // CJK punctuation, Hiragana, Katakana
+        | 0x3100..=0x318F // Bopomofo, Hangul compatibility Jamo
+        | 0x31A0..=0x31FF // Bopomofo extended, Katakana extensions
+        | 0x3200..=0x4DBF // enclosed and compatibility forms, extension A
+        | 0x4E00..=0x9FFF // the common ideographs
+        | 0xA960..=0xA97F // Hangul Jamo extended A
+        | 0xAC00..=0xD7FF // Hangul syllables, Jamo extended B
+        | 0xF900..=0xFAFF // compatibility ideographs
+        | 0xFE30..=0xFE4F // compatibility forms
+        | 0xFF00..=0xFFEF // full- and half-width forms
+        | 0x20000..=0x3134F // the ideographs' extensions
+    )
 }
 
 fn setup_fonts(ctx: &egui::Context) {
@@ -14489,7 +14532,14 @@ fn setup_fonts(ctx: &egui::Context) {
     bold.insert(0, "inter-semibold".into());
     fonts.families.insert(FontFamily::Name("bold".into()), bold);
     ctx.set_fonts(fonts);
-    ctx.style_mut(|s| {
+    // Japanese, Chinese and Korean from the computer's own fonts (a VM's name, a file's); the
+    // Terminal's cells too. Only those: nothing else that the fonts above lack (another script, an
+    // emoji) is looked for, so those still show as they did
+    let system = egui_system_font_provider::SystemFontProvider::new();
+    ctx.add_font_provider(std::sync::Arc::new(move |request: &egui::FallbackRequest<'_>| {
+        request.cluster.chars().next().filter(|c| is_cjk(*c)).and_then(|_| egui::FontProvider::font_for(&system, request))
+    }));
+    ctx.all_styles_mut(|s| {
         use egui::TextStyle::*;
         s.text_styles.insert(Body, FontId::proportional(13.0));
         s.text_styles.insert(Button, FontId::proportional(13.0));
@@ -14500,6 +14550,39 @@ fn setup_fonts(ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn japanese_chinese_and_korean_are_told_from_the_rest() {
+        for c in ['日', '本', 'ひ', 'カ', '한', '。', '「', 'Ａ'] {
+            assert!(super::is_cjk(c), "{c}");
+        }
+        // what the fonts already in the window have, and what they don't (which stays as it was)
+        for c in ['a', 'é', 'Ж', 'ω', '→', '😀', 'ش', 'ก'] {
+            assert!(!super::is_cjk(c), "{c}");
+        }
+    }
+
+    /// With a Japanese font installed, its text gets glyphs, in the Terminal's monospace too (run
+    /// with --ignored on a computer that has one).
+    #[test]
+    #[ignore]
+    fn japanese_text_has_glyphs_when_a_font_is_installed() {
+        let ctx = egui::Context::default();
+        super::setup_fonts(&ctx);
+        let mut widths = vec![];
+        // (the fonts set above are in use from the second pass on)
+        for _ in 0..2 {
+            widths.clear();
+            let mut out = ctx.run_pass(Default::default(), |ctx| {
+                for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                    let font = egui::FontId::new(14.0, family);
+                    widths.push(ctx.fonts_mut(|f| f.glyph_width(&font, '日')));
+                }
+            });
+            out.textures_delta.clear();
+        }
+        assert!(widths.iter().all(|w| *w > 1.0), "{widths:?}");
+    }
+
     /// Looking for new versions and betas are off unless a saved file says on: a copy that saved
     /// its choice keeps it.
     #[test]

@@ -193,8 +193,10 @@ work. That screen can look a little different from one time to the next.
 **View only** turns the terminal off: nothing is typed or pasted, and no login is
 made.
 
-Japanese, Chinese and Korean text shows as squares (no font for it is built in),
-and bold text is a brighter colour, not thicker letters.
+Japanese, Chinese and Korean text is drawn with a font of the computer itself, in the
+terminal too, each character in its place on the grid. On Linux this needs `fontconfig` and
+a CJK font (Noto Sans CJK, for one); without one the text shows as squares. Bold text is a
+brighter colour, not thicker letters.
 
 ## Tried on a real pool
 

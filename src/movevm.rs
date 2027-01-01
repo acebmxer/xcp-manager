@@ -328,7 +328,7 @@ impl MoveDialog {
 
     pub fn ui(&mut self, ctx: &egui::Context, pal: &Pal) -> MoveAction {
         let mut action = MoveAction::None;
-        dialog_window(ctx, &format!("Move '{}'", self.name)).id(egui::Id::new("move-vm-dialog")).show(ctx, |ui| {
+        dialog_window(ctx, &format!("Move '{}'", self.name)).id(egui::Id::unique("move-vm-dialog")).show(ctx, |ui| {
             ui.set_width(540.0);
             ui.spacing_mut().item_spacing.y = 8.0;
             if let Some(why) = self.stuck.clone() {
@@ -669,7 +669,7 @@ impl MoveManyDialog {
         use crate::app::{field_label, tick, LABEL_WIDTH};
         use crate::newvm::{combo, combo_style};
         let mut action = MoveManyAction::None;
-        dialog_window(ctx, &format!("Migrate VMs from '{}'", self.from_name)).id(egui::Id::new("move-many-dialog")).show(ctx, |ui| {
+        dialog_window(ctx, &format!("Migrate VMs from '{}'", self.from_name)).id(egui::Id::unique("move-many-dialog")).show(ctx, |ui| {
             ui.set_width(540.0);
             ui.spacing_mut().item_spacing.y = 8.0;
             if self.vms.is_empty() || self.hosts.is_empty() {

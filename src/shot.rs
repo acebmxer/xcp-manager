@@ -39,12 +39,12 @@ impl ShotDialog {
 
     pub fn ui(&mut self, ctx: &egui::Context, pal: &Pal) -> ShotAction {
         let mut action = ShotAction::None;
-        let [w, h] = self.image.size;
+        let [w, h] = self.image.resolution();
         // (in a short window the picture is smaller, so the buttons under it stay in view)
-        let room = (ctx.screen_rect().height() - 260.0).clamp(120.0, SHOW.1);
+        let room = (ctx.content_rect().height() - 260.0).clamp(120.0, SHOW.1);
         let scale = (SHOW.0 / w as f32).min(room / h as f32).min(1.0);
         let shown = vec2(w as f32 * scale, h as f32 * scale);
-        dialog_window(ctx, &format!("Screenshot of {}", self.vm)).id(egui::Id::new("screenshot-dialog")).show(ctx, |ui| {
+        dialog_window(ctx, &format!("Screenshot of {}", self.vm)).id(egui::Id::unique("screenshot-dialog")).show(ctx, |ui| {
             ui.set_width(shown.x.max(420.0));
             ui.spacing_mut().item_spacing.y = 8.0;
             dialog_body(ui, ctx, |ui| {
@@ -79,8 +79,8 @@ impl ShotDialog {
 
 /// Writes the picture to `path` as a PNG.
 pub fn save_png(path: &Path, image: &egui::ColorImage) -> Result<(), String> {
-    let [w, h] = image.size;
-    let rgba = image::RgbaImage::from_raw(w as u32, h as u32, image.as_raw().to_vec()).ok_or("The picture has a size that can't be saved.")?;
+    let [w, h] = image.resolution();
+    let rgba = image::RgbaImage::from_raw(w as u32, h as u32, image.as_raw().to_vec()).filter(|_| w > 0 && h > 0).ok_or("The picture has a size that can't be saved.")?;
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -108,7 +108,7 @@ mod tests {
     #[test]
     fn an_empty_picture_isnt_written() {
         let dir = std::env::temp_dir().join(format!("xcpm-shot-empty-{}", std::process::id()));
-        let img = egui::ColorImage { size: [4, 4], source_size: egui::vec2(4.0, 4.0), pixels: vec![] };
+        let img = egui::ColorImage::new([0, 0], vec![]);
         assert!(save_png(&dir.join("x.png"), &img).is_err());
         assert!(!dir.join("x.png").exists());
         let _ = std::fs::remove_dir_all(&dir);

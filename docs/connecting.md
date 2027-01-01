@@ -52,6 +52,13 @@ Wayland; other Wayland desktops, GNOME for one, choose the place themselves.
 Two monitors were tried on KDE with Wayland; X11 was tried with one screen; Windows has
 not been tried.
 
+The window's title bar follows the light or dark theme chosen in **Settings**, not the
+desktop's.
+
+On Linux, text selected in the app (in a text field, not in a password field and not in
+the Terminal) is also put on the middle-click clipboard, so a middle-click pastes it in
+another program.
+
 ## Tried on a real pool
 
 Connecting with View only on, on XCP-ng 8.3, and saved passwords.

@@ -162,7 +162,7 @@ fn dismissed_ui(ui: &mut Ui, pal: &Pal, sid: u32, v: &super::helper_page::Helper
     if v.dismissed.is_empty() {
         return;
     }
-    let id = egui::Id::new(("advisor-dismissed", sid));
+    let id = egui::Id::unique(("advisor-dismissed", sid));
     let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
     ui.add_space(18.0);
     let n = v.dismissed.len();
@@ -192,7 +192,7 @@ fn dismissed_ui(ui: &mut Ui, pal: &Pal, sid: u32, v: &super::helper_page::Helper
                 out.push(Intent::AdvisorNote(sid, c.key(), c.title.clone(), NoteChange::Restore));
             }
             if cut {
-                ui.interact(rect, egui::Id::new(("dismissed-title", sid, i)), Sense::hover()).on_hover_text(&c.title);
+                ui.interact(rect, egui::Id::unique(("dismissed-title", sid, i)), Sense::hover()).on_hover_text(&c.title);
             }
             if i + 1 < v.dismissed.len() {
                 let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
@@ -302,7 +302,7 @@ fn fix_opens(sid: u32, f: &Fix, d: Option<&PoolData>, out: &mut Vec<Intent>) {
 /// matters, what to do, what it's about, and its fix when this app has one (asked first).
 #[allow(clippy::too_many_arguments)]
 fn check_row(ui: &mut Ui, pal: &Pal, sid: u32, c: &Check, v: &super::helper_page::HelperView, d: Option<&PoolData>, out: &mut Vec<Intent>, last: bool) {
-    let id = egui::Id::new(("advisor-open", sid, c.id.as_str()));
+    let id = egui::Id::unique(("advisor-open", sid, c.id.as_str()));
     let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
     let fix = c.fix.as_ref().filter(|f| !fix_words(f).0.is_empty() && c.status != Status::Ok);
     // (one that isn't fine can always be dismissed or explained to Claude)
@@ -370,7 +370,7 @@ fn check_row(ui: &mut Ui, pal: &Pal, sid: u32, c: &Check, v: &super::helper_page
 /// again with it in mind) and Dismiss (off the list; it's brought back at the page's end).
 fn owner_ui(ui: &mut Ui, pal: &Pal, sid: u32, c: &Check, v: &super::helper_page::HelperView, out: &mut Vec<Intent>) {
     let key = c.key();
-    let typing_id = egui::Id::new(("advisor-explain", sid, key.as_str()));
+    let typing_id = egui::Id::unique(("advisor-explain", sid, key.as_str()));
     let typing = ui.data(|d| d.get_temp::<String>(typing_id));
     let claude = v.status().is_some_and(|st| st.claude && st.requests);
     let said = v.notes.said.get(&key).map(|s| s.1.clone());
@@ -429,7 +429,7 @@ fn fix_ui(ui: &mut Ui, pal: &Pal, sid: u32, c: &Check, f: &Fix, v: &super::helpe
     if question.is_some() && f.pairs().map_or(true, |p| p.is_empty()) {
         return; // its objects and their names don't pair up: nothing to ask about
     }
-    let asking_id = egui::Id::new(("advisor-confirm", sid, c.id.as_str()));
+    let asking_id = egui::Id::unique(("advisor-confirm", sid, c.id.as_str()));
     let asking = ui.data(|x| x.get_temp::<bool>(asking_id)).unwrap_or(false);
     let busy = v.fixing.is_some();
     ui.add_space(2.0);

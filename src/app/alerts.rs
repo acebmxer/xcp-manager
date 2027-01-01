@@ -630,7 +630,7 @@ fn alert_row(ui: &mut Ui, pal: &Pal, r: &AlertRow, open: bool, first: bool, pool
     let mut x_clicked = false;
     if r.dismiss.is_some() {
         let xr = Rect::from_min_size(pos2(rect.max.x - 16.0 - 30.0, top - 5.0), vec2(30.0, 28.0));
-        let xresp = ui.interact(xr, ui.id().with(("dismiss", &r.key)), Sense::click()).on_hover_text("Dismiss");
+        let xresp = ui.interact(xr, ui.scope_id().with(("dismiss", &r.key)), Sense::click()).on_hover_text("Dismiss");
         if xresp.hovered() {
             p.rect_filled(xr, CornerRadius::from(6.0), pal.border);
         }
@@ -738,7 +738,7 @@ pub(super) fn alert_strip(ui: &mut Ui, pal: &Pal, rows: &[AlertRow], out: &mut V
             let mut x = rect.max.x - 30.0;
             if let Some(m) = &r.dismiss {
                 let xr = Rect::from_center_size(pos2(x + 14.0, cy), vec2(26.0, 26.0));
-                let xresp = ui.interact(xr, ui.id().with(("strip-dismiss", &r.key)), Sense::click()).on_hover_text("Dismiss");
+                let xresp = ui.interact(xr, ui.scope_id().with(("strip-dismiss", &r.key)), Sense::click()).on_hover_text("Dismiss");
                 if xresp.hovered() {
                     p.rect_filled(xr, CornerRadius::from(6.0), edge.gamma_multiply(0.5));
                 }
@@ -751,7 +751,7 @@ pub(super) fn alert_strip(ui: &mut Ui, pal: &Pal, rows: &[AlertRow], out: &mut V
                 x -= 10.0 + link_g.size().x;
                 let lr = Rect::from_min_size(pos2(x, cy - link_g.size().y / 2.0), link_g.size());
                 p.galley(lr.min, link_g, pal.link);
-                let lresp = ui.interact(lr, ui.id().with(("strip-perf", &r.key)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                let lresp = ui.interact(lr, ui.scope_id().with(("strip-perf", &r.key)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
                 if lresp.clicked() {
                     match &r.renew {
                         Some((h, internal)) => out.push(Intent::AskRenewCert(r.sid, h.clone(), *internal, r.dismiss.clone())),
@@ -773,7 +773,7 @@ pub(super) fn alert_strip(ui: &mut Ui, pal: &Pal, rows: &[AlertRow], out: &mut V
                 let at = if left { pos2(rect.min.x + 28.0, rect.center().y - g.size().y / 2.0) } else { pos2(rect.max.x - 16.0 - g.size().x, rect.center().y - g.size().y / 2.0) };
                 let lr = Rect::from_min_size(at, g.size()).expand(4.0);
                 p.galley(at, g, pal.link);
-                ui.interact(lr, ui.id().with(("strip-footer", key)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+                ui.interact(lr, ui.scope_id().with(("strip-footer", key)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
             };
             if rows.len() > 3 && link(format!("{} more in Alerts  ›", rows.len() - 3), true, "more") {
                 out.push(Intent::Alerts);
@@ -815,10 +815,10 @@ pub(super) fn rules_window(ctx: &egui::Context, pal: &Pal, d: &mut RulesDialog) 
                         crate::app::tick(ui, pal, &mut r.on, "");
                         let ink = if r.on { pal.ink } else { pal.ink_soft };
                         ui.label(egui::RichText::new(r.def.before).color(ink));
-                        ui.add_enabled(r.on, egui::TextEdit::singleline(&mut r.figure).desired_width(52.0).horizontal_align(egui::Align::Center));
+                        ui.add_enabled(r.on, egui::TextEdit::singleline(&mut r.figure).desired_width(52.0).align(egui::Align2::CENTER_CENTER));
                         ui.label(egui::RichText::new(r.def.unit).color(ink));
                         ui.label(egui::RichText::new("for").color(ink));
-                        ui.add_enabled(r.on, egui::TextEdit::singleline(&mut r.minutes).desired_width(40.0).horizontal_align(egui::Align::Center));
+                        ui.add_enabled(r.on, egui::TextEdit::singleline(&mut r.minutes).desired_width(40.0).align(egui::Align2::CENTER_CENTER));
                         ui.label(egui::RichText::new("minutes").color(ink));
                     });
                     ui.add_space(4.0);

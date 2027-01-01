@@ -49,7 +49,7 @@ linked=$(cd "$work" && dpkg-shlibdeps -O --ignore-missing-info "root/usr/bin/$na
 # Loaded while the program runs, so dpkg-shlibdeps cannot see them.
 loaded="libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-cursor0, libwayland-egl1,
  libx11-6, libx11-xcb1, libxcursor1, libxrandr2, libxi6, libvulkan1, libegl1, libgl1,
- libgl1-mesa-dri, mesa-vulkan-drivers, hicolor-icon-theme"
+ libgl1-mesa-dri, mesa-vulkan-drivers, libfontconfig1, hicolor-icon-theme"
 
 mkdir -p "$root/DEBIAN"
 cat >"$root/DEBIAN/control" <<CONTROL

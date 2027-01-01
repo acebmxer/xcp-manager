@@ -360,7 +360,7 @@ const PANEL_EDGE: f32 = 3.0;
 
 /// A panel of rows, rounded, a hair of a border.
 pub(super) fn panel(ui: &mut Ui, pal: &Pal, add: impl FnOnce(&mut Ui)) {
-    let fit = ui.data_mut(|d| d.remove_temp::<Fit>(egui::Id::new(PANEL_FIT)));
+    let fit = ui.data_mut(|d| d.remove_temp::<Fit>(egui::Id::unique(PANEL_FIT)));
     egui::Frame::new().fill(pal.surface).corner_radius(CornerRadius::from(12.0)).inner_margin(egui::Margin::from(egui::vec2(0.0, PANEL_EDGE))).line(Stroke::new(1.0_f32, pal.border.gamma_multiply(0.7))).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -373,7 +373,7 @@ pub(super) fn panel(ui: &mut Ui, pal: &Pal, add: impl FnOnce(&mut Ui)) {
                 ui.min_rect().max.y
             }
         };
-        ui.data_mut(|d| d.insert_temp(egui::Id::new(PANEL_ENDS), ends + PANEL_EDGE));
+        ui.data_mut(|d| d.insert_temp(egui::Id::unique(PANEL_ENDS), ends + PANEL_EDGE));
         let shown = ui.min_rect().max.y;
         // (`least` is a place on the screen: a panel not in a row of cards has none, or one
         // scrolled up past the window's top would be padded down to it, and grow as it scrolls)
@@ -413,7 +413,7 @@ fn scrolled(ui: &mut Ui, id: egui::Id, room: f32, add: impl FnOnce(&mut Ui)) -> 
 /// Two cards side by side, `half` wide each, their panels as tall as the taller one's rows (as
 /// measured the frame before).
 pub(super) fn pair<S>(ui: &mut Ui, key: &str, half: f32, ov: &mut S, out: &mut Vec<Intent>, left: &dyn Fn(&mut Ui, &mut S, &mut Vec<Intent>), right: &dyn Fn(&mut Ui, &mut S, &mut Vec<Intent>)) {
-    let id = ui.id().with(("pair", key));
+    let id = ui.scope_id().with(("pair", key));
     card_row(ui, id, half, ov, out, &[left, right], None);
 }
 
@@ -433,11 +433,11 @@ pub(super) fn card_row<S>(ui: &mut Ui, id: egui::Id, width: f32, ov: &mut S, out
                 ui.set_width(width);
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let least = top + tall.unwrap_or(0.0).min(most.unwrap_or(f32::INFINITY));
-                ui.data_mut(|d| d.insert_temp(egui::Id::new(PANEL_FIT), Fit { least, most: most.map(|m| top + m), id: id.with(i) }));
+                ui.data_mut(|d| d.insert_temp(egui::Id::unique(PANEL_FIT), Fit { least, most: most.map(|m| top + m), id: id.with(i) }));
                 card(ui, ov, out);
                 let ends = ui.data_mut(|d| {
-                    d.remove_temp::<Fit>(egui::Id::new(PANEL_FIT)); // (a card without a panel)
-                    d.remove_temp::<f32>(egui::Id::new(PANEL_ENDS))
+                    d.remove_temp::<Fit>(egui::Id::unique(PANEL_FIT)); // (a card without a panel)
+                    d.remove_temp::<f32>(egui::Id::unique(PANEL_ENDS))
                 });
                 want = want.max(ends.unwrap_or(top) - top);
             });
@@ -565,7 +565,7 @@ pub(super) fn popover(ui: &Ui, id: egui::Id, clicked: bool, anchor: &egui::Respo
     }
     let mut a = anchor.clone();
     a.rect.min.x = (a.rect.max.x - width - 16.0).max(a.rect.min.x);
-    let screen = ui.ctx().screen_rect();
+    let screen = ui.ctx().content_rect();
     let tall = ui.ctx().memory(|m| m.area_rect(id)).map_or(0.0, |r| r.height());
     let (below, above) = (screen.max.y - a.rect.max.y, a.rect.min.y - screen.min.y);
     let side = tall > below && above > below;
@@ -644,7 +644,7 @@ fn size_field(ui: &mut Ui, pal: &Pal, text: &mut String, width: f32) -> egui::Re
     let room = Rect::from_min_max(pos2(r.min.x + 10.0, r.min.y), pos2(unit.min.x - 6.0, r.max.y));
     // (in a child of its own: the row it's in goes on after the whole box, not after the text)
     let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(room).layout(egui::Layout::left_to_right(egui::Align::Center)));
-    let resp = inside.add(egui::TextEdit::singleline(text).frame(false).font(FontId::proportional(14.0)).desired_width(room.width()).margin(vec2(0.0, 0.0)));
+    let resp = inside.add(egui::TextEdit::singleline(text).frame(egui::Frame::NONE).font(FontId::proportional(14.0)).desired_width(room.width()));
     let border = if resp.has_focus() { pal.accent } else { pal.border_strong };
     ui.painter().set(bg, egui::Shape::Rect(egui::epaint::RectShape::new(r, CornerRadius::from(8.0), pal.input, Stroke::new(1.0_f32, border), egui::StrokeKind::Middle)));
     resp
@@ -885,7 +885,7 @@ fn facts(ui: &mut Ui, pal: &Pal, v: &VmInfo, at: &Around, ov: &mut OverviewEdit,
         let gr = Rect::from_min_size(pos2(at.min.x, at.center().y - g.size().y / 2.0), g.size());
         ui.painter().galley(gr.min, g, col);
         if cut {
-            ui.interact(gr, ui.id().with(id), Sense::hover()).on_hover_text(text);
+            ui.interact(gr, ui.scope_id().with(id), Sense::hover()).on_hover_text(text);
         }
         gr
     };
@@ -925,7 +925,7 @@ fn facts(ui: &mut Ui, pal: &Pal, v: &VmInfo, at: &Around, ov: &mut OverviewEdit,
         ui.painter().galley(gr.min, g, col);
         let enabled = free(at);
         let hit = Rect::from_min_max(pos2(gr.min.x, r.min.y + 3.0), pos2(gr.max.x + 24.0, r.max.y - 3.0));
-        let resp = ui.interact(hit, ui.id().with("description"), if enabled { Sense::click() } else { Sense::hover() });
+        let resp = ui.interact(hit, ui.scope_id().with("description"), if enabled { Sense::click() } else { Sense::hover() });
         if enabled && resp.hovered() {
             paint_glyph(ui.painter(), Rect::from_center_size(pos2(gr.max.x + 13.0, r.center().y), vec2(14.0, 14.0)), "edit", pal.ink_soft);
         }
@@ -966,7 +966,7 @@ fn facts(ui: &mut Ui, pal: &Pal, v: &VmInfo, at: &Around, ov: &mut OverviewEdit,
     } else {
         let gr = value(ui, r, &v.ip, pal.ink, r.width() - 30.0, "ip");
         let b = Rect::from_center_size(pos2(gr.max.x + 17.0, r.center().y), vec2(22.0, 22.0));
-        let resp = ui.interact(b, ui.id().with("copy-ip"), Sense::click()).on_hover_text("Copy the address");
+        let resp = ui.interact(b, ui.scope_id().with("copy-ip"), Sense::click()).on_hover_text("Copy the address");
         if resp.hovered() {
             ui.painter().rect_filled(b, CornerRadius::from(5.0), pal.hover);
         }
@@ -1436,7 +1436,7 @@ fn disks(ui: &mut Ui, pal: &Pal, v: &VmInfo, at: &Around, ov: &mut OverviewEdit,
             (ov.whole, ov.add_tall) = (at.stores.is_empty(), 0.0);
         }
         // (a screenshot of it open: --show whole-disk-add)
-        if ui.data(|d| d.get_temp::<bool>(egui::Id::new(SHOT_WHOLE_ADD))).unwrap_or(false) {
+        if ui.data(|d| d.get_temp::<bool>(egui::Id::unique(SHOT_WHOLE_ADD))).unwrap_or(false) {
             egui::Popup::open_id(ui.ctx(), resp.id.with("pop"));
             ov.whole = true;
         }
@@ -1652,7 +1652,7 @@ fn usb_devices(ui: &mut Ui, pal: &Pal, v: &VmInfo, at: &Around, out: &mut Vec<In
             resp.clone().on_hover_text(w.as_str());
         }
         // (a screenshot of it open: --show vm-usb-add)
-        if ui.data(|d| d.get_temp::<bool>(egui::Id::new(SHOT_USB_ADD))).unwrap_or(false) {
+        if ui.data(|d| d.get_temp::<bool>(egui::Id::unique(SHOT_USB_ADD))).unwrap_or(false) {
             egui::Popup::open_id(ui.ctx(), resp.id.with("pop"));
         }
         popover(ui, resp.id.with("pop"), resp.clicked(), &anchor, 340.0, |ui| {

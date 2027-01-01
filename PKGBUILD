@@ -17,7 +17,7 @@ license=('MIT' 'OFL-1.1')
 depends=(
   'gcc-libs' 'glibc' 'openssl'
   'libxkbcommon' 'libxkbcommon-x11' 'wayland' 'libx11' 'libxcursor' 'libxrandr' 'libxi'
-  'vulkan-icd-loader' 'mesa'
+  'vulkan-icd-loader' 'mesa' 'fontconfig'
   'hicolor-icon-theme'
 )
 makedepends=('cargo' 'pkgconf')

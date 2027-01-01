@@ -241,7 +241,7 @@ impl ScheduleDialog {
     pub fn ui(&mut self, ctx: &egui::Context, pal: &Pal, pool: Option<&SchedPool>, saving: bool) -> EditAction {
         let mut action = EditAction::None;
         let title = if self.x.rref.is_empty() { "New Schedule".to_string() } else { format!("Edit '{}'", self.x.name) };
-        dialog_window(ctx, &title).id(egui::Id::new("schedule-dialog")).show(ctx, |ui| {
+        dialog_window(ctx, &title).id(egui::Id::unique("schedule-dialog")).show(ctx, |ui| {
             ui.set_width(540.0);
             ui.spacing_mut().item_spacing.y = 8.0;
             let x = &mut self.x;
@@ -450,7 +450,7 @@ impl PickDialog {
 
     pub fn ui(&mut self, ctx: &egui::Context, pal: &Pal, pool: Option<&SchedPool>, saving: bool) -> PickAction {
         let mut action = PickAction::None;
-        dialog_window(ctx, "Snapshot Schedule").id(egui::Id::new("pick-schedule-dialog")).show(ctx, |ui| {
+        dialog_window(ctx, "Snapshot Schedule").id(egui::Id::unique("pick-schedule-dialog")).show(ctx, |ui| {
             ui.set_width(460.0);
             ui.spacing_mut().item_spacing.y = 8.0;
             let Some(pool) = pool else {

@@ -417,7 +417,7 @@ impl App {
                         return;
                     }
                     let on = ticks.contains(&v.id);
-                    let resp = ui.interact(b.expand(4.0), ui.id().with(("conv-tick", &v.id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let resp = ui.interact(b.expand(4.0), ui.scope_id().with(("conv-tick", &v.id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
                     if on {
                         p.rect_filled(b, CornerRadius::from(4.0), pal.accent);
                         paint_glyph(&p, b.shrink(1.0), "check", pal.on_accent);
@@ -432,7 +432,7 @@ impl App {
                 if col == col_ready {
                     let (text, colr) = &readies[row];
                     let g = fit(&p, text, font, *colr, r.width());
-                    let resp = ui.interact(r, ui.id().with(("conv-ready", &v.id)), Sense::hover());
+                    let resp = ui.interact(r, ui.scope_id().with(("conv-ready", &v.id)), Sense::hover());
                     p.galley(pos2(r.min.x, r.center().y - g.size().y / 2.0), g, *colr);
                     if g_elided(text, r.width(), &p) {
                         resp.on_hover_text(text);
@@ -580,9 +580,9 @@ impl App {
         let mut mark: Option<String> = None;
         let mut new_pool: Option<u32> = None;
         let title = format!("Convert {} from disk files", if w.vms.len() == 1 { "1 VM".to_string() } else { format!("{} VMs", w.vms.len()) });
-        let max_h = ctx.screen_rect().height() - 120.0;
+        let max_h = ctx.content_rect().height() - 120.0;
         dialog_window(ctx, &title).show(ctx, |ui| {
-            ui.set_width(720.0f32.min(ctx.screen_rect().width() - 60.0));
+            ui.set_width(720.0f32.min(ctx.content_rect().width() - 60.0));
             combo_style(ui, &pal);
             // its two steps
             ui.horizontal(|ui| {
