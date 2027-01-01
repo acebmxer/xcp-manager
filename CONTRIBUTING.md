@@ -36,7 +36,7 @@ cargo test --locked
 ```
 
 CI runs the same checks on each push, with ShellCheck and shfmt on the shell scripts,
-`cargo audit` and a security scan of the files. A pull request into `main` also builds
+`cargo audit` and a security scan of the files. A pull request into `main`, and a manual run, also builds
 every package and installs and starts it on the distros it is for
 (`scripts/smoke_test.sh`); a release or a beta builds them too.
 

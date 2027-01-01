@@ -2,7 +2,7 @@ name: Packages
 
 # Builds the Linux AppImage, the packages for Fedora, Debian/Ubuntu and Arch and the
 # Windows .zip, and installs and starts each on the distros it is for
-# (scripts/smoke_test.sh). Used by build.yml (a pull request into main) and release.yml, so the two
+# (scripts/smoke_test.sh). Used by build.yml (a pull request into main, a manual run) and release.yml, so the two
 # cannot drift apart. The files stay with the run as artifacts.
 #
 # Each is built on the oldest system it is for, so it needs nothing newer: the AppImage
