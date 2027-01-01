@@ -476,7 +476,7 @@ impl ApiError {
     pub fn message(&self) -> String {
         match self.code.as_str() {
             "SESSION_AUTHENTICATION_FAILED" => "The user name or password is wrong.".into(),
-            "HOST_IS_SLAVE" => "That server is a pool member; connecting to its pool coordinator.".into(),
+            "HOST_IS_SLAVE" => "That server is a pool member; connecting to its pool master.".into(),
             "SESSION_INVALID" => "The session expired.".into(),
             "RBAC_PERMISSION_DENIED" => "Your account isn't allowed to do that.".into(),
             "VM_BAD_POWER_STATE" => "The VM isn't in the right state for that.".into(),
@@ -490,7 +490,7 @@ impl ApiError {
                 LOST_AFTER.as_secs()
             ),
             COORDINATOR_DOWN => format!(
-                "The pool's coordinator ({}) isn't answering, and its other servers can't be managed without it. Turn it back on. If it's gone for good, make another server the coordinator: on that server's console, run xe pool-emergency-transition-to-master.",
+                "The pool's master ({}) isn't answering, and its other servers can't be managed without it. Turn it back on. If it's gone for good, make another server the master: on that server's console, run xe pool-emergency-transition-to-master.",
                 self.details.first().map(String::as_str).unwrap_or("its main server")
             ),
             _ => {
@@ -3337,7 +3337,7 @@ impl Connection for RealConnection {
             });
             let made = match pif {
                 Some((pif, _)) => self.call("pool.create_VLAN_from_PIF", vec![json!(pif), json!(net), json!(tag)], 300_000).map(|_| ()),
-                None => Err(ApiError::other(format!("the pool's coordinator has no card called {}", device))),
+                None => Err(ApiError::other(format!("the pool's master has no card called {}", device))),
             };
             if let Err(e) = made {
                 note("the VLAN couldn't be made: the new network is taken away again");
@@ -3371,7 +3371,7 @@ impl Connection for RealConnection {
                 .into_iter()
                 .find(|(_, p)| s(p, "host") == coordinator && s(p, "device") == device && n(p, "VLAN") < 0 && matches!(s(p, "bond_slave_of").as_str(), "" | "OpaqueRef:NULL"))
                 .map(|(pif, _)| pif)
-                .ok_or_else(|| ApiError::other(format!("the pool's coordinator has no card called {}", device)))
+                .ok_or_else(|| ApiError::other(format!("the pool's master has no card called {}", device)))
         };
         if let Some((card, tag)) = &e.vlan {
             // its VLAN made again on the new card or tag: the old one off every server first, and
@@ -5611,6 +5611,8 @@ fn demo_uuid() -> String {
 struct DemoHelper {
     vm: bool,
     version: String,
+    /// Its own release (helper-vm/VERSION); an older one is offered an update.
+    release: String,
     settings: String,
     advice: String,
     test: Option<i64>,
@@ -5624,13 +5626,29 @@ fn demo_now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|t| t.as_secs() as i64).unwrap_or(0)
 }
 
+/// A release older than `latest` (SVM_DEMO_HELPER_OLD: the demo's Helper VM that Update it is offered for),
+/// whatever helper-vm/VERSION is.
+fn demo_older_release(latest: &str) -> String {
+    let mut n: Vec<u32> = latest.split('.').map(|x| x.trim().parse().unwrap_or(0)).collect();
+    n.resize(3, 0);
+    // (the last part that isn't 0 goes down by one, and what follows it is 0)
+    match n.iter().rposition(|&x| x > 0) {
+        Some(i) => {
+            n[i] -= 1;
+            n[i + 1..].iter_mut().for_each(|x| *x = 0);
+        }
+        None => {}
+    }
+    n.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(".")
+}
+
 /// The demo's Helper VM's heartbeat.
 fn demo_heartbeat(h: &DemoHelper) -> String {
     let now = demo_now();
     let advice = crate::helper::Advice::parse(&h.advice).unwrap_or_default();
     let (bad, warn) = advice.split(&crate::helper::Notes::parse(&h.notes)).0.counts();
     let mut j = json!({
-        "version": h.version, "machine": "svm-helper", "address": "10.20.0.30", "vm": "", "since": now - 3 * 86400, "last_look": now - 30,
+        "version": h.version, "release": h.release, "machine": "svm-helper", "address": "10.20.0.30", "vm": "", "since": now - 3 * 86400, "last_look": now - 30,
         "claude": true, "review": { "on": true, "last": now - 2 * 86400 },
         "advice": { "on": true, "last": advice.at, "request": advice.request, "bad": bad, "warn": warn }, "watching": 2, "copy": 1, "requests": 1, "updates": 1,
     });
@@ -5757,6 +5775,8 @@ pub struct DemoConnection {
     pub ssh_log: Mutex<Vec<String>>,
     /// Servers whose SSH refuses to be switched, "on" or "off" (tests).
     pub ssh_refuse: Mutex<Vec<(String, String)>>,
+    /// The SSH timeout the pretend servers have (they share one).
+    pub ssh_timeout_now: Mutex<i64>,
     /// Servers that had their updates installed through SSH, beta ones included.
     pub beta_installed: Mutex<Vec<String>>,
 }
@@ -5971,7 +5991,7 @@ impl DemoConnection {
             uuid: demo_uuid(),
             name: name.into(),
             hostname: name.into(),
-            description: if master { "Pool coordinator".into() } else { "Pool member".into() },
+            description: if master { "Pool master".into() } else { "Pool member".into() },
             address: addr.into(),
             version: "8.3.0".into(),
             cpu_model: "Example 16-core processor @ 2.9 GHz".into(),
@@ -6311,9 +6331,9 @@ impl DemoConnection {
             x.to_json()
         };
         let advice = if helped { demo_advice(&d, 0, "") } else { String::new() };
-        let version = if std::env::var("SVM_DEMO_HELPER_OLD").is_ok() { "2.2.0".to_string() } else { crate::helper::LATEST.to_string() };
-        let helper = DemoHelper { vm: helped, version, settings: helper_settings, advice, test: None, notes: String::new(), checking: None };
-        DemoConnection { data: Mutex::new(d), helper: Mutex::new(helper), updates: Mutex::new(found), alerts: Mutex::new(alerts), upgrade_ready: Mutex::new(vec![]), late: Mutex::new(vec![]), installed: Mutex::new(vec![]), fail_install: Mutex::new(vec![]), fail_eject: Mutex::new(vec![]), fail_ssh: Mutex::new(vec![]), lose_ssh: Mutex::new(vec![]), ha_on: Mutex::new(std::env::var("SVM_DEMO_HA").is_ok()), ha_log: Mutex::new(vec![]), fail_ha_enable: Mutex::new(false), stuck_extra: Mutex::new(vec![]), no_clean: Mutex::new(vec![]), beta_installed: Mutex::new(vec![]), ssh_log: Mutex::new(vec![]), ssh_refuse: Mutex::new(vec![]) }
+        let release = if std::env::var("SVM_DEMO_HELPER_OLD").is_ok() { demo_older_release(crate::helper::LATEST) } else { crate::helper::LATEST.to_string() };
+        let helper = DemoHelper { vm: helped, version: crate::helper::LATEST.to_string(), release, settings: helper_settings, advice, test: None, notes: String::new(), checking: None };
+        DemoConnection { data: Mutex::new(d), helper: Mutex::new(helper), updates: Mutex::new(found), alerts: Mutex::new(alerts), upgrade_ready: Mutex::new(vec![]), late: Mutex::new(vec![]), installed: Mutex::new(vec![]), fail_install: Mutex::new(vec![]), fail_eject: Mutex::new(vec![]), fail_ssh: Mutex::new(vec![]), lose_ssh: Mutex::new(vec![]), ha_on: Mutex::new(std::env::var("SVM_DEMO_HA").is_ok()), ha_log: Mutex::new(vec![]), fail_ha_enable: Mutex::new(false), stuck_extra: Mutex::new(vec![]), no_clean: Mutex::new(vec![]), beta_installed: Mutex::new(vec![]), ssh_log: Mutex::new(vec![]), ssh_refuse: Mutex::new(vec![]), ssh_timeout_now: Mutex::new(0) }
     }
 
     /// New VM from one of the user's templates: the calls a real server gets, with made-up answers.
@@ -6455,7 +6475,7 @@ fn demo_alerts(d: &PoolData) -> (Vec<XenMessage>, HashMap<String, String>, (Stri
         msg(3, "VM_CRASHED", 2, "VM", "vm-mail", 26 * 3600, "The VM crashed and was restarted (actions_after_crash: restart)".into()),
         msg(4, "HOST_SERVER_CERTIFICATE_EXPIRING_30", 3, "Host", "host-a", 2 * 86_400 + 3 * 3600, "The TLS server certificate is expiring soon. Refresh it before it expires.".into()),
         msg(5, "VM_SNAPSHOTTED", 5, "VM", "vm-web", 2 * 86_400 + 7 * 3600, "Snapshot 'Before nginx 1.26' was taken".into()),
-        msg(6, "POOL_MASTER_TRANSITION", 4, "Host", "host-a", 5 * 86_400, "This host is now the pool coordinator".into()),
+        msg(6, "POOL_MASTER_TRANSITION", 4, "Host", "host-a", 5 * 86_400, "This host is now the pool master".into()),
         // the snapshot schedules' (as the server's vmss plugin writes them): last night's went
         // well; the database's last hour's didn't (its storage full), after it last ran well
         msg(7, "VMSS_SNAPSHOT_SUCCEEDED", 5, "VMSS", "vmss-nightly", 6 * 3600 + 19 * 60, "VMSS_SNAPSHOT_SUCCEEDED".into()),
@@ -7146,7 +7166,7 @@ impl Connection for DemoConnection {
         self.data.lock().unwrap().host(host).and_then(|h| h.ssh)
     }
     fn ssh_timeout(&self, _host: &str) -> Result<i64, ApiError> {
-        Ok(0)
+        Ok(*self.ssh_timeout_now.lock().unwrap())
     }
     fn ssh_set(&self, host: &str, on: bool, timeout: i64) -> Result<(), ApiError> {
         let word = if on { "on" } else { "off" };
@@ -7157,6 +7177,7 @@ impl Connection for DemoConnection {
         if let Some(h) = self.data.lock().unwrap().hosts.iter_mut().find(|h| h.rref == host) {
             h.ssh = Some(on);
         }
+        *self.ssh_timeout_now.lock().unwrap() = timeout;
         self.ssh_log.lock().unwrap().push(format!("{} {} {}", host, word, timeout));
         Ok(())
     }
@@ -8548,7 +8569,7 @@ impl Connection for DemoConnection {
         match what {
             "advice" => h.checking = Some((now, Instant::now())),
             "test" => h.test = Some(now),
-            "update" => h.version = crate::helper::LATEST.to_string(),
+            "update" => h.release = crate::helper::LATEST.to_string(),
             _ => {}
         }
         Ok(())
@@ -8595,6 +8616,26 @@ impl Connection for DemoConnection {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_demos_old_helper_is_older_than_the_one_this_app_comes_with_and_update_it_makes_it_current() {
+        use crate::helper::{older, VmStatus, LATEST};
+        for latest in [LATEST, "0.3.1", "0.3.0", "1.0.0", "0.0.1", "2.10.4"] {
+            assert!(older(&demo_older_release(latest), latest), "{} -> {}", latest, demo_older_release(latest));
+        }
+        let c = DemoConnection::new();
+        {
+            let mut h = c.helper.lock().unwrap();
+            h.vm = true;
+            h.release = demo_older_release(LATEST);
+        }
+        let status = |c: &DemoConnection| VmStatus::parse(&c.helper_state().unwrap().0).unwrap();
+        let old = status(&c);
+        assert!(old.old() && old.updates, "an old helper that updates itself is offered Update it");
+        c.helper_ask("update", 1000, false).unwrap();
+        let now = status(&c);
+        assert!(!now.old() && now.release == LATEST, "{}", now.release);
+    }
 
     /// An rrd_updates answer (JSON) with one VM's CPU at each time, up to `end`.
     fn rrd_answer(legend: &[&str], end: i64, rows: &[(i64, f64)]) -> String {
@@ -9692,7 +9733,7 @@ mod tests {
         let (c, pool) = fake_pool(&[]);
         let r = c.reconnect_sr("sr", None, &Live::new()).unwrap();
         assert!(r.held.is_none() && r.address.is_none(), "{:?}", r);
-        assert_eq!(r.mounts.iter().map(|m| (m.0.as_str(), m.1.is_ok())).collect::<Vec<_>>(), vec![("tico", true), ("godofredo", true)], "the coordinator first");
+        assert_eq!(r.mounts.iter().map(|m| (m.0.as_str(), m.1.is_ok())).collect::<Vec<_>>(), vec![("tico", true), ("godofredo", true)], "the master first");
         let p = pool.lock().unwrap();
         assert!(p.pbds.iter().all(|x| x.2), "mounted everywhere again");
         // the stuck rescan stopped first; the member let go before the coordinator
@@ -9789,7 +9830,7 @@ mod tests {
         let (c, pool) = fake_pool(&[]);
         let r = c.reconnect_sr("sr", Some("gone"), &Live::new()).unwrap();
         assert!(r.held.is_none() && r.address.is_none());
-        assert_eq!(r.mounts.len(), 1, "the coordinator's failed: the members aren't tried");
+        assert_eq!(r.mounts.len(), 1, "the master's failed: the members aren't tried");
         assert!(r.mounts[0].1.is_err());
         let p = pool.lock().unwrap();
         assert!(p.pbds.iter().all(|x| !x.2 && s(&x.3, "server") == "gone"));
@@ -9808,7 +9849,7 @@ mod tests {
         set_links(&|l| l.iter_mut().for_each(|x| x.1 = false));
         let t = trouble().unwrap();
         assert!(t.nowhere && !t.detached);
-        assert_eq!(t.missing, vec!["host-a".to_string(), "host-b".to_string()], "the coordinator first");
+        assert_eq!(t.missing, vec!["host-a".to_string(), "host-b".to_string()], "the master first");
         let tried = c.repair_sr("sr-iso").unwrap();
         assert_eq!(tried.iter().map(|t| (t.0.as_str(), t.1.is_ok())).collect::<Vec<_>>(), vec![("demo-host-01", true), ("demo-host-02", true)]);
         assert_eq!(trouble(), None);

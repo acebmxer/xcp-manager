@@ -27,15 +27,22 @@ mod movevm;
 mod newnet;
 mod newsr;
 mod newvm;
+mod openin;
 mod pins;
+mod place;
 mod pool_update;
 mod pool_upgrade;
 mod scrollback;
+mod shot;
 mod secrets;
 mod shown;
 mod single;
 mod ssh;
+mod sshkey;
 mod sshswitch;
+mod termbox;
+mod termlogins;
+mod terminal;
 mod theme;
 mod update;
 mod update_pkg;
@@ -54,7 +61,7 @@ struct Args {
     show: String,
     theme: Option<theme::ThemeMode>,
     sidebar_open: Option<bool>,
-    /// The screenshot window's width: 760 (the app's least, to check a tight layout) to 2560.
+    /// The screenshot window's width: 760 (narrower than the window can be, to check a tight layout) to 2560.
     width: f32,
     /// Its height: 480 to 1600 (740 by default), to see the bottom of a long page.
     height: f32,
@@ -74,11 +81,14 @@ fn main() -> eframe::Result {
     }
     // asked by ssh for a password (see ssh.rs): say it, and end
     if std::env::var_os(ssh::ASKPASS).is_some() {
-        if let Ok(p) = std::env::var(ssh::ASKPASS_SECRET) {
+        // (ssh gives the question as its argument)
+        if let Some(p) = ssh::answer(&std::env::args().nth(1).unwrap_or_default()) {
             println!("{}", p);
         }
         return Ok(());
     }
+    // (what a crash left of an SSH key's files)
+    sshkey::sweep();
     // --screenshot <file.png>: start with the demo server, draw about 120 frames, save the window, exit.
     // --show home|welcome|objects|networks|storage|isos|search|logs|vm|console|add-server|confirm|about|iso|
     // iso-advanced|iso-error|iso-disconnect|iso-describe|iso-upload|
@@ -167,16 +177,18 @@ fn main() -> eframe::Result {
     conn::VIEW_ONLY.store(shot.is_none() && app::saved_view_only(), std::sync::atomic::Ordering::Relaxed);
 
     // (a screenshot never reads the saved size: it has its own)
-    let opening = if shot.is_some() { [1180.0, 740.0] } else { app::opening_size() };
+    let (opening, place, least) = if shot.is_some() { ([1180.0, 740.0], None, [760.0, 480.0]) } else { app::opening() };
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size(opening)
-        .with_min_inner_size([app::WINDOW_LEAST.0, app::WINDOW_LEAST.1])
+        .with_min_inner_size(least)
         .with_title("xcp-manager")
         // Wayland app id / X11 class: matches packaging/xcp-manager.desktop (Hyprland, GNOME, KDE)
         .with_app_id("xcp-manager")
         // the window's and taskbar's icon (packaging/xcp-manager.svg at 256 px): without one,
         // eframe shows its own "e"
         .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../packaging/xcp-manager.png")).expect("the app's icon"));
+    // (and where it was, if that is still on a screen)
+    viewport = place::set(viewport, place, opening);
     if shot.is_some() {
         // never take focus during a check; on Windows also sit behind other windows (it still draws there).
         // A fixed size, so tiling window managers float it and every screenshot comes out the same.

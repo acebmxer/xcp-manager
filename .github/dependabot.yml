@@ -20,6 +20,12 @@ updates:
     # Only patch updates go in one pull request; a new minor or major version of a crate gets its
     # own, so one that needs code changes doesn't hold the others back.
     groups:
+      # The window library and its graphics library only work as a matching pair (egui-wgpu draws
+      # with one version of wgpu, and our wgpu line only picks its backends), so they come together.
+      # A new version of either is a pull request of its own that needs code changes and a look at
+      # how everything is drawn. Listed first: a crate goes to the first group that matches it.
+      window:
+        patterns: ["eframe", "egui*", "wgpu"]
       crates:
         patterns: ["*"]
         update-types: ["patch"]

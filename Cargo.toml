@@ -1,6 +1,6 @@
 [package]
 name = "xcp-manager"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "A simple desktop console for XCP-ng pools and their VMs' screens (Linux, Windows, macOS)"
 license = "MIT"
@@ -16,7 +16,7 @@ path = "src/main.rs"
 eframe = { version = "0.32", default-features = false, features = ["default_fonts", "wgpu", "glow", "accesskit", "wayland", "x11"] }
 ureq = { version = "2", default-features = false, features = ["native-tls"] }
 native-tls = "0.2"
-sha2 = "0.10" # servers' certificates, pinned by their SHA-256 (pins.rs)
+sha2 = "0.11" # servers' certificates, pinned by their SHA-256 (pins.rs)
 serde_json = "1"
 flate2 = "1" # the VM console's ZRLE pictures
 # saved passwords live in the system's keychain: Secret Service (GNOME Keyring, KWallet, KeePassXC)
@@ -29,6 +29,8 @@ tar = { version = "0.4", default-features = false } # reads and writes .xva arch
 ruzstd = "0.9" # reads what a .xva compressed with zstd holds, before it is imported
 roxmltree = "0.21" # reads .ovf descriptors (VM Conversion)
 minisign-verify = "0.3.0"
+portable-pty = "0.9" # the SSH terminal: ssh on a pseudo-terminal (terminal.rs)
+vt100 = "0.18" # the terminal's screen: what ssh prints, as a grid of cells (terminal.rs)
 
 [build-dependencies]
 # puts the icon into the Windows .exe (build.rs)
@@ -38,9 +40,11 @@ winresource = "0.1"
 # DirectX 12 (it also has a software fallback, WARP, for computers without a graphics driver).
 [target.'cfg(target_os = "linux")'.dependencies]
 wgpu = { version = "25.0", default-features = false, features = ["vulkan", "gles", "wgsl"] }
+zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] } # KDE on Wayland: asks KWin where the window is, and puts it back (place.rs)
 
 [target.'cfg(windows)'.dependencies]
 wgpu = { version = "25.0", default-features = false, features = ["dx12", "wgsl"] }
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] } # the screens' area (place.rs)
 
 [target.'cfg(target_os = "macos")'.dependencies]
 winit = "0.30"

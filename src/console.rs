@@ -11,12 +11,13 @@
 //! when text is selected with the mouse, a Windows VM with guest tools when something is
 //! copied there) comes onto this computer's, only within seconds of a key or a click on the
 //! console (a VM can't fill this computer's clipboard while you're elsewhere), without control
-//! characters, and up to 1 MB. This computer's never goes to the VM by a key: Ctrl+V
-//! and Ctrl+Shift+V reach the VM as keys (the first time, a note says where to paste ours). It goes
-//! only when asked, from the Actions menu: "Type the clipboard" types it, a key for each character;
-//! on a Windows VM with guest tools, "Paste the clipboard" gives it to them (ClientCutText, which
-//! XCP-ng's QEMU hands its guest tools) and presses Ctrl+V. Older guest tools, and the login screen,
-//! don't take it, and nothing tells: a note says to type it then.
+//! characters, and up to 1 MB. This computer's goes to the VM only when asked, by Ctrl+Shift+V or
+//! from the Actions menu (Ctrl+V reaches the VM as a key, for its own clipboard: the first time, a
+//! note says how to paste ours): "Type the clipboard" types it, a key for each character; on a
+//! Windows VM with guest tools, "Paste the clipboard" gives it to them (ClientCutText, which
+//! XCP-ng's QEMU hands its guest tools) and presses Ctrl+V. Ctrl+Shift+V does the second where
+//! there are guest tools, else the first. Older guest tools, and the login screen, don't take it,
+//! and nothing tells: a note says to type it then.
 
 use crate::app::{dialog_button, Look};
 use crate::conn::{Connection, ConsoleStream};
@@ -1606,7 +1607,7 @@ fn scancode(k: Key) -> Option<u32> {
 /// click or drag there), and back to the window when the pointer leaves, unless a mouse button is
 /// still held. Hovering doesn't take it from a text box being typed in; a click does. With a dialog
 /// open (`allow` false) the VM never has it.
-fn follow_pointer(ui: &Ui, resp: &egui::Response, focused: bool, allow: bool) {
+pub(crate) fn follow_pointer(ui: &Ui, resp: &egui::Response, focused: bool, allow: bool) {
     if !allow {
         if focused {
             ui.memory_mut(|m| m.surrender_focus(resp.id));
@@ -1626,7 +1627,7 @@ fn follow_pointer(ui: &Ui, resp: &egui::Response, focused: bool, allow: bool) {
 }
 
 /// Tab, arrows and Escape belong to the VM while it has the keyboard.
-fn keep_keys(ui: &Ui, id: egui::Id) {
+pub(crate) fn keep_keys(ui: &Ui, id: egui::Id) {
     ui.memory_mut(|m| m.set_focus_lock_filter(id, egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true }));
 }
 
@@ -1762,8 +1763,11 @@ pub struct ConsoleView {
     paste: Option<(Paste, u8)>,
     /// This frame's Paste event was that one.
     paste_taken: bool,
-    /// Ctrl+V went to the VM as keys and the note on how to paste this computer's was shown.
+    /// Ctrl+V went to the VM as a key and the note on how to paste this computer's was shown.
     paste_hint_shown: bool,
+    /// Ctrl+Shift+V pasted this computer's clipboard and its V isn't back up yet (if it isn't
+    /// back up by then, the clipboard had no text).
+    shortcut_pasted: bool,
     /// Text to type, once no key is held any more.
     to_type: Option<String>,
     /// The console's clipboard as last copied here, and when the connection came (the VM may tell
@@ -1838,6 +1842,7 @@ impl ConsoleView {
             paste: None,
             paste_taken: false,
             paste_hint_shown: false,
+            shortcut_pasted: false,
             to_type: None,
             shared_clip: None,
             connected_at: None,
@@ -2064,26 +2069,47 @@ impl ConsoleView {
             match text {
                 Some(t) => {
                     self.paste_taken = true;
-                    match mode {
-                        Paste::Give if self.demo.is_none() => {
-                            // the VM Tools may not take it (older ones, a locked or login screen),
-                            // and nothing tells when they don't: say what to do then
-                            self.show_note("Nothing pasted? Older VM Tools and the login screen can't take it: use Type the clipboard.");
-                            self.give(&t);
-                        }
-                        _ => self.type_text_later(t),
-                    }
+                    self.apply_paste(mode, t);
                 }
                 None if waited < 3 => {
                     self.paste = Some((mode, waited + 1));
                     ctx.request_repaint();
                 }
-                None => self.show_note(if mode == Paste::Type { "The clipboard has no text to type." } else { "The clipboard has no text to paste." }),
+                None => self.show_no_text(mode),
             }
         }
         if self.to_type.is_some() && ui.input(|i| i.keys_down.is_empty() && i.modifiers.is_none()) {
             let text = self.to_type.take().unwrap_or_default();
             self.type_now(&text);
+        }
+    }
+
+    /// This computer's clipboard text `t`, given to the VM's VM Tools (`Paste::Give`) or typed
+    /// (`Paste::Type`): what the Actions menu and Ctrl+Shift+V both do with it.
+    fn apply_paste(&mut self, mode: Paste, t: String) {
+        match mode {
+            Paste::Give if self.demo.is_none() => {
+                // the VM Tools may not take it (older ones, a locked or login screen),
+                // and nothing tells when they don't: say what to do then
+                self.show_note("Nothing pasted? Older VM Tools and the login screen can't take it: use Type the clipboard.");
+                self.give(&t);
+            }
+            _ => self.type_text_later(t),
+        }
+    }
+
+    /// What's said when the clipboard has no text (it's empty, or holds a picture).
+    fn show_no_text(&mut self, mode: Paste) {
+        self.show_note(if mode == Paste::Type { "The clipboard has no text to type." } else { "The clipboard has no text to paste." });
+    }
+
+    /// What Ctrl+Shift+V does here: the same as Paste the clipboard with VM Tools, else as Type
+    /// the clipboard.
+    fn shortcut_mode(&self) -> Paste {
+        if self.vm_tools {
+            Paste::Give
+        } else {
+            Paste::Type
         }
     }
 
@@ -2263,6 +2289,15 @@ impl ConsoleView {
         }
     }
 
+    /// The VM's screen as it is now (the live one, also while the window is scrolled back up a text
+    /// console's history), for Screenshot; None before its first picture came.
+    pub fn picture(&self) -> Option<egui::ColorImage> {
+        let r = self.remote.as_ref()?;
+        let sh = r.shared.lock().unwrap();
+        let sc = sh.screen.as_ref().filter(|s| s.width > 0 && s.height > 0 && s.frame.len() == s.width * s.height * 4)?;
+        Some(egui::ColorImage::from_rgba_unmultiplied([sc.width, sc.height], &sc.frame))
+    }
+
     /// Copies a changed screen into the texture the window draws.
     fn upload(&mut self, ctx: &egui::Context) {
         let Some(r) = &self.remote else { return };
@@ -2421,7 +2456,17 @@ impl ConsoleView {
                     self.back = 0;
                 }
                 match e {
+                    // Ctrl+Shift+V's V coming back up: the VM never had it pressed (see Paste below);
+                    // with no text on the clipboard, no Paste came, so that's said here
+                    Event::Key { key: Key::V, pressed: false, modifiers, .. } if modifiers.command && modifiers.shift => {
+                        if !std::mem::take(&mut self.shortcut_pasted) {
+                            self.show_no_text(self.shortcut_mode());
+                        }
+                    }
                     Event::Key { key, physical_key, pressed, modifiers, .. } => {
+                        if key == Key::V && !pressed {
+                            self.shortcut_pasted = false;
+                        }
                         self.sync_mods(modifiers);
                         let keysym = special_keysym(key).or_else(|| key_char(key).map(char_keysym)).unwrap_or(0);
                         if scancodes {
@@ -2455,15 +2500,23 @@ impl ConsoleView {
                     Event::Cut => self.tap('x' as u32, if scancodes { 0x2d } else { 0 }),
                     // (the clipboard Type the clipboard asked for: it's typed, not a key)
                     Event::Paste(_) if self.paste_taken => {}
-                    // Ctrl+V and Ctrl+Shift+V never paste this computer's clipboard: the VM gets
-                    // the keys, for its own clipboard; the first time, a note says where ours is
+                    // Ctrl+Shift+V pastes this computer's clipboard: as Paste the clipboard does with
+                    // VM Tools, else as Type the clipboard does. The keys don't go to the VM: the
+                    // Ctrl and Shift it has are let go first, so nothing typed after is changed.
+                    Event::Paste(t) if mods.command && mods.shift => {
+                        self.shortcut_pasted = true;
+                        self.sync_mods(Modifiers::NONE);
+                        self.apply_paste(self.shortcut_mode(), t);
+                    }
+                    // Ctrl+V never pastes this computer's clipboard: the VM gets the key, for its
+                    // own clipboard; the first time, a note says where ours is
                     Event::Paste(_) => {
                         self.tap('v' as u32, if scancodes { 0x2f } else { 0 });
                         if !std::mem::replace(&mut self.paste_hint_shown, true) {
                             self.show_note(if self.vm_tools {
-                                "Ctrl+V pastes the VM's own clipboard. Yours: Actions › Paste or Type the clipboard."
+                                "Ctrl+V pastes the VM's own clipboard. Yours: Ctrl+Shift+V, or Actions › Paste the clipboard."
                             } else {
-                                "Ctrl+V pastes the VM's own clipboard. Yours: Actions › Type the clipboard."
+                                "Ctrl+V pastes the VM's own clipboard. Yours: Ctrl+Shift+V, or Actions › Type the clipboard."
                             });
                         }
                     }
@@ -2594,6 +2647,28 @@ impl Drop for ConsoleView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn demo_view() -> ConsoleView {
+        ConsoleView::new(1, "vm".into(), "vm", "linux", Arc::new(crate::conn::DemoConnection::new()), egui::Context::default())
+    }
+
+    #[test]
+    fn ctrl_shift_v_pastes_with_vm_tools_and_types_without() {
+        let mut v = demo_view();
+        v.vm_tools = false;
+        assert_eq!(v.shortcut_mode(), Paste::Type);
+        v.vm_tools = true;
+        assert_eq!(v.shortcut_mode(), Paste::Give);
+    }
+
+    #[test]
+    fn no_text_on_the_clipboard_says_so_in_the_words_of_the_mode() {
+        let mut v = demo_view();
+        v.show_no_text(Paste::Type);
+        assert_eq!(v.note.as_ref().map(|n| n.0.as_str()), Some("The clipboard has no text to type."));
+        v.show_no_text(Paste::Give);
+        assert_eq!(v.note.as_ref().map(|n| n.0.as_str()), Some("The clipboard has no text to paste."));
+    }
 
     #[test]
     fn a_quiet_console_is_asked_then_given_up_on() {

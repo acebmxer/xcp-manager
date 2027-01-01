@@ -818,7 +818,7 @@ mod tests {
         assert_eq!(after, b"old");
         // a signed file that isn't a program
         let page = b"<html>not found</html>".to_vec();
-        let sums = format!("{:x}  {}\n", Sha256::digest(&page), NAME);
+        let sums = format!("{}  {}\n", crate::pins::fingerprint(&page), NAME);
         assert!(verify_sums(sums.as_bytes(), SIG_BETA, "v0.1.0-beta.5", TEST_KEY).is_err());
         let dir = scratch("page");
         let target = dir.join("a.AppImage");

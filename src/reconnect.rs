@@ -179,7 +179,7 @@ impl ReconnectDialog {
             let steps = [
                 "Stops what the pool is still doing to it, such as a rescan waiting for it.".to_string(),
                 format!("Unmounts it from {}, one at a time.", order),
-                "Mounts it again, on the pool's coordinator first, then on the others.".to_string(),
+                "Mounts it again, on the pool's master first, then on the others.".to_string(),
                 format!("A server still waiting for the share at its old address doesn't let go of it: {}.", free),
             ];
             for (i, s) in steps.iter().enumerate() {
@@ -217,7 +217,7 @@ impl ReconnectDialog {
                     Stage::Unmounting if l.stop => "Stopping: the servers it was taken off get it back.".to_string(),
                     Stage::Unmounting => "Each server unmounts it, one at a time.".to_string(),
                     Stage::Readdressing => format!("Giving it the new address, {}…{}", self.asked.as_deref().unwrap_or(""), took),
-                    Stage::Mounting => "Mounting it again on each server, the coordinator first.".to_string(),
+                    Stage::Mounting => "Mounting it again on each server, the master first.".to_string(),
                     Stage::Ended => "Finishing…".to_string(),
                 };
                 (format!("Reconnecting '{}'…", self.name), text)
@@ -396,7 +396,7 @@ fn server_row(ui: &mut Ui, pal: &Pal, x: &LiveServer, freeing: bool, over: bool,
         }
         ui.label(egui::RichText::new(&x.name).color(pal.ink));
         if x.coordinator {
-            ui.label(egui::RichText::new("coordinator").size(12.0).color(pal.ink_faint));
+            ui.label(egui::RichText::new("master").size(12.0).color(pal.ink_faint));
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(egui::RichText::new(words).size(12.5).color(ink));

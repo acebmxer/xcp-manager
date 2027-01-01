@@ -83,8 +83,10 @@ fn pool_checklist(ui: &mut Ui, pal: &Pal, sid: u32, name: &str, many: bool, v: O
     }
     let Some(st) = v.status() else { return };
     let checking = v.asked_advice.is_some();
-    if super::helper_page::update_card(ui, pal, st, v) {
-        out.push(Intent::HelperUpdate(sid));
+    match super::helper_page::update_card(ui, pal, st, v) {
+        Some(super::helper_page::CardDid::Update) => out.push(Intent::HelperUpdate(sid)),
+        Some(super::helper_page::CardDid::Close) => out.push(Intent::HelperNoteClose(sid)),
+        None => {}
     }
     if st.old() || v.asked_update.is_some() || v.update_note.is_some() {
         ui.add_space(12.0);

@@ -98,4 +98,6 @@ report a security problem, see [SECURITY.md](SECURITY.md).
 ## License
 
 [MIT](LICENSE). The built-in Inter font is under the
-[SIL Open Font License](assets/fonts/LICENSE-Inter.txt).
+[SIL Open Font License](assets/fonts/LICENSE-Inter.txt). The built-in icon font for the
+terminal (Symbols Nerd Font Mono) holds icon sets under several licenses, named in
+[its license file](assets/fonts/LICENSE-NerdFontsSymbols.txt).

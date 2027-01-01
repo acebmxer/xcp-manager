@@ -43,10 +43,10 @@ impl App {
 
     /// Opens a tool's dialog (or its question).
     pub(super) fn open_tool(&mut self, intent: Intent) {
-        let host_of = |s: &ServerEntry, h: &str| s.data.as_ref().and_then(|d| d.host(h)).map(|x| (x.name.clone(), x.address.clone(), x.is_master, d_is_pool(s)));
+        let host_of = |s: &ServerEntry, h: &str| s.data.as_ref().and_then(|d| d.host(h)).map(|x| (x.name.clone(), x.address.clone(), x.is_master));
         match intent {
             Intent::AskToolstack(sid, host) => {
-                let Some((name, _, coordinator, _)) = self.server(sid).and_then(|s| host_of(s, &host)) else { return };
+                let Some((name, _, coordinator)) = self.server(sid).and_then(|s| host_of(s, &host)) else { return };
                 self.dialog = Dialog::ConfirmToolstack { sid, host, name, coordinator };
             }
             Intent::AskRenewCert(sid, host, internal, msg) => {
@@ -85,7 +85,7 @@ impl App {
                 let mut action = ToolAction::None;
                 dialog_window(ctx, "Restart Toolstack").show(ctx, |ui| {
                     ui.set_width(440.0);
-                    let pool = if *coordinator { " Nor does the pool, through it, as it's the coordinator: this app connects again by itself." } else { "" };
+                    let pool = if *coordinator { " Nor does the pool, through it, as it's the master: this app connects again by itself." } else { "" };
                     let text = format!(
                         "Restart the toolstack of '{}'?\n\nIts management (xapi) starts again: its VMs keep running, but it doesn't answer for a minute or so.{}\n\nIt helps when the server misbehaves: tasks that never end, VMs that won't start or stop.",
                         name, pool
@@ -360,11 +360,6 @@ impl App {
             self.keep_password(&h, &u, Some(new.clone()));
         }
     }
-}
-
-/// Whether a server entry's pool has more than one server.
-fn d_is_pool(s: &ServerEntry) -> bool {
-    s.data.as_ref().map_or(false, |d| d.is_pool())
 }
 
 /// Why a tool's job failed, in plain words where the server's answer is a known one.

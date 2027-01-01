@@ -35,9 +35,10 @@ cargo test --locked
 (cd helper-vm && ruff check . && python3 -m unittest discover -s tests)
 ```
 
-CI runs the same checks. It also builds every package on each push, installs and
-starts it on the distros it is for (`scripts/smoke_test.sh`), and runs ShellCheck and
-shfmt on the shell scripts, `cargo audit` and a security scan of the files.
+CI runs the same checks on each push, with ShellCheck and shfmt on the shell scripts,
+`cargo audit` and a security scan of the files. A pull request into `main`, and a manual run, also builds
+every package and installs and starts it on the distros it is for
+(`scripts/smoke_test.sh`); a release or a beta builds them too.
 
 Please don't run `cargo fmt` or `ruff format` over existing code: fixes from Simple VM
 Manager are still brought in, and a new layout would make them stop fitting.

@@ -1,7 +1,7 @@
 # xcp-manager and XenCenter
 
 What xcp-manager does next to XenCenter, a Windows console for XenServer that also works with
-XCP-ng, as of xcp-manager **0.1.0 beta 7** (December 2026). xcp-manager works with XCP-ng pools
+XCP-ng, as of xcp-manager **0.2.0** (January 2027). xcp-manager works with XCP-ng pools
 only (tested on 8.3) and covers what a small or home pool uses most; the big-pool features (high
 availability, Workload Balancing, Active Directory…) are left to XenCenter. The xcp-manager column
 was checked against the code; the XenCenter column is kept from the XenCenter 2026.6.0 manual, as
@@ -27,14 +27,14 @@ Spotted a mistake? [Open an issue](https://github.com/acebmxer/xcp-manager/issue
 
 | | xcp-manager | XenCenter |
 |---|:---:|:---:|
-| Connect to a pool (its other servers lead to the coordinator) | ✅ | ✅ |
+| Connect to a pool (its other servers lead to the master) | ✅ | ✅ |
 | Overview: servers, VMs, load, capacity | ✅ | ✅ |
 | Install updates: one server, or the whole pool one server at a time, its VMs moved off first and its high availability turned off and back on | ✅ | ✅ |
 | Schedule them for a day and time | ✅ | ❌ |
 | Change every server's root password | ✅ | ✅ |
 | Server status report, for support | ✅ | ✅ |
 | Create a pool; add or remove a server | ❌ | ✅ |
-| Make another server the coordinator | ❌ | ✅ |
+| Make another server the master | ❌ | ✅ |
 | High availability | ❌ | ✅ |
 | Workload Balancing | ❌ | ✅ |
 | Disaster recovery | ❌ | ✅ |
@@ -51,7 +51,7 @@ Spotted a mistake? [Open an issue](https://github.com/acebmxer/xcp-manager/issue
 | Restart the toolstack | ✅ | ✅ |
 | Back up and restore | ✅ | ✅ |
 | Its text console | ✅ | ✅ |
-| Turn SSH access on or off | ❌⁵ | ✅ |
+| Turn SSH access on or off | ✅⁵ | ✅ |
 | IP address, DNS and hostname | ✅ | ✅ |
 | Renew its certificate | ✅ | ✅ |
 | Its USB devices, and the VM each is passed to | ✅ | ✅ |
@@ -174,7 +174,9 @@ Spotted a mistake? [Open an issue](https://github.com/acebmxer/xcp-manager/issue
 3. While the app is open; always, with the Helper VM.
 4. Built, but not tried on a real pool yet. Other rows come from the original app and haven't all
    been tried on XCP-ng yet.
-5. The app switches SSH on by itself where it needs it (to look at a server's disks for *Whole
-   disk*, and for beta updates), after asking, and off again. There's no switch for it to use by hand.
+5. Switch SSH On and Switch SSH Off are in a server's Actions. The app also switches SSH on by itself where it needs it
+   (to look at a server's disks for *Whole disk*, for beta updates, and for a server's Terminal), after asking,
+   and off again. Switching SSH on and off by hand, and for a server's Terminal, was tried on a real pool on
+   Linux; not on Windows, and not the server's 1 hour timeout running out.
 6. The app doesn't install them. The generalize script (Make Template shows its command) installs
    the guest agent from the guest tools ISO in the DVD drive, or from the system's package.

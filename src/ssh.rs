@@ -8,36 +8,92 @@ use std::time::{Duration, Instant};
 /// The environment variables that make this app answer `ssh`'s password question (see main.rs).
 pub const ASKPASS: &str = "SVM_ASKPASS";
 pub const ASKPASS_SECRET: &str = "SVM_ASKPASS_SECRET";
+/// What ssh's passphrase question (for a key) is answered with.
+pub const ASKPASS_PASSPHRASE: &str = "SVM_ASKPASS_PASSPHRASE";
+
+/// What this program answers to ssh's question `prompt`: the passphrase for the question about a
+/// key's, else the password (each from the environment `login` made).
+pub fn answer(prompt: &str) -> Option<String> {
+    let var = if prompt.to_lowercase().contains("passphrase") { ASKPASS_PASSPHRASE } else { ASKPASS_SECRET };
+    std::env::var(var).ok()
+}
 
 /// How long `run` waits for its command.
 const RUN_LIMIT: Duration = Duration::from_secs(60);
 
-/// Runs `remote` on `host` with the system's ssh, logging in with the password: ssh asks this
-/// same program for it (SSH_ASKPASS), which prints it from its environment. The machine's key is
-/// taken the first time and checked after (in `known`, a file of the app's own).
-pub fn spawn(host: &str, user: &str, password: &str, remote: &str, known: &str) -> Result<Child, String> {
+/// What every ssh of this app is started with, whether it runs a command (`spawn`) or is a
+/// terminal (terminal.rs): its options, and the environment that makes ssh ask this same program
+/// for the password (SSH_ASKPASS), which prints it from its environment, so it never is on a
+/// command line. The machine's key is taken the first time and checked after (in `known`, a file
+/// of the app's own). Refused while View only is on.
+///
+/// With a `key` (its files made by sshkey.rs; `passphrase` is its passphrase, "" for none) ssh tries
+/// that key first, and the password after it if there is one; without, only the password.
+pub fn login(password: &str, passphrase: &str, key: Option<&crate::sshkey::TempKey>, known: &str) -> Result<(Vec<String>, Vec<(String, String)>), String> {
     crate::conn::may_change().map_err(|e| e.message())?;
     let exe = crate::update::this_program().map_err(|e| format!("Can't find this program to answer ssh: {}", e))?;
-    let known = crate::app::config_dir().map(|d| d.join(known)).map(|p| {
-        if let Some(d) = p.parent() {
-            let _ = std::fs::create_dir_all(d);
+    let mut args: Vec<String> = ["-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=30", "-o", "NumberOfPasswordPrompts=1"].iter().map(|a| a.to_string()).collect();
+    match key {
+        Some(k) => {
+            args.extend(["-o", "PreferredAuthentications=publickey,password,keyboard-interactive"].iter().map(|a| a.to_string()));
+            args.extend(k.ssh_args());
         }
-        p.display().to_string()
-    });
-    let mut c = Command::new("ssh");
-    c.args(["-T", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=30", "-o", "NumberOfPasswordPrompts=1"]);
-    c.args(["-o", "PubkeyAuthentication=no", "-o", "PreferredAuthentications=password,keyboard-interactive"]);
-    if let Some(k) = known {
-        c.arg("-o").arg(format!("UserKnownHostsFile={}", k));
+        None => args.extend(["-o", "PubkeyAuthentication=no", "-o", "PreferredAuthentications=password,keyboard-interactive"].iter().map(|a| a.to_string())),
     }
+    if let Some(k) = known_hosts(known) {
+        args.push("-o".into());
+        args.push(format!("UserKnownHostsFile={}", k.display()));
+    }
+    let mut env = vec![
+        ("SSH_ASKPASS".to_string(), exe.display().to_string()),
+        ("SSH_ASKPASS_REQUIRE".to_string(), "force".to_string()),
+        (ASKPASS.to_string(), "1".to_string()),
+        (ASKPASS_SECRET.to_string(), password.to_string()),
+        (ASKPASS_PASSPHRASE.to_string(), passphrase.to_string()),
+    ];
+    if std::env::var_os("DISPLAY").is_none() {
+        env.push(("DISPLAY".to_string(), ":0".to_string()));
+    }
+    Ok((args, env))
+}
+
+/// The app's own file of machines' keys called `known`, its folder made.
+pub fn known_hosts(known: &str) -> Option<std::path::PathBuf> {
+    let p = crate::app::config_dir()?.join(known);
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    Some(p)
+}
+
+/// The file called `name` (`.exe` added on Windows) in a folder of the PATH, if there is one.
+pub fn on_path(name: &str) -> Option<std::path::PathBuf> {
+    let file = if cfg!(windows) && !name.ends_with(".exe") { format!("{}.exe", name) } else { name.to_string() };
+    std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(&file)).find(|f| f.is_file()))
+}
+
+/// The text ssh says when it can't start: no ssh program, or what the system said.
+pub fn not_started(e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        NO_SSH.to_string()
+    } else {
+        format!("ssh couldn't start: {}", e)
+    }
+}
+
+/// What's said where this computer has no ssh.
+pub const NO_SSH: &str = "This computer has no ssh program (OpenSSH).";
+
+/// Runs `remote` on `host` with the system's ssh, logging in with the password (see `login`).
+pub fn spawn(host: &str, user: &str, password: &str, remote: &str, known: &str) -> Result<Child, String> {
+    let (args, env) = login(password, "", None, known)?;
+    let mut c = Command::new("ssh");
+    c.arg("-T").args(args);
     // (after "--", an address starting with "-" can't be taken for one of ssh's options)
     c.arg("-l").arg(user).arg("--").arg(host).arg(remote);
-    c.env("SSH_ASKPASS", exe).env("SSH_ASKPASS_REQUIRE", "force").env(ASKPASS, "1").env(ASKPASS_SECRET, password);
-    if std::env::var_os("DISPLAY").is_none() {
-        c.env("DISPLAY", ":0");
-    }
+    c.envs(env);
     c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    c.spawn().map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { "This computer has no ssh program (OpenSSH).".to_string() } else { format!("ssh couldn't start: {}", e) })
+    c.spawn().map_err(|e| not_started(&e))
 }
 
 /// Why an ssh command gave nothing usable (`got`: what it gave), from what it said on stderr.
@@ -52,12 +108,12 @@ pub fn why_failed(child: &mut Child, got: &str, known: &str) -> String {
     why(&err, got, known)
 }
 
-fn why(err: &str, got: &str, known: &str) -> String {
+pub fn why(err: &str, got: &str, known: &str) -> String {
     let said = err.lines().filter(|l| !l.trim().is_empty() && !l.contains("Warning: Permanently added")).last().unwrap_or(got).trim();
     if err.contains("Host key verification failed") || err.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") {
         format!("Its SSH key isn't the one seen before. If it was reinstalled, remove its line from {} in the app's settings folder.", known)
     } else if said.contains("Permission denied") {
-        "Over SSH the password isn't right, or root may not log in with a password (PermitRootLogin).".into()
+        "Over SSH the login wasn't accepted: the password isn't right, the key isn't one it knows (or its passphrase isn't right), or root may not log in that way (PermitRootLogin).".into()
     } else if said.contains("Connection refused") {
         "SSH is turned off on it.".into()
     } else if said.contains("timed out") {
@@ -113,6 +169,17 @@ pub fn run_for(host: &str, user: &str, password: &str, remote: &str, known: &str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_passphrase_question_gets_the_passphrase_and_any_other_the_password() {
+        std::env::set_var(ASKPASS_SECRET, "the-password");
+        std::env::set_var(ASKPASS_PASSPHRASE, "the-passphrase");
+        assert_eq!(answer("Enter passphrase for key '/run/user/1000/xcpm-key-1-ab/id': ").as_deref(), Some("the-passphrase"));
+        assert_eq!(answer("root@10.0.0.5's password: ").as_deref(), Some("the-password"));
+        std::env::remove_var(ASKPASS_SECRET);
+        std::env::remove_var(ASKPASS_PASSPHRASE);
+        assert_eq!(answer("Enter passphrase for key"), None);
+    }
 
     #[test]
     fn reasons() {

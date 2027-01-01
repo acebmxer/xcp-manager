@@ -853,7 +853,7 @@ pub(super) fn rules_window(ctx: &egui::Context, pal: &Pal, d: &mut RulesDialog) 
                     });
                 }
                 ui.add_space(4.0);
-                soft(ui, "For the whole pool: its coordinator sends them.");
+                soft(ui, "For the whole pool: its master sends them.");
             }
         }
         if let Some(e) = &d.error {

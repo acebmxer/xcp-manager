@@ -26,13 +26,13 @@ Click **Update** beside it, read what will happen and confirm. The server goes
 into maintenance mode (its VMs move to the other servers), installs, restarts,
 comes out of maintenance mode and takes its VMs back.
 
-The pool's coordinator goes first. Until it is up to date, the other servers'
+The pool's master goes first. Until it is up to date, the other servers'
 buttons stay off and say why.
 
 ## Update the whole pool
 
 Click **Update the pool** and confirm. Servers are updated one at a time, the
-coordinator first. It stops at the first failure and says which are done.
+master first. It stops at the first failure and says which are done.
 
 - **Eject these ISOs first** (ticked): an ISO in a VM's drive can stop it moving.
 - **High availability** is turned off for the update and on again after. If it

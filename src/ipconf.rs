@@ -220,7 +220,7 @@ impl IpDialog {
             if self.management && self.address_changed() {
                 let mut text = "It stops answering at its old address for a moment. If these settings are wrong it may not answer at all, and they'd have to be put back at its own screen and keyboard.".to_string();
                 if self.coordinator && self.mode == 2 {
-                    text.push_str(" It's the pool coordinator: the app follows it to the new address.");
+                    text.push_str(" It's the pool master: the app follows it to the new address.");
                 }
                 if self.mode == 1 {
                     text.push_str(" With DHCP its address may change: if it does, connect again at the new one.");

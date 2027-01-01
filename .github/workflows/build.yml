@@ -37,9 +37,12 @@ jobs:
           -D warnings -A clippy::all -D clippy::correctness -D clippy::suspicious
       - run: cargo test --locked
 
-  # The packages people install, built and installed in clean distros on every
-  # push, not only when a release is cut. Same steps as the release.
+  # The packages people install, built and installed in clean distros, for a pull
+  # request into main and for a manual run (a push to dev, a pull request into dev and
+  # the weekly run skip them, so a commit gets its answer in minutes). A release or a beta
+  # builds them itself (release.yml). Same steps as the release.
   version:
+    if: github.event_name == 'pull_request' && github.base_ref == 'main' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.read.outputs.version }}
@@ -51,6 +54,7 @@ jobs:
         run: echo "version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)" >> "$GITHUB_OUTPUT"
 
   packages:
+    if: github.event_name == 'pull_request' && github.base_ref == 'main' || github.event_name == 'workflow_dispatch'
     needs: version
     uses: ./.github/workflows/packages.yml
     with:

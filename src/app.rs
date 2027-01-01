@@ -6,6 +6,7 @@ use crate::console::{self, ConsoleView};
 use crate::alerts::{AlertSettings, Severity, Watched, XenMessage};
 use crate::history::{Records, Span};
 use crate::ipconf::{IpAction, IpChange, IpDialog};
+use crate::shot::{ShotAction, ShotDialog};
 use crate::isolib::{mount_trouble, IsoAction, IsoDialog, MountTrouble};
 use crate::wholedisk::{WholeAction, WholeDialog, WholeView};
 use crate::reconnect::{Ended, ReconnectAction, ReconnectDialog, ReconnectView};
@@ -185,6 +186,8 @@ enum Msg {
     SrRepaired { sid: u32, sr: String, name: String, auto: bool, result: Result<Vec<(String, Result<(), ApiError>)>, ApiError> },
     /// A look for a server's disks ended (its dialog, by its token, may be closed meanwhile).
     DisksLooked { sid: u32, host: String, token: String, result: Result<(), ApiError> },
+    /// What was done to a server's SSH (for its terminal, or by hand): switched on, off again, or left on.
+    HostSsh { sid: u32, server: String, host: String, name: String, note: crate::sshswitch::Note },
     /// Reconnect ended (with `address`, the new one asked for): see `Reconnected`.
     SrReconnected { sid: u32, sr: String, name: String, address: Option<String>, result: Result<Reconnected, ApiError> },
     /// A snapshot job on VM `vm` ended (taking one, reverting to one, deleting one): its log line,
@@ -275,6 +278,8 @@ enum Msg {
     ExportPicked(Option<PathBuf>),
     /// The folder chooser for several snapshots' exports closed (None: cancelled).
     ExportFolderPicked(Option<PathBuf>),
+    /// A screenshot's Save dialog closed: None when cancelled, else where it went or why not.
+    ShotSaved(Option<Result<PathBuf, String>>),
     /// An export (job `log`, about `owner`) ended: the bytes saved.
     Exported { sid: u32, owner: String, log: usize, text: String, path: PathBuf, result: Result<u64, ApiError> },
     /// An import (job `log`) ended: the VM or template made, and how starting it went (if asked).
@@ -385,6 +390,32 @@ struct LogEntry {
     /// For a job the app takes through several steps: what closing the app now would leave
     /// half done (the step under way finishes on the server, the rest doesn't happen).
     if_closed: Option<String>,
+}
+
+impl LogEntry {
+    fn new(sid: u32, server: &str, obj_ref: Option<&str>, obj: &str, text: &str, status: &str) -> LogEntry {
+        LogEntry {
+            time: clock_text(),
+            sid,
+            server: server.into(),
+            obj_ref: obj_ref.map(String::from),
+            obj: obj.into(),
+            text: text.into(),
+            status: status.into(),
+            started: Instant::now(),
+            progress: (status == "In progress").then(Progress::new),
+            activity: status == "In progress",
+            quiet: false,
+            at_once: false,
+            if_closed: None,
+        }
+    }
+
+    /// A line that isn't a job but is worth seeing under Activities too (a server gone or back, SSH
+    /// switched on or off for a terminal).
+    fn noticed(sid: u32, server: &str, obj_ref: Option<&str>, obj: &str, text: &str, status: &str) -> LogEntry {
+        LogEntry { activity: true, ..LogEntry::new(sid, server, obj_ref, obj, text, status) }
+    }
 }
 
 /// Activities opened by itself for what the user started (the log's lines from `from` on): once
@@ -504,6 +535,8 @@ enum Tab {
     Storage,
     Networking,
     Console,
+    /// A VM's SSH terminal, beside its Console (a button at the row's end as well).
+    Terminal,
     IsoFiles,
     /// Every pool's ISO files, by library (All servers).
     IsoLibrary,
@@ -551,6 +584,7 @@ impl Tab {
             Tab::Storage => "Storage",
             Tab::Networking => "Networking",
             Tab::Console => "Console",
+            Tab::Terminal => "Terminal",
             Tab::IsoFiles => "ISO Files",
             Tab::IsoLibrary => "ISO Library",
             Tab::VmStorage => "VM Storage",
@@ -619,6 +653,8 @@ enum Dialog {
     PickSchedule(Box<PickDialog>),
     /// A server's network card's address (and, on its management card, its hostname).
     Ip(Box<IpDialog>),
+    /// A picture of a VM's screen, to copy or save.
+    Screenshot(Box<ShotDialog>),
     /// A snapshot of each of several VMs: (pool, VM, its name, can hold its memory), the name,
     /// description, and whether those that can hold their memory do.
     TakeSnapshots { vms: Vec<(u32, String, String, bool)>, name: String, description: String, memory: bool, focus: bool },
@@ -737,6 +773,8 @@ struct UpdateDialog {
 }
 
 enum Intent {
+    /// A picture of the shown console's VM (its name) in a window to copy or save.
+    Screenshot(String),
     /// A server's tools (tools.rs): Restart Toolstack, Renew Certificate (internal, from the
     /// alert), Back Up or Restore From Backup, the Server Status Report (of one server, or
     /// all), a pool's Change Root Password.
@@ -782,6 +820,8 @@ enum Intent {
     AdvisorCheck(u32),
     /// The Helper VM of pool `sid` updated to the version this app comes with.
     HelperUpdate(u32),
+    /// The x on the Helper VM update card: its note is closed.
+    HelperNoteClose(u32),
     /// One of the Advisor's fixes, done on pool `sid` (the check's id, what to do).
     AdvisorFix(u32, String, crate::helper::Fix),
     /// What the owner says about one of the Advisor's checks: (pool, its key, its title, what).
@@ -883,6 +923,8 @@ enum Intent {
     PowerOn(u32, Option<String>),
     /// Ask before putting a server in maintenance mode, or taking it out: pool, server.
     AskMaintenance(u32, String),
+    /// Switch a server's SSH on (true) or off (false) by hand: pool, server.
+    SwitchSsh(u32, String, bool),
     /// Move a VM (to this server, when it was dropped on one).
     MoveVm(u32, String, Option<String>),
     /// Move a running VM live, as said (Migrate to Server).
@@ -981,10 +1023,14 @@ pub struct App {
     /// The window's size as last seen (not maximized), in logical pixels; kept in the settings once
     /// it has stayed so for a second.
     window: Option<(f32, f32)>,
+    /// Where the window was last seen (not maximized); kept beside its size (place.rs).
+    place: Option<crate::place::Place>,
     /// When it last changed and isn't saved yet.
     window_changed: Option<Instant>,
     /// The window has been fitted to its screen (once, as it opens).
     window_fitted: bool,
+    /// The least size last told to the window (points, and the zoom it was for).
+    least_sent: Option<(f32, f32, f32)>,
     /// Look for a newer version as the app starts (Settings).
     check_updates: bool,
     /// Updates may be to a beta, and a beta goes back to the stable version when that's off.
@@ -1008,6 +1054,8 @@ pub struct App {
     ip_busy: HashSet<String>,
     dialog: Dialog,
     console: Option<ConsoleView>,
+    /// The VMs' SSH terminals, by server and VM: a session goes on while something else is shown.
+    terminals: std::collections::HashMap<(u32, String), crate::terminal::TerminalView>,
     /// Earlier servers and the account used on each, newest first.
     known_hosts: Vec<(String, String)>,
     /// None while still asking the system whether it has a keychain.
@@ -1217,8 +1265,10 @@ impl App {
             theme_mode,
             zoom: saved.zoom,
             window: saved.window,
+            place: saved.place,
             window_changed: None,
             window_fitted: false,
+            least_sent: None,
             check_updates: saved.updates,
             check_betas: saved.betas,
             update_checking: false,
@@ -1228,6 +1278,7 @@ impl App {
             applied_dark: None,
             tab: Tab::Home,
             before_console: Tab::Overview,
+            terminals: std::collections::HashMap::new(),
             closed_sections: HashSet::new(),
             field_records: HashMap::new(),
             details_search: String::new(),
@@ -1396,12 +1447,21 @@ impl App {
         let Some(inner) = inner else { return };
         // (egui's points are the window's logical pixels divided by the zoom)
         let zoom = ctx.zoom_factor();
+        // the least size, or what the screen holds of it: told to the window again when the screen
+        // or the zoom changes (before it is fitted below, or it couldn't shrink)
+        if let Some(m) = monitor {
+            let least = window_least(Some(m), zoom);
+            if self.least_sent != Some((least.x, least.y, zoom)) {
+                self.least_sent = Some((least.x, least.y, zoom));
+                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(least));
+            }
+        }
         let size = (inner.width() * zoom, inner.height() * zoom);
         if !self.window_fitted {
             self.window_fitted = true;
             if let Some(m) = monitor.filter(|_| !big) {
                 // (less than the screen's height: its title bar and panels)
-                let room = (m.x * zoom, (m.y * zoom - 80.0).max(WINDOW_LEAST.1));
+                let room = (m.x * zoom, (m.y * zoom - 80.0).max(WINDOW_FLOOR.1));
                 if size.0 > room.0 || size.1 > room.1 {
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(size.0.min(room.0) / zoom, size.1.min(room.1) / zoom)));
                     return;
@@ -1415,6 +1475,11 @@ impl App {
             self.window = Some(size);
             self.window_changed = Some(Instant::now());
         }
+        // (where the window tells its place itself; a Wayland desktop is asked when the app closes)
+        if let Some(p) = crate::place::read(ctx, false).filter(|p| self.place != Some(*p)) {
+            self.place = Some(p);
+            self.window_changed = Some(Instant::now());
+        }
         if let Some(t) = self.window_changed {
             if t.elapsed() >= Duration::from_secs(1) {
                 self.window_changed = None;
@@ -1425,9 +1490,26 @@ impl App {
         }
     }
 
+    /// Asks where the window is now, a Wayland desktop included, and saves it: as the app closes,
+    /// and before it starts its new version, which opens there.
+    fn remember_place(&mut self, ctx: &egui::Context) {
+        if self.shot_path.is_some() || ctx.input(|i| i.viewport().maximized.unwrap_or(false) || i.viewport().fullscreen.unwrap_or(false)) {
+            return;
+        }
+        if let Some(p) = crate::place::read(ctx, true) {
+            if self.place != Some(p) {
+                self.place = Some(p);
+                self.window_changed = Some(Instant::now());
+            }
+        }
+        if self.window_changed.take().is_some() {
+            self.save_settings();
+        }
+    }
+
     fn save_settings(&self) {
         if self.shot_path.is_none() {
-            save_settings(&Settings { theme: self.theme_mode, sidebar_open: self.sidebar_open, zoom: self.zoom, updates: self.check_updates, betas: self.check_betas, repair: self.auto_repair, clipboard: self.share_clipboard, view_only: crate::conn::view_only(), window: self.window });
+            save_settings(&Settings { theme: self.theme_mode, sidebar_open: self.sidebar_open, zoom: self.zoom, updates: self.check_updates, betas: self.check_betas, repair: self.auto_repair, clipboard: self.share_clipboard, view_only: crate::conn::view_only(), window: self.window, place: self.place });
         }
     }
 
@@ -1579,7 +1661,7 @@ impl App {
         });
         let mut on: Vec<&HostInfo> = x.links.iter().filter(|l| l.1).filter_map(|l| d.host(&l.0)).filter(|h| h.is_up()).collect();
         on.sort_by_key(|h| h.is_master);
-        let order = on.iter().map(|h| if h.is_master && d.is_pool() { format!("{} (the coordinator, last)", h.name) } else { h.name.clone() }).collect();
+        let order = on.iter().map(|h| if h.is_master { format!("{} (the master, last)", h.name) } else { h.name.clone() }).collect();
         // a share mounted as files (NFS, SMB, ISO libraries) is let go of by hand on a server (as
         // root: only for a uuid that is one, never other text typed on its shell)
         let command = (matches!(x.kind.as_str(), "nfs" | "iso" | "smb" | "cifs") && crate::reconnect::is_uuid(&x.uuid)).then(|| format!("umount -f -l /run/sr-mount/{}", x.uuid));
@@ -2958,6 +3040,25 @@ impl App {
         });
     }
 
+    /// The Save dialog for the screenshot shown, and the PNG written (on a worker thread, so the
+    /// window keeps drawing). It opens in Downloads, as an export does.
+    fn save_screenshot(&mut self, ctx: &egui::Context) {
+        let Dialog::Screenshot(d) = &mut self.dialog else { return };
+        d.saving = true;
+        let (image, name) = (d.image.clone(), format!("{} screenshot.png", crate::xva::clean_name(&d.vm)));
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let dialog = rfd::AsyncFileDialog::new().set_title("Save the screenshot").add_filter("PNG picture", &["png"]).set_directory(crate::xva::downloads()).set_file_name(name);
+            let saved = pollster::block_on(dialog.save_file()).map(|f| {
+                let path = f.path().to_path_buf();
+                let path = if path.extension().is_some() { path } else { path.with_extension("png") };
+                crate::shot::save_png(&path, &image).map(|_| path)
+            });
+            let _ = tx.send(Msg::ShotSaved(saved));
+            ctx.request_repaint();
+        });
+    }
+
     /// The system's folder chooser for several snapshots' exports (on a worker thread too).
     fn pick_export_folder(&mut self, dir: PathBuf, ctx: &egui::Context) {
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
@@ -3378,21 +3479,7 @@ impl App {
     }
 
     fn add_log(&mut self, sid: u32, server: &str, obj_ref: Option<&str>, obj: &str, text: &str, status: &str) -> usize {
-        self.log.push(LogEntry {
-            time: clock_text(),
-            sid,
-            server: server.into(),
-            obj_ref: obj_ref.map(String::from),
-            obj: obj.into(),
-            text: text.into(),
-            status: status.into(),
-            started: Instant::now(),
-            progress: (status == "In progress").then(Progress::new),
-            activity: status == "In progress",
-            quiet: false,
-            at_once: false,
-            if_closed: None,
-        });
+        self.log.push(LogEntry::new(sid, server, obj_ref, obj, text, status));
         self.log.len() - 1
     }
 
@@ -3434,8 +3521,7 @@ impl App {
 
     /// Something worth seeing under Activities that wasn't a job (a server gone, or back).
     fn notice(&mut self, sid: u32, server: &str, obj_ref: Option<&str>, obj: &str, text: &str, status: &str) {
-        let i = self.add_log(sid, server, obj_ref, obj, text, status);
-        self.log[i].activity = true;
+        self.log.push(LogEntry::noticed(sid, server, obj_ref, obj, text, status));
     }
 
     /// Notes that a VM or template named `name` is being made on server `sid` (what already has
@@ -3810,7 +3896,7 @@ impl App {
                             let why = if e.code == "VDI_IN_USE" || e.details.join(" ").to_lowercase().contains("in use") {
                                 "A VM still has a disc from this library in its DVD drive. Eject it first, then try again.".to_string()
                             } else if e.code == "SR_HAS_NO_PBDS" {
-                                "It isn't mounted on the pool's coordinator, so the pool can't look at it. Repair mounts it again.".to_string()
+                                "It isn't mounted on the pool's master, so the pool can't look at it. Repair mounts it again.".to_string()
                             } else if !forget && e.code == "CONNECTION" && e.details.join(" ").contains("still going on the server") {
                                 // the share doesn't answer where the servers mounted it
                                 "It hasn't answered in 2 minutes: its server may have a new address, or be off. Reconnect, beside its tabs, mounts it again on each server.".to_string()
@@ -3854,6 +3940,14 @@ impl App {
                         s.next_refresh = Instant::now();
                     }
                 }
+                Msg::HostSsh { sid, server, host, name, note } => {
+                    self.tool_busy.remove(&format!("ssh:{}", host));
+                    // (the server's data is read again, for the menu to say how its SSH stands now)
+                    if let Some(s) = self.server_mut(sid) {
+                        s.next_refresh = Instant::now();
+                    }
+                    self.notice(sid, &server, Some(&host), &name, &note.text, if note.failed { "Failed" } else { "Done" });
+                }
                 Msg::DisksLooked { sid, host, token, result } => {
                     let waits = matches!(&self.dialog, Dialog::WholeDisk(dl) if dl.token == token);
                     // (closed before it was done: nothing to say)
@@ -3882,7 +3976,7 @@ impl App {
                     let d = self.server(sid).and_then(|s| s.data.as_ref());
                     let x = d.and_then(|d| d.sr(&sr));
                     let nfs = x.map_or(false, |x| x.share.starts_with("NFS"));
-                    let coordinator = d.and_then(|d| d.hosts.iter().find(|h| h.is_master)).map(|h| h.name.clone()).unwrap_or_else(|| "the coordinator".into());
+                    let coordinator = d.and_then(|d| d.hosts.iter().find(|h| h.is_master)).map(|h| h.name.clone()).unwrap_or_else(|| "the master".into());
                     let was = x.map(|x| x.address()).unwrap_or_default();
                     let key = format!("sr:{}", sr);
                     // (the activity's line, and how its dialog says it)
@@ -3980,6 +4074,16 @@ impl App {
                 Msg::ExportPicked(path) => {
                     if let (Some(p), Dialog::Export(d)) = (path, &mut self.dialog) {
                         d.chose(p);
+                    }
+                }
+                Msg::ShotSaved(saved) => {
+                    if let Dialog::Screenshot(d) = &mut self.dialog {
+                        d.saving = false;
+                        d.note = match saved {
+                            Some(Ok(p)) => Some((true, format!("Saved as {}", p.display()))),
+                            Some(Err(e)) => Some((false, format!("Couldn't save it: {}", e))),
+                            None => d.note.take(),
+                        };
                     }
                 }
                 Msg::ExportFolderPicked(path) => {
@@ -4350,6 +4454,8 @@ impl App {
                     Ok(exe) => {
                         // the new version starts, this one closes
                         let args: Vec<String> = std::env::args().skip(1).collect();
+                        // (it opens where this one is: saved before it reads its settings)
+                        self.remember_place(ctx);
                         // (without what this AppImage's runtime set for itself: the new one sets its own)
                         match std::process::Command::new(&exe).args(args).env(crate::single::TAKING_OVER, "1").env_remove("APPIMAGE").env_remove("APPDIR").env_remove("ARGV0").env_remove("OWD").spawn() {
                             Ok(_) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
@@ -5182,18 +5288,12 @@ impl App {
                     cats[1].children.push(Node::new(format!("srv:{}", id), format!("{}  (not connected)", s.conn.hostname()), IconKind::ServerDown, Kind::Server, Some(id), None));
                     continue;
                 };
-                if d.is_pool() {
-                    let mut pn = Node::new(format!("srv:{}", id), s.name(), IconKind::Pool, Kind::Pool, Some(id), None);
-                    pn.note = s.login_note();
-                    cats[0].children.push(pn);
-                }
+                let mut pn = Node::new(format!("srv:{}", id), s.name(), IconKind::Pool, Kind::Pool, Some(id), None);
+                pn.note = s.login_note();
+                cats[0].children.push(pn);
                 for h in &d.hosts {
                     let icon = self.host_icon(h);
-                    let mut hn = Node::new(format!("host:{}:{}", id, h.rref), h.name.clone(), icon, Kind::Host, Some(id), Some(h.rref.clone()));
-                    if !d.is_pool() {
-                        hn.note = s.login_note();
-                    }
-                    cats[1].children.push(hn);
+                    cats[1].children.push(Node::new(format!("host:{}:{}", id, h.rref), h.name.clone(), icon, Kind::Host, Some(id), Some(h.rref.clone())));
                 }
                 for v in &d.vms {
                     cats[2].children.push(Node::new(format!("vm:{}:{}", id, v.rref), Self::vm_text(s, v), Self::vm_icon(s, v), Kind::Vm, Some(id), Some(v.rref.clone())));
@@ -5253,34 +5353,22 @@ impl App {
                 // Each server holds its VMs (and, not drawn, its own storage: local disks, DVD
                 // drives, USB); the pool holds the VMs that aren't running anywhere (and, not drawn,
                 // the shared storage, the templates and the networks, each in a folder).
-                let mut top;
-                if d.is_pool() {
-                    let icon = if s.state == ConnState::Reconnecting { IconKind::ServerDown } else { IconKind::Pool };
-                    top = Node::new(skey, format!("{}{}", s.name(), suffix), icon, Kind::Pool, Some(id), None);
-                    for h in &d.hosts {
-                        let icon = self.host_icon(h);
-                        let mut hn = Node::new(format!("host:{}:{}", id, h.rref), h.name.clone(), icon, Kind::Host, Some(id), Some(h.rref.clone()));
-                        hn.children.extend(vms.iter().filter(|v| v.home() == Some(h.rref.as_str())).map(|v| vm_node(v)));
-                        hn.children.extend(srs.iter().filter(|x| x.host.as_deref() == Some(h.rref.as_str())).map(|x| sr_node(x)));
-                        top.children.push(hn);
-                    }
-                    top.children.extend(vms.iter().filter(|v| v.home().and_then(|h| d.host(h)).is_none()).map(|v| vm_node(v)));
-                    if !tpls.is_empty() {
-                        top.children.push(folder("tpls", "Templates", tpls.clone()));
-                    }
-                    let shared: Vec<Node> = srs.iter().filter(|x| x.host.as_deref().and_then(|h| d.host(h)).is_none()).map(|x| sr_node(x)).collect();
-                    if !shared.is_empty() {
-                        top.children.push(folder("srs", "Shared Storage", shared));
-                    }
-                } else {
-                    let h = &d.hosts[0];
-                    let icon = if s.state == ConnState::Reconnecting { IconKind::ServerDown } else { IconKind::Host };
-                    top = Node::new(skey, format!("{}{}", h.name, suffix), icon, Kind::Host, Some(id), Some(h.rref.clone()));
-                    top.children.extend(vms.iter().map(|v| vm_node(v)));
-                    top.children.extend(srs.iter().map(|x| sr_node(x)));
-                    if !tpls.is_empty() {
-                        top.children.push(folder("tpls", "Templates", tpls.clone()));
-                    }
+                let icon = if s.state == ConnState::Reconnecting { IconKind::ServerDown } else { IconKind::Pool };
+                let mut top = Node::new(skey, format!("{}{}", s.name(), suffix), icon, Kind::Pool, Some(id), None);
+                for h in &d.hosts {
+                    let icon = self.host_icon(h);
+                    let mut hn = Node::new(format!("host:{}:{}", id, h.rref), h.name.clone(), icon, Kind::Host, Some(id), Some(h.rref.clone()));
+                    hn.children.extend(vms.iter().filter(|v| v.home() == Some(h.rref.as_str())).map(|v| vm_node(v)));
+                    hn.children.extend(srs.iter().filter(|x| x.host.as_deref() == Some(h.rref.as_str())).map(|x| sr_node(x)));
+                    top.children.push(hn);
+                }
+                top.children.extend(vms.iter().filter(|v| v.home().and_then(|h| d.host(h)).is_none()).map(|v| vm_node(v)));
+                if !tpls.is_empty() {
+                    top.children.push(folder("tpls", "Templates", tpls.clone()));
+                }
+                let shared: Vec<Node> = srs.iter().filter(|x| x.host.as_deref().and_then(|h| d.host(h)).is_none()).map(|x| sr_node(x)).collect();
+                if !shared.is_empty() {
+                    top.children.push(folder("srs", "Shared Storage", shared));
                 }
                 top.note = s.login_note();
                 if !nets.is_empty() {
@@ -5454,6 +5542,23 @@ impl App {
                     }
                 }
                 Intent::PowerOn(sid, host) => self.power_on(sid, host, ctx),
+                Intent::SwitchSsh(sid, host, on) => {
+                    let Some(s) = self.server(sid) else { continue };
+                    let Some(name) = s.data.as_ref().and_then(|d| d.host(&host)).map(|h| h.name.clone()) else { continue };
+                    let (conn, server, tx, ctx) = (s.conn.clone(), s.name(), self.tx.clone(), ctx.clone());
+                    if !self.tool_busy.insert(format!("ssh:{}", host)) {
+                        continue;
+                    }
+                    // (a terminal that switched it on leaves it as it is now, when it ends)
+                    if let Some(view) = self.terminals.get(&(sid, host.clone())) {
+                        view.ssh_by_hand();
+                    }
+                    std::thread::spawn(move || {
+                        let note = crate::sshswitch::switch_by_hand(conn.as_ref(), &host, &name, on);
+                        let _ = tx.send(Msg::HostSsh { sid, server, host, name, note });
+                        ctx.request_repaint();
+                    });
+                }
                 Intent::AskMaintenance(sid, host) => {
                     let Some(d) = self.server(sid).and_then(|s| s.data.as_ref()) else { continue };
                     let Some(h) = d.host(&host) else { continue };
@@ -5697,6 +5802,11 @@ impl App {
                 }
                 Intent::AdvisorCheck(sid) => self.helper_ask(sid, "advice", ctx),
                 Intent::HelperUpdate(sid) => self.helper_ask(sid, "update", ctx),
+                Intent::HelperNoteClose(sid) => {
+                    if let Some(v) = self.helper.get_mut(&sid) {
+                        v.update_note = None;
+                    }
+                }
                 Intent::AdvisorFix(sid, id, fix) => self.advisor_fix(sid, id, fix, ctx),
                 Intent::AdvisorNote(sid, key, title, change) => self.advisor_note(sid, key, title, change, ctx),
                 Intent::Convert => {
@@ -5891,8 +6001,12 @@ impl App {
                     }
                 }
                 Intent::View(objects) => self.objects_view = objects,
+                Intent::Screenshot(vm) => match self.console.as_ref().and_then(|c| c.picture()) {
+                    Some(image) => self.dialog = Dialog::Screenshot(Box::new(ShotDialog::new(ctx, image, vm))),
+                    None => self.dialog = Dialog::Message { title: "Screenshot".into(), text: "The console has no picture yet: wait for its screen to appear, then try again.".into() },
+                },
                 Intent::Tab(t) => {
-                    if t == Tab::Console && self.tab != Tab::Console {
+                    if matches!(t, Tab::Console | Tab::Terminal) && !matches!(self.tab, Tab::Console | Tab::Terminal) {
                         self.before_console = self.tab;
                     }
                     self.tab = t;
@@ -6834,7 +6948,7 @@ impl App {
     /// connected (not just listed after failing).
     fn root_of(&self, sel: &Node) -> Option<(u32, bool)> {
         let sid = sel.sid?;
-        if !matches!(sel.kind, Kind::Pool | Kind::Host) || sel.key != format!("srv:{}", sid) {
+        if sel.kind != Kind::Pool || sel.key != format!("srv:{}", sid) {
             return None;
         }
         self.server(sid).map(|s| (sid, s.state != ConnState::Disconnected))
@@ -6857,7 +6971,7 @@ impl App {
             let tip = if waking {
                 "Turning on…".to_string()
             } else if pool {
-                let by = s.data.as_ref().and_then(|d| d.hosts.iter().find(|x| x.is_master)).map_or("the pool's coordinator".to_string(), |c| format!("{}, the pool's coordinator", c.name));
+                let by = s.data.as_ref().and_then(|d| d.hosts.iter().find(|x| x.is_master)).map_or("the pool's master".to_string(), |c| format!("{}, the pool's master", c.name));
                 format!("Tries to turn {} on with Wake-on-LAN, sent by {} (as XenCenter does)", h.name, by)
             } else if known {
                 format!("Tries to turn {} on with Wake-on-LAN, sent from this computer: it only reaches the server on the same network", h.name)
@@ -6887,6 +7001,9 @@ impl App {
         if self.tabs_for(sel).contains(&Tab::Console) {
             w += CONSOLE_BTN + TOOL_GAP; // Console, before the separator
         }
+        if self.tabs_for(sel).contains(&Tab::Terminal) {
+            w += CONSOLE_BTN + TOOL_GAP; // Terminal, beside it
+        }
         if w > 0.0 {
             w + SEP_W + 8.0
         } else {
@@ -6912,6 +7029,7 @@ impl App {
             let shot = self.shot_path.is_some() && self.shot_show == "console-actions-windows";
             let vm_tools = (v.tools_installed && v.os.to_lowercase().contains("windows")) || shot;
             q.push(if vm_tools { Quick::Paste } else { Quick::Type });
+            q.push(Quick::Screenshot);
         }
         q
     }
@@ -6930,6 +7048,13 @@ impl App {
     fn tab_actions(&mut self, ui: &mut Ui, free: Rect, sel: &Node, current: Tab, need: f32, out: &mut Vec<Intent>) {
         let pal = self.pal;
         let console_to = self.tabs_for(sel).contains(&Tab::Console).then(|| if current == Tab::Console { self.before_console } else { Tab::Console });
+        let terminal_to = self.tabs_for(sel).contains(&Tab::Terminal).then(|| if current == Tab::Terminal { self.before_console } else { Tab::Terminal });
+        // (a terminal is for a VM that runs, or a server that answers)
+        let terminal_on = match self.host_of(sel) {
+            Some((_, h)) => h.live && !h.unreachable,
+            None => self.vm_of(sel).map_or(false, |(_, _, v)| matches!(v.power, PowerState::Running | PowerState::Paused)),
+        };
+        let terminal_off = if sel.kind == Kind::Host { "The server isn't answering" } else { "Start the VM first" };
         let vm = self.vm_of(sel).map(|(s, _, v)| (s.id, v.rref.clone()));
         // each power action shown: which, whether it can run, and its Force partner's
         let actions: Vec<(usize, bool, Option<(usize, bool)>)> = match self.vm_of(sel).map(|x| x.2) {
@@ -6973,6 +7098,9 @@ impl App {
                 (true, true) => (true, "It's off, or something's under way on it"),
             })
         });
+        // a server's SSH, for Switch SSH On/Off: how it stands (None: the app can't switch it), and whether that's under way
+        let ssh_now = self.host_of(sel).and_then(|(_, h)| h.ssh);
+        let ssh_busy = self.host_of(sel).map_or(false, |(_, h)| self.tool_busy.contains(&format!("ssh:{}", h.rref)));
         let root = self.root_of(sel).map(|(sid, connected)| (sid, if connected { "Disconnect" } else { "Remove" }, self.server(sid).map(|s| s.name()).unwrap_or_default()));
         // a server: Power On while it's off (or its pool, through it, doesn't answer); else
         // Maintenance Mode, Restart and Shut Down, while it's on and nothing's under way on it
@@ -6996,18 +7124,15 @@ impl App {
         // Shut Down and Start: which, and whether it can run now
         let power_of = |op: &str| ACTIONS.iter().position(|a| a.op == op).map(|i| (i, self.can_run(&ACTIONS[i], sel)));
         let (shut_down, start) = (power_of("clean_shutdown"), power_of("start"));
+        let vm_name = self.vm_of(sel).map(|x| x.2.name.clone()).unwrap_or_default();
         let mut console = if current == Tab::Console { self.console.as_mut() } else { None };
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(free).layout(egui::Layout::right_to_left(egui::Align::Center)));
         let ui = &mut child;
         ui.spacing_mut().item_spacing.x = TOOL_GAP;
-        // a connection's Actions: its tools (the pool's, and its server's when it's one on its
-        // own), then Disconnect (Remove, once it's disconnected)
+        // a pool's Actions: its tools, then Disconnect (Remove, once it's disconnected)
         if let Some((sid, label, name)) = &root {
             let on = *label == "Disconnect" && self.server(*sid).map_or(false, |s| s.data.is_some());
-            let mut entries = self.pool_entries(*sid, on);
-            if let Some((_, h)) = self.host_of(sel) {
-                entries.extend(self.host_entries(*sid, &h.rref, h.is_up()));
-            }
+            let entries = self.pool_entries(*sid, on);
             let tip = format!("Change the root password, a status report, disconnect from {}…", name);
             let shot = (self.shot_path.is_some() && self.shot_show == "pool-actions").then(|| self.pool_entries(*sid, on));
             let r = actions_menu_tip(ui, &pal, &tip, |ui| {
@@ -7044,6 +7169,11 @@ impl App {
                     tools::tool_entries(ui, &pal, vec![("console", label, Intent::Tab(to), true, "")], out);
                     ui.separator();
                 }
+                if let Some(to) = terminal_to {
+                    let label = if current == Tab::Terminal { "Leave Terminal" } else { "Terminal" };
+                    tools::tool_entries(ui, &pal, vec![("console", label, Intent::Tab(to), terminal_on, terminal_off)], out);
+                    ui.separator();
+                }
             }
             // a server: Power On while it's off; else Restart, Shut Down, Maintenance Mode, then
             // its tools
@@ -7065,6 +7195,23 @@ impl App {
                     if r.inner {
                         out.push(Intent::MigrateVms(*sid, href.clone()));
                     }
+                }
+                let (label, to) = if ssh_now == Some(true) { ("Switch SSH Off", false) } else { ("Switch SSH On", true) };
+                let (ok, why) = if crate::conn::view_only() {
+                    (false, "View only is on, so nothing is changed. You can turn it off in Settings.")
+                } else if ssh_now.is_none() {
+                    (false, "The app can't switch SSH on this server: it needs a root login, and a version that has this setting")
+                } else if ssh_busy {
+                    (false, "It's being switched")
+                } else {
+                    (*on, "It's off, or something's under way on it")
+                };
+                let r = ui.scope(|ui| tools::action_row(ui, &pal, tools::Icon::Glyph("key", pal.accent), label, "", ok, why));
+                if ok {
+                    r.response.on_hover_text(if to { "Turn SSH on, and leave it on until it's switched off" } else { "Turn SSH off" });
+                }
+                if r.inner {
+                    out.push(Intent::SwitchSsh(*sid, href.clone(), to));
                 }
                 if let Some(rows) = tools {
                     ui.separator();
@@ -7097,14 +7244,21 @@ impl App {
                 tools::tool_entries(ui, &pal, rows, out);
             }
             // while its console's shown: this computer's clipboard pasted (a Windows VM with VM
-            // Tools) or typed there (the only ways it gets there: no key pastes it), and the keys
+            // Tools) or typed there (Actions, or Ctrl+Shift+V, which does the same), and the keys
             // the desktop keeps
             if let Some(c) = console {
                 ui.separator();
                 let on = c.connected();
                 let why = "The console isn't connected";
+                let r = ui.scope(|ui| tools::action_row(ui, &pal, tools::Icon::Glyph("camera", pal.accent), "Screenshot", "", on, why));
+                if r.inner {
+                    out.push(Intent::Screenshot(vm_name.clone()));
+                }
+                if on {
+                    r.response.on_hover_text("A picture of the VM's screen, to copy or save as a PNG file");
+                }
                 if c.vm_tools {
-                    let r = ui.scope(|ui| tools::action_row(ui, &pal, tools::Icon::Glyph("paste", pal.accent), "Paste the clipboard", "", on, why));
+                    let r = ui.scope(|ui| tools::action_row(ui, &pal, tools::Icon::Glyph("paste", pal.accent), "Paste the clipboard", "Ctrl+Shift+V", on, why));
                     if r.inner {
                         c.paste_clipboard(ui.ctx());
                     }
@@ -7117,7 +7271,7 @@ impl App {
                 } else {
                     ("paste", "Types the text on this computer's clipboard, a key for each character: for a Linux console, an installer, a login screen…")
                 };
-                let r = ui.scope(|ui| tools::action_row(ui, &pal, tools::Icon::Glyph(glyph, pal.accent), "Type the clipboard", "", on, why));
+                let r = ui.scope(|ui| tools::action_row(ui, &pal, tools::Icon::Glyph(glyph, pal.accent), "Type the clipboard", "Ctrl+Shift+V", on, why));
                 if r.inner {
                     c.type_clipboard(ui.ctx());
                 }
@@ -7155,9 +7309,17 @@ impl App {
             }
         }
         if !inside {
+            // (drawn right to left: Terminal, then Console on its left)
+            if let Some(to) = terminal_to {
+                let on = current == Tab::Terminal;
+                let tip = if on { "Back to where you were" } else if terminal_on { "Log in to it over SSH, to work in it" } else { terminal_off };
+                if ui.add_enabled_ui(terminal_on, |ui| console_button(ui, &pal, on, "Terminal")).inner.on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
+                    out.push(Intent::Tab(to));
+                }
+            }
             if let Some(to) = console_to {
                 let on = current == Tab::Console;
-                if console_button(ui, &pal, on).on_hover_text(if on { "Back to where you were" } else { "Its screen, to work in it" }).clicked() {
+                if console_button(ui, &pal, on, "Console").on_hover_text(if on { "Back to where you were" } else { "Its screen, to work in it" }).clicked() {
                     out.push(Intent::Tab(to));
                 }
             }
@@ -7173,11 +7335,13 @@ impl App {
                     Quick::CtrlAltDel => ("cad", pal.accent, on),
                     Quick::Paste => ("paste", pal.accent, on),
                     Quick::Type => ("keyboard", pal.accent, on),
+                    Quick::Screenshot => ("camera", pal.accent, on),
                 };
                 if flat_button(ui, glyph, q.label(), Some(tint), ok, true, &pal).clicked() {
                     match q {
                         Quick::ShutDown => out.extend(shut_down.map(|a| Intent::Action(a.0))),
                         Quick::Start => out.extend(start.map(|a| Intent::Action(a.0))),
+                        Quick::Screenshot => out.push(Intent::Screenshot(vm_name.clone())),
                         _ => {
                             if let Some(c) = console.as_deref_mut() {
                                 match q {
@@ -7374,10 +7538,10 @@ impl App {
                 let t = sel.rref.as_deref().and_then(|r| d.user_template(r));
                 (t.map_or_else(|| sel.text.clone(), |t| t.name.clone()), join(vec![Some("template".into()), t.map(|t| t.os.clone()), recon]))
             }
-            (Kind::Pool, Some((s, d))) => (s.name(), join(vec![Some(format!("{} servers", d.hosts.len())), recon])),
+            (Kind::Pool, Some((s, d))) => (s.name(), join(vec![Some(if d.hosts.len() == 1 { "1 server".to_string() } else { format!("{} servers", d.hosts.len()) }), recon])),
             (Kind::Host, Some((_, d))) => {
                 let h = sel.rref.as_deref().and_then(|r| d.host(r));
-                let role = h.filter(|h| h.is_master).map(|_| "pool coordinator".to_string());
+                let role = h.filter(|h| h.is_master).map(|_| "pool master".to_string());
                 (h.map(|h| h.name.clone()).unwrap_or_default(), join(vec![role, recon]))
             }
             (_, Some(_)) => (sel.text.clone(), join(vec![recon])),
@@ -7401,8 +7565,8 @@ impl App {
             Kind::Template => vec![Tab::Overview, Tab::Logs, Tab::Details],
             Kind::Folder => vec![Tab::Storage],
             _ if !has_data => vec![Tab::General, Tab::Logs],
-            Kind::Vm => vec![Tab::Overview, Tab::Performance, Tab::Snapshots, Tab::Console, Tab::Logs, Tab::Details],
-            Kind::Host => vec![Tab::Overview, Tab::Performance, Tab::Storage, Tab::Console, Tab::Logs, Tab::Details],
+            Kind::Vm => vec![Tab::Overview, Tab::Performance, Tab::Snapshots, Tab::Console, Tab::Terminal, Tab::Logs, Tab::Details],
+            Kind::Host => vec![Tab::Overview, Tab::Performance, Tab::Storage, Tab::Console, Tab::Terminal, Tab::Logs, Tab::Details],
             Kind::Pool => vec![Tab::Overview, Tab::Storage, Tab::Logs, Tab::Details, Tab::Helper],
             _ => vec![Tab::General, Tab::Logs],
         }
@@ -7690,7 +7854,7 @@ impl App {
                     vec![
                         row("Name", s.name()),
                         row("State", state),
-                        row("Pool coordinator", master.map(|h| format!("{}  ({})", h.name, h.address)).unwrap_or_default()),
+                        row("Pool master", master.map(|h| format!("{}  ({})", h.name, h.address)).unwrap_or_default()),
                         row("Version", d.versions().join(", ")),
                         row("Servers", n.to_string()),
                         row("Virtual machines", format!("{} ({} running)", d.vms.len(), running)),
@@ -7720,7 +7884,7 @@ impl App {
                             row("Name", h.name.clone()),
                             row("Description", h.description.clone()),
                             row("Address", h.address.clone()),
-                            row("Role", if h.is_master { "Pool coordinator".into() } else { "Pool member".into() }),
+                            row("Role", if h.is_master { "Pool master".into() } else { "Pool member".into() }),
                             row(
                                 "Status",
                                 if !h.live {
@@ -9515,6 +9679,108 @@ impl App {
         });
     }
 
+    /// What a shut down or suspended VM's console or terminal says, with the button to start or
+    /// resume it (`to`: what it's needed for).
+    fn vm_off_message(&self, ui: &mut Ui, sel: &Node, power: PowerState, to: &str, out: &mut Vec<Intent>) {
+        let pal = self.pal;
+        let (text, op) = match power {
+            PowerState::Suspended => (format!("This VM is suspended. Resume it to {}.", to), "resume"),
+            _ => (format!("This VM is shut down. Start it to {}.", to), "start"),
+        };
+        let action = ACTIONS.iter().position(|a| a.op == op);
+        ui.vertical_centered(|ui| {
+            ui.add_space(80.0);
+            ui.label(egui::RichText::new(text).size(15.0).color(pal.ink_soft));
+            ui.add_space(12.0);
+            if let Some(i) = action {
+                if dialog_button(ui, &pal, op, ACTIONS[i].label, Look::Primary, self.can_run(&ACTIONS[i], sel)) {
+                    out.push(Intent::Action(i));
+                }
+            }
+        });
+    }
+
+    /// A VM's or a server's SSH terminal: its login, then its session. It's for a VM that runs or a
+    /// server that answers; the session goes on while another tab or VM is shown (`terminals`), and
+    /// ends with Close Terminal, `exit` or the VM going off. A server's has its SSH switched on for
+    /// the while (`sshswitch::Hold`), if it's off.
+    fn terminal_tab(&mut self, ui: &mut Ui, sel: &Node, out: &mut Vec<Intent>) {
+        let pal = self.pal;
+        if sel.kind == Kind::Host {
+            self.host_terminal_tab(ui, sel);
+            return;
+        }
+        let Some((sid, vref, name, _, power)) = self.console_target(sel).filter(|_| sel.kind == Kind::Vm) else { return };
+        let note = |ui: &mut Ui, text: &str| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(80.0);
+                ui.label(egui::RichText::new(text).size(15.0).color(pal.ink_soft));
+            });
+        };
+        if !matches!(power, PowerState::Running | PowerState::Paused) {
+            self.vm_off_message(ui, sel, power, "use its terminal", out);
+            return;
+        }
+        if self.server(sid).map_or(false, |s| s.conn.is_demo()) {
+            note(ui, "The demo server has no SSH: its VMs aren't real.");
+            return;
+        }
+        if !crate::terminal::has_ssh() {
+            note(ui, crate::terminal::no_ssh_help());
+            return;
+        }
+        let ips = self.vm_of(sel).map(|x| x.2.ips.clone()).unwrap_or_default();
+        let allow_keyboard = matches!(self.dialog, Dialog::None);
+        let key = (sid, vref.clone());
+        let view = self.terminals.entry(key.clone()).or_insert_with(|| crate::terminal::TerminalView::new(&name, ips.clone()));
+        view.set_addresses(ips);
+        if view.ui(ui, &pal, allow_keyboard) == crate::terminal::Done::Close {
+            self.terminals.remove(&key);
+        }
+    }
+
+    /// A server's terminal: the same login, to its management address.
+    fn host_terminal_tab(&mut self, ui: &mut Ui, sel: &Node) {
+        let pal = self.pal;
+        let Some((s, h)) = self.host_of(sel) else { return };
+        let (sid, host, name, address, answers, demo, conn) = (s.id, h.rref.clone(), h.name.clone(), h.address.clone(), h.live && !h.unreachable, s.conn.is_demo(), s.conn.clone());
+        let note = |ui: &mut Ui, text: &str| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(80.0);
+                ui.label(egui::RichText::new(text).size(15.0).color(pal.ink_soft));
+            });
+        };
+        let key = (sid, host.clone());
+        if !answers && !self.terminals.contains_key(&key) {
+            note(ui, "The server isn't answering, so its terminal can't be used.");
+            return;
+        }
+        if demo {
+            note(ui, "The demo server has no SSH: its servers aren't real.");
+            return;
+        }
+        if !crate::terminal::has_ssh() {
+            note(ui, crate::terminal::no_ssh_help());
+            return;
+        }
+        let allow_keyboard = matches!(self.dialog, Dialog::None);
+        let (tx, server) = (self.tx.clone(), self.server(sid).map(|s| s.name()).unwrap_or_default());
+        let view = self.terminals.entry(key.clone()).or_insert_with(|| {
+            // (what is done to the server's SSH goes to Activities, also after the terminal is gone)
+            let say = {
+                let (host, name) = (host.clone(), name.clone());
+                Arc::new(move |n: crate::sshswitch::Note| {
+                    let _ = tx.send(Msg::HostSsh { sid, server: server.clone(), host: host.clone(), name: name.clone(), note: n });
+                })
+            };
+            crate::terminal::TerminalView::new(&name, vec![address.clone()]).for_host(crate::terminal::HostLogin { conn, host: host.clone(), name: name.clone(), say })
+        });
+        view.set_addresses(vec![address]);
+        if view.ui(ui, &pal, allow_keyboard) == crate::terminal::Done::Close {
+            self.terminals.remove(&key);
+        }
+    }
+
     /// The VM's screen. A shut down or suspended VM has none: offer to start or resume it.
     fn console_tab(&mut self, ui: &mut Ui, sel: &Node, out: &mut Vec<Intent>) {
         let pal = self.pal;
@@ -9531,21 +9797,7 @@ impl App {
         }
         if !matches!(power, PowerState::Running | PowerState::Paused) {
             self.console = None;
-            let (text, op) = match power {
-                PowerState::Suspended => ("This VM is suspended. Resume it to see its console.", "resume"),
-                _ => ("This VM is shut down. Start it to see its console.", "start"),
-            };
-            let action = ACTIONS.iter().position(|a| a.op == op);
-            ui.vertical_centered(|ui| {
-                ui.add_space(80.0);
-                ui.label(egui::RichText::new(text).size(15.0).color(pal.ink_soft));
-                ui.add_space(12.0);
-                if let Some(i) = action {
-                    if dialog_button(ui, &pal, op, ACTIONS[i].label, Look::Primary, self.can_run(&ACTIONS[i], sel)) {
-                        out.push(Intent::Action(i));
-                    }
-                }
-            });
+            self.vm_off_message(ui, sel, power, "see its console", out);
             return;
         }
         if self.console.as_ref().map_or(true, |c| c.sid != sid || c.vm != vref) {
@@ -9587,58 +9839,56 @@ impl App {
         // (All servers': lined up with the Alerts tab's)
         let pad = if root { 28.0 } else { 0.0 };
         let mut open = None;
-        ui.horizontal(|ui| {
-            ui.add_space(pad);
-            ui.vertical(|ui| {
-                ui.set_width(ui.available_width() - pad);
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(12.0, 8.0);
-                    let labels = [format!("Everything  {}", mine.len()), format!("Failed  {}", failed)];
-                    if let Some(i) = performance::segmented(ui, &pal, &labels, if only_failed { 1 } else { 0 }) {
-                        only_failed = i == 1;
-                    }
-                    search_box(ui, &pal, &mut search, "Search history", 200.0);
-                });
-                ui.add_space(8.0);
-                let what = if root { "What this app did since it opened, newest first" } else { "What this app did here since it opened, newest first" };
-                ui.add(egui::Label::new(egui::RichText::new(format!("{}: a line shows what it asked the servers and what they said. What's under way is under Activities too; what needs attention, under Alerts.", what)).size(12.0).color(pal.ink_faint)).wrap());
-                ui.add_space(6.0);
-                let q = search.trim().to_lowercase();
-                let shown: Vec<usize> = mine
-                    .iter()
-                    .copied()
-                    .filter(|&i| !only_failed || self.log[i].status == "Failed")
-                    .filter(|&i| {
-                        let e = &self.log[i];
-                        q.is_empty() || [&e.text, &e.obj, &e.server, &e.status].iter().any(|t| t.to_lowercase().contains(&q))
-                    })
-                    .collect();
-                if shown.is_empty() {
-                    ui.add_space(10.0);
-                    let none = match (mine.is_empty(), only_failed) {
-                        (true, _) => "Nothing yet.",
-                        (false, true) if q.is_empty() => "Nothing failed.",
-                        _ => "Nothing matches.",
-                    };
-                    ui.label(egui::RichText::new(none).color(pal.ink_soft));
-                    return;
+        // (a frame, not a row: a row is one line high, and the table would get no more than that)
+        egui::Frame::new().inner_margin(egui::Margin { left: pad as i8, right: pad as i8, ..Default::default() }).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(12.0, 8.0);
+                let labels = [format!("Everything  {}", mine.len()), format!("Failed  {}", failed)];
+                if let Some(i) = performance::segmented(ui, &pal, &labels, if only_failed { 1 } else { 0 }) {
+                    only_failed = i == 1;
                 }
-                let rows: Vec<Vec<Cell>> = shown
-                    .iter()
-                    .map(|&i| {
-                        let e = &self.log[i];
-                        let mut r = vec![Cell::Text(e.time.clone())];
-                        if root {
-                            r.push(Cell::Text(e.server.clone()));
-                        }
-                        r.extend([Cell::Text(e.obj.clone()), Cell::Text(e.text.clone()), Cell::Status(e.status.clone())]);
-                        r
-                    })
-                    .collect();
-                let headers: &[&str] = if root { &["Time", "Server", "Object", "What happened", "Result"] } else { &["Time", "Object", "What happened", "Result"] };
-                open = self.table(ui, "logs", headers, &rows, true).map(|r| shown[r]);
+                search_box(ui, &pal, &mut search, "Search history", 200.0);
             });
+            ui.add_space(8.0);
+            let what = if root { "What this app did since it opened, newest first" } else { "What this app did here since it opened, newest first" };
+            ui.add(egui::Label::new(egui::RichText::new(format!("{}: a line shows what it asked the servers and what they said. What's under way is under Activities too; what needs attention, under Alerts.", what)).size(12.0).color(pal.ink_faint)).wrap());
+            ui.add_space(6.0);
+            let q = search.trim().to_lowercase();
+            let shown: Vec<usize> = mine
+                .iter()
+                .copied()
+                .filter(|&i| !only_failed || self.log[i].status == "Failed")
+                .filter(|&i| {
+                    let e = &self.log[i];
+                    q.is_empty() || [&e.text, &e.obj, &e.server, &e.status].iter().any(|t| t.to_lowercase().contains(&q))
+                })
+                .collect();
+            if shown.is_empty() {
+                ui.add_space(10.0);
+                let none = match (mine.is_empty(), only_failed) {
+                    (true, _) => "Nothing yet.",
+                    (false, true) if q.is_empty() => "Nothing failed.",
+                    _ => "Nothing matches.",
+                };
+                ui.label(egui::RichText::new(none).color(pal.ink_soft));
+                return;
+            }
+            let rows: Vec<Vec<Cell>> = shown
+                .iter()
+                .map(|&i| {
+                    let e = &self.log[i];
+                    let mut r = vec![Cell::Text(e.time.clone())];
+                    if root {
+                        r.push(Cell::Text(e.server.clone()));
+                    }
+                    r.extend([Cell::Text(e.obj.clone()), Cell::Text(e.text.clone()), Cell::Status(e.status.clone())]);
+                    r
+                })
+                .collect();
+            let headers: &[&str] = if root { &["Time", "Server", "Object", "What happened", "Result"] } else { &["Time", "Object", "What happened", "Result"] };
+            open = self.table(ui, "logs", headers, &rows, true).map(|r| shown[r]);
         });
         self.history_view = (only_failed, search);
         if let Some(i) = open {
@@ -9683,6 +9933,7 @@ impl App {
         // from the snapshot schedule dialogs, and Take Snapshot for several VMs
         let (mut sched_edit, mut sched_pick) = (None, None);
         let mut ip_action: Option<IpAction> = None;
+        let mut shot_action: Option<ShotAction> = None;
         let mut take_many: Option<(Vec<(u32, String, String, bool)>, String, String, bool)> = None;
         let mut revert_to: Option<(u32, String, bool)> = None;
         let mut delete_snap: Option<(u32, String)> = None;
@@ -9838,6 +10089,7 @@ impl App {
                 let saving = self.ip_busy.contains(&d.pif);
                 ip_action = Some(d.ui(ctx, &pal, saving));
             }
+            Dialog::Screenshot(d) => shot_action = Some(d.ui(ctx, &pal)),
             Dialog::TakeSnapshots { vms, name, description, memory, focus } => {
                 dialog_window(ctx, "Take Snapshots").show(ctx, |ui| {
                     ui.set_width(460.0);
@@ -10569,7 +10821,7 @@ impl App {
                     let while_ = if *reboot { "While it restarts" } else { "While it's off" };
                     if *coordinator {
                         ui.add_space(8.0);
-                        crate::newvm::alert(ui, &pal, false, "It's the pool's coordinator.", &format!("{}, the pool's other servers can't be managed, from this app or XenCenter.", while_), None);
+                        crate::newvm::alert(ui, &pal, false, "It's the pool's master.", &format!("{}, the pool's other servers can't be managed, from this app or XenCenter.", while_), None);
                     } else if *alone {
                         ui.add_space(8.0);
                         let until = if *reboot { "until it's back, in a few minutes" } else { "until it's back on" };
@@ -10619,7 +10871,7 @@ impl App {
                     }
                     if *coordinator {
                         ui.add_space(4.0);
-                        soft(ui, "It stays the pool's coordinator: the pool is still managed through it.".into());
+                        soft(ui, "It stays the pool's master: the pool is still managed through it.".into());
                     }
                     if !moving.is_empty() || !stopping.is_empty() {
                         ui.add_space(4.0);
@@ -10869,7 +11121,7 @@ impl App {
                     heading(ui, "Console");
                     tick(ui, &pal, &mut clipboard_on, "Put what's copied in a console on this computer's clipboard");
                     ui.add_space(2.0);
-                    ui.add(egui::Label::new(egui::RichText::new("Text copied in a console (a Windows VM with guest tools, or text selected on a server's) comes onto this computer's clipboard. No key pastes this computer's clipboard into a console: Type the clipboard, in Actions, types it there.").size(12.0).color(pal.ink_soft)).wrap());
+                    ui.add(egui::Label::new(egui::RichText::new("Text copied in a console (a Windows VM with guest tools, or text selected on a server's) comes onto this computer's clipboard. Ctrl+Shift+V (or Actions › Paste or Type the clipboard) puts this computer's clipboard into a console.").size(12.0).color(pal.ink_soft)).wrap());
                     ui.add_space(18.0);
 
                     heading(ui, "Updates");
@@ -11441,6 +11693,17 @@ impl App {
             Some(EditAction::Save(sid, x)) => self.save_schedule(sid, x, ctx),
             Some(EditAction::None) | None => {}
         }
+        match shot_action {
+            Some(ShotAction::Close) => self.dialog = Dialog::None,
+            Some(ShotAction::Copy) => {
+                if let Dialog::Screenshot(d) = &mut self.dialog {
+                    ctx.copy_image((*d.image).clone());
+                    d.note = Some((true, "Copied to this computer's clipboard. If it doesn't paste, use Save as PNG.".into()));
+                }
+            }
+            Some(ShotAction::Save) => self.save_screenshot(ctx),
+            Some(ShotAction::None) | None => {}
+        }
         match ip_action {
             Some(IpAction::Close) => self.dialog = Dialog::None,
             Some(IpAction::Save(c)) => self.change_ip(c, ctx),
@@ -11510,8 +11773,8 @@ impl App {
 
     fn shortcuts(&self, ctx: &egui::Context, sel: &Node) -> Vec<Intent> {
         let mut out = vec![];
-        if !matches!(self.dialog, Dialog::None) || console::has_focus(ctx) {
-            return out; // keys go to the dialog, or to the VM's console
+        if !matches!(self.dialog, Dialog::None) || console::has_focus(ctx) || crate::terminal::has_focus(ctx) {
+            return out; // keys go to the dialog, or to the VM's console or terminal
         }
         let keys = [(Key::B, Shortcut::CtrlB), (Key::E, Shortcut::CtrlE), (Key::R, Shortcut::CtrlR), (Key::Y, Shortcut::CtrlY)];
         for (k, sc) in keys {
@@ -11558,23 +11821,8 @@ impl App {
             })
         });
         if let Some(img) = image {
-            let [w, h] = img.size;
-            let mut buf = Vec::with_capacity(w * h * 4);
-            for c in &img.pixels {
-                buf.extend_from_slice(&c.to_array());
-            }
-            if let Some(dir) = std::path::Path::new(&path).parent() {
-                if !dir.as_os_str().is_empty() {
-                    let _ = std::fs::create_dir_all(dir);
-                }
-            }
-            match image::RgbaImage::from_raw(w as u32, h as u32, buf) {
-                Some(rgba) => {
-                    if let Err(e) = rgba.save_with_format(&path, image::ImageFormat::Png) {
-                        eprintln!("Screenshot failed: {}", e);
-                    }
-                }
-                None => eprintln!("Screenshot failed: bad image size"),
+            if let Err(e) = crate::shot::save_png(std::path::Path::new(&path), &img) {
+                eprintln!("Screenshot failed: {}", e);
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -11650,6 +11898,24 @@ impl eframe::App for App {
         if self.console.as_ref().map_or(false, |c| target.as_ref() != Some(&(c.sid, c.vm.clone()))) {
             self.console = None;
         }
+        // A terminal's session ends with its VM going off (or gone, or its server removed): not
+        // while the server's data is being fetched again.
+        let ended: Vec<(u32, String)> = self
+            .terminals
+            .keys()
+            .filter(|(sid, vm)| match self.server(*sid) {
+                None => true,
+                // (a server's terminal: the key is the server's own, and it goes when the server stops answering)
+                Some(s) => s.data.as_ref().map_or(false, |d| match d.host(vm) {
+                    Some(h) => !h.live || h.unreachable,
+                    None => d.vm(vm).map_or(true, |v| !matches!(v.power, PowerState::Running | PowerState::Paused)),
+                }),
+            })
+            .cloned()
+            .collect();
+        for k in ended {
+            self.terminals.remove(&k);
+        }
         let mut out = self.shortcuts(ctx, &sel);
         // files dropped on the window go to the selected ISO library (winit 0.30 delivers drops on
         // Windows, macOS and X11, not on Wayland: there, Upload's file chooser is the way)
@@ -11672,6 +11938,8 @@ impl eframe::App for App {
                     other => Box::new(other),
                 };
                 self.dialog = Dialog::ConfirmClose { items, soon, back };
+            } else {
+                self.remember_place(ctx);
             }
         }
         // --show add-server | confirm | about: a check's screenshot with that dialog open.
@@ -12141,6 +12409,18 @@ impl eframe::App for App {
                         self.dialog = Dialog::NewNetwork(Box::new(d));
                     }
                 }
+                // (a made-up screen: the demo's consoles are painted text, not a picture)
+                "screenshot" => {
+                    let (w, h) = (1024usize, 768usize);
+                    let bars = [(200u8, 60u8, 60u8), (60, 160, 70), (60, 90, 200), (200, 180, 60)];
+                    let rgba: Vec<u8> = (0..w * h).flat_map(|i| {
+                        let (x, y) = (i % w, i / w);
+                        let (r, g, b) = if y < 48 { (30, 30, 40) } else { bars[x * bars.len() / w] };
+                        let k = 255 - (y as u32 * 90 / h as u32) as u8;
+                        [(r as u32 * k as u32 / 255) as u8, (g as u32 * k as u32 / 255) as u8, (b as u32 * k as u32 / 255) as u8, 255]
+                    }).collect();
+                    self.dialog = Dialog::Screenshot(Box::new(ShotDialog::new(ctx, egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba), "Web Server".into())));
+                }
                 "vm-storage" => out.push(Intent::VmStorage),
                 "new-storage" | "new-storage-inside" | "new-storage-error" => {
                     out.push(Intent::VmStorage);
@@ -12308,7 +12588,7 @@ impl eframe::App for App {
                 (Kind::Root, Tab::Alerts | Tab::Logs) => vec![Tab::Alerts, Tab::Logs],
                 (Kind::Root, Tab::Home) => vec![Tab::Home],
                 (Kind::Root, _) => vec![],
-                _ => tabs.iter().copied().filter(|t| *t != Tab::Console).collect(),
+                _ => tabs.iter().copied().filter(|t| !matches!(t, Tab::Console | Tab::Terminal)).collect(),
             };
             // the least room they take: all in one Actions menu (a connection's, its one button)
             let least = if self.root_of(&sel).is_some() { actions } else { (ACTIONS_BTN + TOOL_GAP + SEP_W + 8.0).min(actions) };
@@ -12476,6 +12756,7 @@ impl eframe::App for App {
                 Tab::Storage => self.storage(ui, &sel),
                 Tab::Networking => self.networking(ui, &sel),
                 Tab::Console => self.console_tab(ui, &sel, &mut out),
+                Tab::Terminal => self.terminal_tab(ui, &sel, &mut out),
                 Tab::IsoFiles => self.iso_files(ui, &sel, &mut out),
                 Tab::IsoLibrary => self.iso_library_page(ui, &mut out),
                 Tab::VmStorage => self.vm_storage_page(ui, &mut out),
@@ -12494,6 +12775,7 @@ impl eframe::App for App {
 
         self.dialogs(ctx);
         self.convert_dialogs(ctx);
+        self.helper_notes_left(self.tab);
         self.apply(out, &sel, ctx);
         self.activities_for(user_from);
         // files dragged over the window: say where they'd go
@@ -12720,6 +13002,11 @@ pub(crate) enum Look {
 
 /// A dialog button: an icon (a `paint_glyph` name), then its label.
 pub(crate) fn dialog_button(ui: &mut Ui, pal: &Pal, glyph: &str, label: &str, look: Look, enabled: bool) -> bool {
+    dialog_button_response(ui, pal, glyph, label, look, enabled).clicked()
+}
+
+/// `dialog_button`, as the response (for a hover text, or a list that opens under it).
+pub(crate) fn dialog_button_response(ui: &mut Ui, pal: &Pal, glyph: &str, label: &str, look: Look, enabled: bool) -> egui::Response {
     let font = egui::TextStyle::Button.resolve(ui.style());
     let content = 22.0 + ui.painter().layout_no_wrap(label.to_string(), font.clone(), pal.ink).size().x;
     let filled = enabled && look != Look::Plain;
@@ -12744,7 +13031,7 @@ pub(crate) fn dialog_button(ui: &mut Ui, pal: &Pal, glyph: &str, label: &str, lo
     };
     paint_glyph_on(ui.painter(), Rect::from_center_size(pos2(x + 8.0, cy), vec2(16.0, 16.0)), glyph, icon, bg);
     ui.painter().text(pos2(x + 22.0, cy), Align2::LEFT_CENTER, label, font, text);
-    resp.clicked()
+    resp
 }
 
 /// How wide a labelled toolbar button is.
@@ -13005,7 +13292,7 @@ fn mounted_on_up<'a>(d: &'a PoolData, x: &'a SrInfo) -> impl Iterator<Item = &'a
 /// Where a storage is mounted, in words.
 fn sr_status(d: &PoolData, x: &SrInfo) -> String {
     let name = |h: &str| match d.host(h) {
-        Some(h) if h.is_master && d.is_pool() => format!("{} (coordinator)", h.name),
+        Some(h) if h.is_master => format!("{} (master)", h.name),
         Some(h) => h.name.clone(),
         None => h.to_string(),
     };
@@ -13521,10 +13808,10 @@ fn power_row(ui: &mut Ui, pal: &Pal, i: usize, ok: bool, out: &mut Vec<Intent>) 
 /// How wide the Console button is.
 const CONSOLE_BTN: f32 = 104.0;
 
-/// The Console button before the tab row's separator: a terminal's black with a white prompt and
+/// The Console button (and the Terminal one beside it) before the tab row's separator: a terminal's black with a white prompt and
 /// name, in both themes; ringed in the accent colour while the console is shown (as the tab it
 /// stands for).
-fn console_button(ui: &mut Ui, pal: &Pal, on: bool) -> egui::Response {
+fn console_button(ui: &mut Ui, pal: &Pal, on: bool, label: &str) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(vec2(CONSOLE_BTN, TOOL_BTN.y), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let p = ui.painter();
@@ -13540,7 +13827,7 @@ fn console_button(ui: &mut Ui, pal: &Pal, on: bool) -> egui::Response {
         p.rect_stroke(pill, CornerRadius::from(7.0), Stroke::new(1.0_f32, Color32::from_white_alpha(28)), egui::StrokeKind::Middle);
     }
     let font = FontId::new(13.0, FontFamily::Monospace);
-    let text = p.layout_no_wrap("Console".into(), font, ink);
+    let text = p.layout_no_wrap(label.into(), font, ink);
     // a prompt, ">_", then its name
     let x = pill.center().x - (12.0 + 8.0 + text.size().x) / 2.0;
     let c = pos2(x + 4.0, pill.center().y);
@@ -13562,6 +13849,8 @@ enum Quick {
     Paste,
     /// This computer's clipboard typed, a key for each character.
     Type,
+    /// A picture of the VM's screen.
+    Screenshot,
 }
 
 impl Quick {
@@ -13573,6 +13862,7 @@ impl Quick {
             Quick::CtrlAltDel => "Send Ctrl+Alt+Del",
             Quick::Paste => "Paste the clipboard (VM Tools)",
             Quick::Type => "Type the clipboard",
+            Quick::Screenshot => "Screenshot",
         }
     }
 }
@@ -13873,13 +14163,15 @@ struct Settings {
     clipboard: bool,
     /// The window's size when it was last closed or resized (not maximized), in logical pixels.
     window: Option<(f32, f32)>,
+    /// Where the window was when it was last closed or moved (place.rs).
+    place: Option<crate::place::Place>,
     /// Nothing that changes a server or a VM is sent.
     view_only: bool,
 }
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { theme: ThemeMode::System, sidebar_open: true, zoom: 1.0, updates: false, betas: false, repair: true, clipboard: true, view_only: true, window: None }
+        Settings { theme: ThemeMode::System, sidebar_open: true, zoom: 1.0, updates: false, betas: false, repair: true, clipboard: true, view_only: true, window: None, place: None }
     }
 }
 
@@ -13908,8 +14200,9 @@ fn settings_from(text: &str) -> Settings {
                 "clipboard" => s.clipboard = v.trim() != "off",
                 "view_only" => s.view_only = v.trim() != "off",
                 "window" => {
-                    s.window = v.trim().split_once('x').and_then(|(w, h)| Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?))).filter(|(w, h)| (WINDOW_LEAST.0..=10_000.0).contains(w) && (WINDOW_LEAST.1..=10_000.0).contains(h))
+                    s.window = v.trim().split_once('x').and_then(|(w, h)| Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?))).filter(|(w, h)| (WINDOW_FLOOR.0..=10_000.0).contains(w) && (WINDOW_FLOOR.1..=10_000.0).contains(h))
                 }
+                "place" => s.place = crate::place::Place::parse(v),
                 "zoom" => s.zoom = v.trim().parse::<f32>().ok().filter(|z| (0.5..=3.0).contains(z)).unwrap_or(1.0),
                 _ => {}
             }
@@ -13924,25 +14217,50 @@ fn save_settings(s: &Settings) {
     let on = |b: bool| if b { "on" } else { "off" };
     let text = format!("theme={}\nsidebar={}\nzoom={:.2}\nupdates={}\nbetas={}\nrepair={}\nclipboard={}\nview_only={}\n", s.theme.as_str(), if s.sidebar_open { "open" } else { "folded" }, s.zoom, on(s.updates), on(s.betas), on(s.repair), on(s.clipboard), on(s.view_only));
     let window = s.window.map(|(w, h)| format!("window={}x{}\n", w.round(), h.round())).unwrap_or_default();
-    let _ = std::fs::write(dir.join("settings.txt"), text + &window);
+    let place = s.place.map(|p| format!("place={}\n", p.text())).unwrap_or_default();
+    let _ = std::fs::write(dir.join("settings.txt"), text + &window + &place);
 }
 
-/// The least the window can be, in logical pixels (main.rs sets it as the window's minimum).
-pub(crate) const WINDOW_LEAST: (f32, f32) = (760.0, 480.0);
+/// The least the window can be, in points (egui's pixels at zoom 1.0): wide enough that nothing
+/// is cut off (the toolbar's names, the Console and Terminal buttons), and as tall as it first
+/// opens. On a screen that can't hold it, the least is what fits (`window_least`).
+pub(crate) const WINDOW_LEAST: (f32, f32) = (1430.0, 740.0);
+
+/// The smallest window a saved size may be (an older version's least was 760 x 480): a saved size
+/// below `WINDOW_LEAST` opens at the least instead.
+const WINDOW_FLOOR: (f32, f32) = (760.0, 480.0);
+
+/// The least the window can be now, in points: `WINDOW_LEAST`, or less where the screen (its
+/// size in points, when it is known) can't hold that, with room left for the title bar and panels.
+pub(crate) fn window_least(monitor: Option<egui::Vec2>, zoom: f32) -> egui::Vec2 {
+    let mut least = vec2(WINDOW_LEAST.0, WINDOW_LEAST.1);
+    if let Some(m) = monitor {
+        least.x = least.x.min(m.x);
+        least.y = least.y.min((m.y - 80.0 / zoom).max(WINDOW_FLOOR.1 / zoom));
+    }
+    least.max(vec2(WINDOW_FLOOR.0, WINDOW_FLOOR.1) / zoom)
+}
 
 /// How tall the Settings dialog is, in points (egui's pixels at zoom 1.0), as drawn in the demo:
 /// the window opens tall enough to show it whole.
 const SETTINGS_TALL: f32 = 940.0;
 
-/// The size the window opens at, in logical pixels: the last one used, else wide enough for the
+/// The size the window opens at, in logical pixels, and the place it was last seen at (none: the
+/// desktop chooses): the last one used, else wide enough for the
 /// tree and a page and tall enough for all of Settings (at the saved zoom). Never bigger than the
 /// screen: that is seen to once the window is open (`keep_window_size`).
-pub(crate) fn opening_size() -> [f32; 2] {
-    let saved = load_settings();
-    match saved.window {
-        Some((w, h)) => [w, h],
-        None => [1180.0, (SETTINGS_TALL * saved.zoom).max(740.0)],
-    }
+pub(crate) fn opening() -> ([f32; 2], Option<crate::place::Place>, [f32; 2]) {
+    opening_from(&load_settings())
+}
+
+fn opening_from(saved: &Settings) -> ([f32; 2], Option<crate::place::Place>, [f32; 2]) {
+    // (logical pixels: the least in points at the saved zoom)
+    let least = [WINDOW_LEAST.0 * saved.zoom, WINDOW_LEAST.1 * saved.zoom];
+    let size = match saved.window {
+        Some((w, h)) => [w.max(least[0]), h.max(least[1])],
+        None => [least[0], (SETTINGS_TALL * saved.zoom).max(least[1])],
+    };
+    (size, saved.place, least)
 }
 
 /// Earlier servers and the account used on each, newest first.
@@ -14161,6 +14479,10 @@ fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert("inter".into(), std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../assets/fonts/Inter-Regular.ttf"))));
     fonts.font_data.insert("inter-semibold".into(), std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../assets/fonts/Inter-SemiBold.ttf"))));
+    // the icons of terminal themes (a distro's logo, a folder, a git branch, the Powerline arrows), for
+    // the terminal's text: last of the monospace fonts, so it's used only where the others have nothing
+    fonts.font_data.insert("nerd-symbols".into(), std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../assets/fonts/SymbolsNerdFontMono-Regular.ttf"))));
+    fonts.families.entry(FontFamily::Monospace).or_default().push("nerd-symbols".into());
     let regular = fonts.families.entry(FontFamily::Proportional).or_default();
     regular.insert(0, "inter".into());
     let mut bold = regular.clone();
@@ -14180,6 +14502,35 @@ fn setup_fonts(ctx: &egui::Context) {
 mod tests {
     /// Looking for new versions and betas are off unless a saved file says on: a copy that saved
     /// its choice keeps it.
+    #[test]
+    fn a_window_saved_smaller_than_the_least_opens_at_the_least() {
+        let small = settings_from("window=900x600\nzoom=1.00\n");
+        assert_eq!(opening_from(&small).0, [1430.0, 740.0]);
+        // one wider than the least is kept, and the least follows the zoom
+        assert_eq!(opening_from(&settings_from("window=1600x900\n")).0, [1600.0, 900.0]);
+        let big = settings_from("window=1500x800\nzoom=1.50\n");
+        assert_eq!(opening_from(&big).0, [2145.0, 1110.0]);
+        assert_eq!(opening_from(&big).2, [2145.0, 1110.0]);
+        // none saved: as wide as the least, tall enough for Settings
+        assert_eq!(opening_from(&Settings::default()).0, [1430.0, 940.0]);
+    }
+
+    #[test]
+    fn the_least_window_is_what_the_screen_can_hold_of_it() {
+        // a big screen: the whole least, at any zoom (it is in points)
+        assert_eq!(window_least(Some(vec2(2560.0, 1440.0)), 1.0), vec2(1430.0, 740.0));
+        assert_eq!(window_least(Some(vec2(1920.0, 1080.0)), 1.25), vec2(1430.0, 740.0));
+        // not known yet: the whole least
+        assert_eq!(window_least(None, 1.0), vec2(1430.0, 740.0));
+        // a 1366 x 768 laptop: the screen's width, and its height less the title bar and panels
+        assert_eq!(window_least(Some(vec2(1366.0, 768.0)), 1.0), vec2(1366.0, 688.0));
+        // 1920 x 1080 at 150% is 1280 x 720 points
+        assert_eq!(window_least(Some(vec2(1280.0, 720.0)), 1.5), vec2(1280.0, 720.0 - 80.0 / 1.5));
+        // never below the floor, whatever the screen says
+        assert!(window_least(Some(vec2(300.0, 200.0)), 1.0).x >= 300.0_f32.min(WINDOW_FLOOR.0));
+        assert!(window_least(Some(vec2(800.0, 200.0)), 1.0).y >= WINDOW_FLOOR.1);
+    }
+
     #[test]
     fn the_windows_size_is_kept_and_a_wrong_one_is_not() {
         assert_eq!(settings_from("").window, None);
@@ -14274,6 +14625,15 @@ mod tests {
         assert!(VmChange::Resources { vcpus: 2, cores_per_socket: 1, memory: 1 << 30 }.is_setting());
         assert!(!VmChange::AddDisk { name: "Data".into(), size: 1 << 30, sr: "sr".into() }.is_setting());
         assert!(!VmChange::GrowDisk { vdi: "vdi".into(), size: 1 << 30 }.is_setting());
+    }
+
+    #[test]
+    fn a_noticed_line_is_under_activities_and_a_plain_finished_one_is_only_in_history() {
+        // (the lines of SSH switched on and off for a terminal are noticed: a plain "Done" line isn't listed)
+        let shown = |e: &LogEntry| e.activity && !e.quiet;
+        assert!(shown(&LogEntry::noticed(1, "pool", Some("host-a"), "host-a", "SSH was switched on on host-a for a terminal", "Done")));
+        assert!(shown(&LogEntry::noticed(1, "pool", Some("host-a"), "host-a", "SSH is still switched on on host-a", "Failed")));
+        assert!(!shown(&LogEntry::new(1, "pool", Some("host-a"), "host-a", "Looked for the disks", "Done")));
     }
 
     #[test]
