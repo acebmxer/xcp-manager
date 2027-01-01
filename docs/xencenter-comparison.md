@@ -1,7 +1,7 @@
 # xcp-manager and XenCenter
 
 What xcp-manager does next to XenCenter, a Windows console for XenServer that also works with
-XCP-ng, as of xcp-manager **0.1.0 beta 7** (December 2026). xcp-manager works with XCP-ng pools
+XCP-ng, as of xcp-manager **0.2.0** (January 2027). xcp-manager works with XCP-ng pools
 only (tested on 8.3) and covers what a small or home pool uses most; the big-pool features (high
 availability, Workload Balancing, Active Directory…) are left to XenCenter. The xcp-manager column
 was checked against the code; the XenCenter column is kept from the XenCenter 2026.6.0 manual, as
@@ -176,6 +176,7 @@ Spotted a mistake? [Open an issue](https://github.com/acebmxer/xcp-manager/issue
    been tried on XCP-ng yet.
 5. Switch SSH On and Switch SSH Off are in a server's Actions. The app also switches SSH on by itself where it needs it
    (to look at a server's disks for *Whole disk*, for beta updates, and for a server's Terminal), after asking,
-   and off again. Built, but not tried on a real pool yet.
+   and off again. Switching SSH on and off by hand, and for a server's Terminal, was tried on a real pool on
+   Linux; not on Windows, and not the server's 1 hour timeout running out.
 6. The app doesn't install them. The generalize script (Make Template shows its command) installs
    the guest agent from the guest tools ISO in the DVD drive, or from the system's package.

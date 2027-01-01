@@ -203,6 +203,14 @@ and bold text is a brighter colour, not thicker letters.
 - A new Windows 11 VM with Secure Boot and a virtual TPM, up to the disk page of
   Windows setup.
 
-**Terminal** (saved logins, keys and a server's terminal included) has not been tried on a real VM or pool yet, nor on Windows; the key file's rights on Windows are not confirmed. **Open in** was run against Konsole, GNOME Terminal, kitty, Alacritty, Tilix, Xfce Terminal and xterm with a stand-in `ssh` only; Termius was tried on Linux on a real VM, open and closed, logging in with a password and with a key chosen in Termius. PuTTY and the Windows programs have not been tried. **Paste the clipboard** on a Windows VM has not been tried. **Screenshot** has
-not been tried on a real console yet, and **Copy** has not been tried on Wayland
-or Windows. The other actions on this page are not confirmed on a real pool.
+**Terminal** (saved logins, keys and a server's terminal included) was tried on Linux, on a real VM and a real
+server: logging in, the mouse, the drawn lines, the Copy and Paste menu, saving a login, importing a key and
+Forget, and a server's terminal with SSH off, switched on and off again, with the lines in Activities. It has
+not been tried on Windows, and the key file's rights there are not confirmed. **Switch SSH On** and **Switch
+SSH Off** were tried on a real pool on Linux. **Open in** was tried on Linux with Konsole and Termius, from a
+VM and from a server, including the question when SSH is off; with GNOME Terminal, kitty, Alacritty, Tilix,
+Xfce Terminal and xterm it was run with a stand-in `ssh` only. PuTTY and the Windows programs have not been
+tried, and neither has the hour running out. **Paste the clipboard** on a Windows VM has not been tried.
+**Ctrl+Shift+V** was tried on Linux, typing at a Linux VM's login prompt, and **Screenshot** on Linux with
+KDE and Wayland (the window, **Copy**, pasted as a file in the file manager, and **Save as PNG**); neither
+has been tried on Windows, and **Copy** has not been tried on X11. The other actions on this page are not confirmed on a real pool.

@@ -38,6 +38,20 @@ With View only off, connecting can change some things by itself: see
 [View only](../README.md#view-only). The storage half of that has its own tick
 in **Settings**: **Mount storage again when it's found unmounted**.
 
+## The window
+
+The window can't be made smaller than 1430 x 740, so nothing is cut off (the Console
+and Terminal buttons, the toolbar's names). On a screen too small for that, such as a
+1366-pixel laptop screen, the smallest size is what the screen holds. A window saved
+smaller by an earlier version opens at that size.
+
+The app remembers the window's size and where it was, and opens there again (also when
+it restarts itself after an update), on the monitor it was closed on. If that monitor is
+no longer connected, the desktop chooses. This works on Windows, on X11 and on KDE with
+Wayland; other Wayland desktops, GNOME for one, choose the place themselves.
+Two monitors were tried on KDE with Wayland; X11 was tried with one screen; Windows has
+not been tried.
+
 ## Tried on a real pool
 
 Connecting with View only on, on XCP-ng 8.3, and saved passwords.

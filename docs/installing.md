@@ -1,6 +1,6 @@
 # Installing and updating
 
-Written for version 0.1.0. Which kind of install a copy is (AppImage, Fedora package,
+Written for version 0.2.0. Which kind of install a copy is (AppImage, Fedora package,
 Debian package, Arch package or Windows) is shown after the version number in
 **Settings** and in **About this app**.
 
@@ -47,5 +47,5 @@ stable version instead.
 
 ## Tried on a real system
 
-The app updated itself as an AppImage (from beta 7 to 0.1.0) and as the Fedora package. Updating itself
-on Windows, Debian or Arch has not been tried.
+The app updated itself as an AppImage (from beta 7 to 0.1.0, and from 0.1.0 to 0.2.0 beta 1) and as the
+Fedora package. Updating itself on Windows, Debian or Arch has not been tried.
