@@ -40,7 +40,7 @@ winresource = "0.1"
 # egui's wgpu comes with no graphics backend chosen: Linux needs Vulkan and OpenGL, Windows needs
 # DirectX 12 (it also has a software fallback, WARP, for computers without a graphics driver).
 [target.'cfg(target_os = "linux")'.dependencies]
-wgpu = { version = "30.0", default-features = false, features = ["vulkan", "gles", "wgsl"] }
+wgpu = { version = "31.0", default-features = false, features = ["vulkan", "gles", "wgsl"] }
 zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] } # KDE on Wayland: asks KWin where the window is, and puts it back (place.rs)
 
 [target.'cfg(windows)'.dependencies]
