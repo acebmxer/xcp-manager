@@ -1023,10 +1023,14 @@ pub struct App {
     /// The window's size as last seen (not maximized), in logical pixels; kept in the settings once
     /// it has stayed so for a second.
     window: Option<(f32, f32)>,
+    /// Where the window was last seen (not maximized); kept beside its size (place.rs).
+    place: Option<crate::place::Place>,
     /// When it last changed and isn't saved yet.
     window_changed: Option<Instant>,
     /// The window has been fitted to its screen (once, as it opens).
     window_fitted: bool,
+    /// The least size last told to the window (points, and the zoom it was for).
+    least_sent: Option<(f32, f32, f32)>,
     /// Look for a newer version as the app starts (Settings).
     check_updates: bool,
     /// Updates may be to a beta, and a beta goes back to the stable version when that's off.
@@ -1261,8 +1265,10 @@ impl App {
             theme_mode,
             zoom: saved.zoom,
             window: saved.window,
+            place: saved.place,
             window_changed: None,
             window_fitted: false,
+            least_sent: None,
             check_updates: saved.updates,
             check_betas: saved.betas,
             update_checking: false,
@@ -1441,12 +1447,21 @@ impl App {
         let Some(inner) = inner else { return };
         // (egui's points are the window's logical pixels divided by the zoom)
         let zoom = ctx.zoom_factor();
+        // the least size, or what the screen holds of it: told to the window again when the screen
+        // or the zoom changes (before it is fitted below, or it couldn't shrink)
+        if let Some(m) = monitor {
+            let least = window_least(Some(m), zoom);
+            if self.least_sent != Some((least.x, least.y, zoom)) {
+                self.least_sent = Some((least.x, least.y, zoom));
+                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(least));
+            }
+        }
         let size = (inner.width() * zoom, inner.height() * zoom);
         if !self.window_fitted {
             self.window_fitted = true;
             if let Some(m) = monitor.filter(|_| !big) {
                 // (less than the screen's height: its title bar and panels)
-                let room = (m.x * zoom, (m.y * zoom - 80.0).max(WINDOW_LEAST.1));
+                let room = (m.x * zoom, (m.y * zoom - 80.0).max(WINDOW_FLOOR.1));
                 if size.0 > room.0 || size.1 > room.1 {
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(size.0.min(room.0) / zoom, size.1.min(room.1) / zoom)));
                     return;
@@ -1460,6 +1475,11 @@ impl App {
             self.window = Some(size);
             self.window_changed = Some(Instant::now());
         }
+        // (where the window tells its place itself; a Wayland desktop is asked when the app closes)
+        if let Some(p) = crate::place::read(ctx, false).filter(|p| self.place != Some(*p)) {
+            self.place = Some(p);
+            self.window_changed = Some(Instant::now());
+        }
         if let Some(t) = self.window_changed {
             if t.elapsed() >= Duration::from_secs(1) {
                 self.window_changed = None;
@@ -1470,9 +1490,26 @@ impl App {
         }
     }
 
+    /// Asks where the window is now, a Wayland desktop included, and saves it: as the app closes,
+    /// and before it starts its new version, which opens there.
+    fn remember_place(&mut self, ctx: &egui::Context) {
+        if self.shot_path.is_some() || ctx.input(|i| i.viewport().maximized.unwrap_or(false) || i.viewport().fullscreen.unwrap_or(false)) {
+            return;
+        }
+        if let Some(p) = crate::place::read(ctx, true) {
+            if self.place != Some(p) {
+                self.place = Some(p);
+                self.window_changed = Some(Instant::now());
+            }
+        }
+        if self.window_changed.take().is_some() {
+            self.save_settings();
+        }
+    }
+
     fn save_settings(&self) {
         if self.shot_path.is_none() {
-            save_settings(&Settings { theme: self.theme_mode, sidebar_open: self.sidebar_open, zoom: self.zoom, updates: self.check_updates, betas: self.check_betas, repair: self.auto_repair, clipboard: self.share_clipboard, view_only: crate::conn::view_only(), window: self.window });
+            save_settings(&Settings { theme: self.theme_mode, sidebar_open: self.sidebar_open, zoom: self.zoom, updates: self.check_updates, betas: self.check_betas, repair: self.auto_repair, clipboard: self.share_clipboard, view_only: crate::conn::view_only(), window: self.window, place: self.place });
         }
     }
 
@@ -4417,6 +4454,8 @@ impl App {
                     Ok(exe) => {
                         // the new version starts, this one closes
                         let args: Vec<String> = std::env::args().skip(1).collect();
+                        // (it opens where this one is: saved before it reads its settings)
+                        self.remember_place(ctx);
                         // (without what this AppImage's runtime set for itself: the new one sets its own)
                         match std::process::Command::new(&exe).args(args).env(crate::single::TAKING_OVER, "1").env_remove("APPIMAGE").env_remove("APPDIR").env_remove("ARGV0").env_remove("OWD").spawn() {
                             Ok(_) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
@@ -9800,58 +9839,56 @@ impl App {
         // (All servers': lined up with the Alerts tab's)
         let pad = if root { 28.0 } else { 0.0 };
         let mut open = None;
-        ui.horizontal(|ui| {
-            ui.add_space(pad);
-            ui.vertical(|ui| {
-                ui.set_width(ui.available_width() - pad);
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(12.0, 8.0);
-                    let labels = [format!("Everything  {}", mine.len()), format!("Failed  {}", failed)];
-                    if let Some(i) = performance::segmented(ui, &pal, &labels, if only_failed { 1 } else { 0 }) {
-                        only_failed = i == 1;
-                    }
-                    search_box(ui, &pal, &mut search, "Search history", 200.0);
-                });
-                ui.add_space(8.0);
-                let what = if root { "What this app did since it opened, newest first" } else { "What this app did here since it opened, newest first" };
-                ui.add(egui::Label::new(egui::RichText::new(format!("{}: a line shows what it asked the servers and what they said. What's under way is under Activities too; what needs attention, under Alerts.", what)).size(12.0).color(pal.ink_faint)).wrap());
-                ui.add_space(6.0);
-                let q = search.trim().to_lowercase();
-                let shown: Vec<usize> = mine
-                    .iter()
-                    .copied()
-                    .filter(|&i| !only_failed || self.log[i].status == "Failed")
-                    .filter(|&i| {
-                        let e = &self.log[i];
-                        q.is_empty() || [&e.text, &e.obj, &e.server, &e.status].iter().any(|t| t.to_lowercase().contains(&q))
-                    })
-                    .collect();
-                if shown.is_empty() {
-                    ui.add_space(10.0);
-                    let none = match (mine.is_empty(), only_failed) {
-                        (true, _) => "Nothing yet.",
-                        (false, true) if q.is_empty() => "Nothing failed.",
-                        _ => "Nothing matches.",
-                    };
-                    ui.label(egui::RichText::new(none).color(pal.ink_soft));
-                    return;
+        // (a frame, not a row: a row is one line high, and the table would get no more than that)
+        egui::Frame::new().inner_margin(egui::Margin { left: pad as i8, right: pad as i8, ..Default::default() }).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(12.0, 8.0);
+                let labels = [format!("Everything  {}", mine.len()), format!("Failed  {}", failed)];
+                if let Some(i) = performance::segmented(ui, &pal, &labels, if only_failed { 1 } else { 0 }) {
+                    only_failed = i == 1;
                 }
-                let rows: Vec<Vec<Cell>> = shown
-                    .iter()
-                    .map(|&i| {
-                        let e = &self.log[i];
-                        let mut r = vec![Cell::Text(e.time.clone())];
-                        if root {
-                            r.push(Cell::Text(e.server.clone()));
-                        }
-                        r.extend([Cell::Text(e.obj.clone()), Cell::Text(e.text.clone()), Cell::Status(e.status.clone())]);
-                        r
-                    })
-                    .collect();
-                let headers: &[&str] = if root { &["Time", "Server", "Object", "What happened", "Result"] } else { &["Time", "Object", "What happened", "Result"] };
-                open = self.table(ui, "logs", headers, &rows, true).map(|r| shown[r]);
+                search_box(ui, &pal, &mut search, "Search history", 200.0);
             });
+            ui.add_space(8.0);
+            let what = if root { "What this app did since it opened, newest first" } else { "What this app did here since it opened, newest first" };
+            ui.add(egui::Label::new(egui::RichText::new(format!("{}: a line shows what it asked the servers and what they said. What's under way is under Activities too; what needs attention, under Alerts.", what)).size(12.0).color(pal.ink_faint)).wrap());
+            ui.add_space(6.0);
+            let q = search.trim().to_lowercase();
+            let shown: Vec<usize> = mine
+                .iter()
+                .copied()
+                .filter(|&i| !only_failed || self.log[i].status == "Failed")
+                .filter(|&i| {
+                    let e = &self.log[i];
+                    q.is_empty() || [&e.text, &e.obj, &e.server, &e.status].iter().any(|t| t.to_lowercase().contains(&q))
+                })
+                .collect();
+            if shown.is_empty() {
+                ui.add_space(10.0);
+                let none = match (mine.is_empty(), only_failed) {
+                    (true, _) => "Nothing yet.",
+                    (false, true) if q.is_empty() => "Nothing failed.",
+                    _ => "Nothing matches.",
+                };
+                ui.label(egui::RichText::new(none).color(pal.ink_soft));
+                return;
+            }
+            let rows: Vec<Vec<Cell>> = shown
+                .iter()
+                .map(|&i| {
+                    let e = &self.log[i];
+                    let mut r = vec![Cell::Text(e.time.clone())];
+                    if root {
+                        r.push(Cell::Text(e.server.clone()));
+                    }
+                    r.extend([Cell::Text(e.obj.clone()), Cell::Text(e.text.clone()), Cell::Status(e.status.clone())]);
+                    r
+                })
+                .collect();
+            let headers: &[&str] = if root { &["Time", "Server", "Object", "What happened", "Result"] } else { &["Time", "Object", "What happened", "Result"] };
+            open = self.table(ui, "logs", headers, &rows, true).map(|r| shown[r]);
         });
         self.history_view = (only_failed, search);
         if let Some(i) = open {
@@ -11901,6 +11938,8 @@ impl eframe::App for App {
                     other => Box::new(other),
                 };
                 self.dialog = Dialog::ConfirmClose { items, soon, back };
+            } else {
+                self.remember_place(ctx);
             }
         }
         // --show add-server | confirm | about: a check's screenshot with that dialog open.
@@ -14124,13 +14163,15 @@ struct Settings {
     clipboard: bool,
     /// The window's size when it was last closed or resized (not maximized), in logical pixels.
     window: Option<(f32, f32)>,
+    /// Where the window was when it was last closed or moved (place.rs).
+    place: Option<crate::place::Place>,
     /// Nothing that changes a server or a VM is sent.
     view_only: bool,
 }
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { theme: ThemeMode::System, sidebar_open: true, zoom: 1.0, updates: false, betas: false, repair: true, clipboard: true, view_only: true, window: None }
+        Settings { theme: ThemeMode::System, sidebar_open: true, zoom: 1.0, updates: false, betas: false, repair: true, clipboard: true, view_only: true, window: None, place: None }
     }
 }
 
@@ -14159,8 +14200,9 @@ fn settings_from(text: &str) -> Settings {
                 "clipboard" => s.clipboard = v.trim() != "off",
                 "view_only" => s.view_only = v.trim() != "off",
                 "window" => {
-                    s.window = v.trim().split_once('x').and_then(|(w, h)| Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?))).filter(|(w, h)| (WINDOW_LEAST.0..=10_000.0).contains(w) && (WINDOW_LEAST.1..=10_000.0).contains(h))
+                    s.window = v.trim().split_once('x').and_then(|(w, h)| Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?))).filter(|(w, h)| (WINDOW_FLOOR.0..=10_000.0).contains(w) && (WINDOW_FLOOR.1..=10_000.0).contains(h))
                 }
+                "place" => s.place = crate::place::Place::parse(v),
                 "zoom" => s.zoom = v.trim().parse::<f32>().ok().filter(|z| (0.5..=3.0).contains(z)).unwrap_or(1.0),
                 _ => {}
             }
@@ -14175,25 +14217,50 @@ fn save_settings(s: &Settings) {
     let on = |b: bool| if b { "on" } else { "off" };
     let text = format!("theme={}\nsidebar={}\nzoom={:.2}\nupdates={}\nbetas={}\nrepair={}\nclipboard={}\nview_only={}\n", s.theme.as_str(), if s.sidebar_open { "open" } else { "folded" }, s.zoom, on(s.updates), on(s.betas), on(s.repair), on(s.clipboard), on(s.view_only));
     let window = s.window.map(|(w, h)| format!("window={}x{}\n", w.round(), h.round())).unwrap_or_default();
-    let _ = std::fs::write(dir.join("settings.txt"), text + &window);
+    let place = s.place.map(|p| format!("place={}\n", p.text())).unwrap_or_default();
+    let _ = std::fs::write(dir.join("settings.txt"), text + &window + &place);
 }
 
-/// The least the window can be, in logical pixels (main.rs sets it as the window's minimum).
-pub(crate) const WINDOW_LEAST: (f32, f32) = (760.0, 480.0);
+/// The least the window can be, in points (egui's pixels at zoom 1.0): wide enough that nothing
+/// is cut off (the toolbar's names, the Console and Terminal buttons), and as tall as it first
+/// opens. On a screen that can't hold it, the least is what fits (`window_least`).
+pub(crate) const WINDOW_LEAST: (f32, f32) = (1430.0, 740.0);
+
+/// The smallest window a saved size may be (an older version's least was 760 x 480): a saved size
+/// below `WINDOW_LEAST` opens at the least instead.
+const WINDOW_FLOOR: (f32, f32) = (760.0, 480.0);
+
+/// The least the window can be now, in points: `WINDOW_LEAST`, or less where the screen (its
+/// size in points, when it is known) can't hold that, with room left for the title bar and panels.
+pub(crate) fn window_least(monitor: Option<egui::Vec2>, zoom: f32) -> egui::Vec2 {
+    let mut least = vec2(WINDOW_LEAST.0, WINDOW_LEAST.1);
+    if let Some(m) = monitor {
+        least.x = least.x.min(m.x);
+        least.y = least.y.min((m.y - 80.0 / zoom).max(WINDOW_FLOOR.1 / zoom));
+    }
+    least.max(vec2(WINDOW_FLOOR.0, WINDOW_FLOOR.1) / zoom)
+}
 
 /// How tall the Settings dialog is, in points (egui's pixels at zoom 1.0), as drawn in the demo:
 /// the window opens tall enough to show it whole.
 const SETTINGS_TALL: f32 = 940.0;
 
-/// The size the window opens at, in logical pixels: the last one used, else wide enough for the
+/// The size the window opens at, in logical pixels, and the place it was last seen at (none: the
+/// desktop chooses): the last one used, else wide enough for the
 /// tree and a page and tall enough for all of Settings (at the saved zoom). Never bigger than the
 /// screen: that is seen to once the window is open (`keep_window_size`).
-pub(crate) fn opening_size() -> [f32; 2] {
-    let saved = load_settings();
-    match saved.window {
-        Some((w, h)) => [w, h],
-        None => [1180.0, (SETTINGS_TALL * saved.zoom).max(740.0)],
-    }
+pub(crate) fn opening() -> ([f32; 2], Option<crate::place::Place>, [f32; 2]) {
+    opening_from(&load_settings())
+}
+
+fn opening_from(saved: &Settings) -> ([f32; 2], Option<crate::place::Place>, [f32; 2]) {
+    // (logical pixels: the least in points at the saved zoom)
+    let least = [WINDOW_LEAST.0 * saved.zoom, WINDOW_LEAST.1 * saved.zoom];
+    let size = match saved.window {
+        Some((w, h)) => [w.max(least[0]), h.max(least[1])],
+        None => [least[0], (SETTINGS_TALL * saved.zoom).max(least[1])],
+    };
+    (size, saved.place, least)
 }
 
 /// Earlier servers and the account used on each, newest first.
@@ -14435,6 +14502,35 @@ fn setup_fonts(ctx: &egui::Context) {
 mod tests {
     /// Looking for new versions and betas are off unless a saved file says on: a copy that saved
     /// its choice keeps it.
+    #[test]
+    fn a_window_saved_smaller_than_the_least_opens_at_the_least() {
+        let small = settings_from("window=900x600\nzoom=1.00\n");
+        assert_eq!(opening_from(&small).0, [1430.0, 740.0]);
+        // one wider than the least is kept, and the least follows the zoom
+        assert_eq!(opening_from(&settings_from("window=1600x900\n")).0, [1600.0, 900.0]);
+        let big = settings_from("window=1500x800\nzoom=1.50\n");
+        assert_eq!(opening_from(&big).0, [2145.0, 1110.0]);
+        assert_eq!(opening_from(&big).2, [2145.0, 1110.0]);
+        // none saved: as wide as the least, tall enough for Settings
+        assert_eq!(opening_from(&Settings::default()).0, [1430.0, 940.0]);
+    }
+
+    #[test]
+    fn the_least_window_is_what_the_screen_can_hold_of_it() {
+        // a big screen: the whole least, at any zoom (it is in points)
+        assert_eq!(window_least(Some(vec2(2560.0, 1440.0)), 1.0), vec2(1430.0, 740.0));
+        assert_eq!(window_least(Some(vec2(1920.0, 1080.0)), 1.25), vec2(1430.0, 740.0));
+        // not known yet: the whole least
+        assert_eq!(window_least(None, 1.0), vec2(1430.0, 740.0));
+        // a 1366 x 768 laptop: the screen's width, and its height less the title bar and panels
+        assert_eq!(window_least(Some(vec2(1366.0, 768.0)), 1.0), vec2(1366.0, 688.0));
+        // 1920 x 1080 at 150% is 1280 x 720 points
+        assert_eq!(window_least(Some(vec2(1280.0, 720.0)), 1.5), vec2(1280.0, 720.0 - 80.0 / 1.5));
+        // never below the floor, whatever the screen says
+        assert!(window_least(Some(vec2(300.0, 200.0)), 1.0).x >= 300.0_f32.min(WINDOW_FLOOR.0));
+        assert!(window_least(Some(vec2(800.0, 200.0)), 1.0).y >= WINDOW_FLOOR.1);
+    }
+
     #[test]
     fn the_windows_size_is_kept_and_a_wrong_one_is_not() {
         assert_eq!(settings_from("").window, None);

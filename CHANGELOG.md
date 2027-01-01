@@ -85,6 +85,19 @@ All notable changes to xcp-manager are listed here. The format follows
 - In the Terminal, some dashes of a dashed line (┄ ┈ and the others) were a pixel thicker than the rest
   in a long row. Lines and blocks are drawn with hard edges on the screen's pixels now, so every dash
   is as thick as the next.
+- The window opened on another monitor than the one it was closed on, also when the app restarted
+  itself after an update. Its place is kept beside its size now, and it opens there again, if that
+  monitor is still there (otherwise the desktop chooses). It works on Windows, on X11 and on KDE
+  with Wayland (where the app can't place its own window, so it asks KDE's window manager for a
+  moment through a short script that is taken out again, and only for its own window). Other
+  Wayland desktops, GNOME for one, choose the place themselves. Two monitors are tried on KDE with
+  Wayland and on X11; on Windows only the checks that need no second monitor have been run.
+- The window could be made so small that things were cut off or lost (at the smallest size the Console
+  and Terminal buttons were gone). It can't be smaller than 1430 x 740 now, and a smaller size saved
+  by an earlier version opens at that. On a screen that can't hold it (a 1366-pixel laptop screen, or
+  1920 pixels at 150%), the smallest size is what the screen holds, less its title bar and panels.
+- On All servers, the History table showed one line with empty space below it, and scrolled inside
+  that little room. It uses the height the window has now.
 
 ## [0.1.0] - 2026-12-31
 
