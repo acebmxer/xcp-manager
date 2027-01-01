@@ -14,7 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 eframe = { version = "0.32", default-features = false, features = ["default_fonts", "wgpu", "glow", "accesskit", "wayland", "x11"] }
-ureq = { version = "2", default-features = false, features = ["native-tls"] }
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
 native-tls = "0.2"
 sha2 = "0.11" # servers' certificates, pinned by their SHA-256 (pins.rs)
 serde_json = "1"
