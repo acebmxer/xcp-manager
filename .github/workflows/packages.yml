@@ -40,7 +40,8 @@ jobs:
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             build-essential ca-certificates curl file git pkg-config \
-            libssl-dev libwayland-dev libx11-dev libxkbcommon-dev
+            libssl-dev libwayland-dev libx11-dev libxkbcommon-dev \
+            libxkbcommon-x11-0 libxcb-xkb1 patchelf
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -87,6 +88,21 @@ jobs:
           install -Dm644 assets/fonts/LICENSE-NerdFontsSymbols.txt AppDir/usr/share/licenses/xcp-manager/LICENSE-NerdFontsSymbols.txt
           install -Dm644 /usr/share/doc/libssl3/copyright AppDir/usr/share/licenses/xcp-manager/LICENSE-OpenSSL.txt
           ln -s usr/bin/xcp-manager AppDir/AppRun
+
+          # The program loads the X11 keyboard library while it runs, and a computer
+          # without it (a plain Arch, say) stopped the AppImage at start on X11. It is
+          # built in, with libxkbcommon it is made with: the two have to be the same
+          # version (the X11 one reads the other's insides), so a computer's own newer
+          # libxkbcommon can't be used with it. The program looks in usr/lib beside it
+          # first, and the libraries look beside themselves.
+          lib=/usr/lib/x86_64-linux-gnu
+          for so in libxkbcommon.so.0 libxkbcommon-x11.so.0 libxcb-xkb.so.1; do
+            install -Dm755 "$lib/$so" "AppDir/usr/lib/$so"
+          done
+          patchelf --set-rpath "\$ORIGIN" AppDir/usr/lib/libxkbcommon.so.0 AppDir/usr/lib/libxkbcommon-x11.so.0 AppDir/usr/lib/libxcb-xkb.so.1
+          patchelf --set-rpath "\$ORIGIN/../lib" AppDir/usr/bin/xcp-manager
+          install -Dm644 /usr/share/doc/libxkbcommon0/copyright AppDir/usr/share/licenses/xcp-manager/LICENSE-libxkbcommon.txt
+          install -Dm644 /usr/share/doc/libxcb-xkb1/copyright AppDir/usr/share/licenses/xcp-manager/LICENSE-libxcb.txt
 
           mkdir release
           APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 ./appimagetool --runtime-file runtime \

@@ -38,7 +38,8 @@ case "$file" in
 esac
 
 # For each distro: the virtual display; what a desktop install already has,
-# which an AppImage counts on; how a package file is installed and removed.
+# which an AppImage counts on (not the xkbcommon libraries: the AppImage has its own,
+# and a computer without it must still open it); how a package file is installed and removed.
 version=${distro#*:}
 [[ "$version" != "$distro" ]] || version=latest
 case "$distro" in
@@ -47,14 +48,14 @@ case "$distro" in
         tools="export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq --no-install-recommends \
             xvfb x11-utils desktop-file-utils >/dev/null"
         desktop="apt-get install -y -qq --no-install-recommends libgl1 libegl1 libgl1-mesa-dri libx11-xcb1 libxcursor1 libxi6 \
-            libxrandr2 libxkbcommon-x11-0 >/dev/null"
+            libxrandr2 >/dev/null"
         package="apt-get install -y -qq --no-install-recommends \"/b/$file\" >/dev/null"
         remove="apt-get remove -y -qq xcp-manager >/dev/null"
         ;;
     fedora*)
         image=registry.fedoraproject.org/fedora:$version
         tools="dnf install -y -q xorg-x11-server-Xvfb xwininfo desktop-file-utils"
-        desktop="dnf install -y -q mesa-libGL mesa-libEGL mesa-dri-drivers libX11-xcb libXcursor libXi libXrandr libxkbcommon-x11"
+        desktop="dnf install -y -q mesa-libGL mesa-libEGL mesa-dri-drivers libX11-xcb libXcursor libXi libXrandr"
         package="dnf install -y -q --setopt=install_weak_deps=False \"/b/$file\""
         remove="dnf remove -y -q xcp-manager"
         ;;
@@ -62,13 +63,13 @@ case "$distro" in
         image=registry.opensuse.org/opensuse/tumbleweed:latest
         tools="zypper --non-interactive --quiet install xorg-x11-server-Xvfb xwininfo shadow desktop-file-utils"
         desktop="zypper --non-interactive --quiet install Mesa-libGL1 Mesa-libEGL1 Mesa-dri libX11-xcb1 libXcursor1 libXi6 \
-            libXrandr2 libxkbcommon-x11-0"
+            libXrandr2"
         package="false" remove="false"
         ;;
     arch)
         image=docker.io/library/archlinux:latest
         tools="pacman -Syu --noconfirm --needed -q xorg-server-xvfb xorg-xwininfo desktop-file-utils >/dev/null"
-        desktop="pacman -S --noconfirm --needed -q mesa libglvnd libx11 libxcursor libxi libxrandr libxkbcommon-x11 >/dev/null"
+        desktop="pacman -S --noconfirm --needed -q mesa libglvnd libx11 libxcursor libxi libxrandr >/dev/null"
         package="pacman -U --noconfirm \"/b/$file\" >/dev/null"
         remove="pacman -R --noconfirm xcp-manager >/dev/null"
         ;;

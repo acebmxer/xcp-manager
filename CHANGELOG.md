@@ -79,6 +79,10 @@ All notable changes to xcp-manager are listed here. The format follows
 
 ### Fixed
 
+- The AppImage stopped at start on an X11 desktop that doesn't have libxkbcommon-x11 (a plain Arch,
+  say), with "Library libxkbcommon-x11.so could not be loaded". It has that library inside now
+  (with libxkbcommon and libxcb-xkb, which it goes with), so nothing has to be installed. The
+  other packages already asked for it. Windows doesn't use it.
 - The notice after a Helper VM update ("Updated: the Helper VM is version …") stayed on the Helper tab and
   the Advisor page until the app was restarted. It has an x now, and goes by itself when you leave those
   two pages; the notice of an update that didn't work stays until you close it with the x.
