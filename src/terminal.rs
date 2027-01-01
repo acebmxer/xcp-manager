@@ -278,6 +278,43 @@ pub fn key_bytes(key: Key, m: Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
     })
 }
 
+/// Whether Paste in the right-click menu is still waiting for the clipboard (it takes a moment).
+fn paste_is_asked(asked: Option<Instant>) -> bool {
+    asked.map_or(false, |t| t.elapsed() < Duration::from_secs(1))
+}
+
+/// The Alt and Ctrl bits of a mouse event's code (Shift is not told: it keeps the mouse for selecting).
+fn mouse_mods(m: Modifiers) -> u8 {
+    (if m.alt { 8 } else { 0 }) | (if m.ctrl { 16 } else { 0 })
+}
+
+/// What a mouse event is told to a program as, in the encoding it asked for. `button` is 0, 1, 2
+/// (left, middle, right), 3 (none: motion with no button down) or 64, 65 (the wheel up, down);
+/// `mods` from `mouse_mods`; `(row, col)` the cell, from 0. A release has no button number in the
+/// older encodings (3), and ends with `m` in the SGR one. None where the encoding can't hold the cell.
+fn mouse_bytes(button: u8, mods: u8, motion: bool, release: bool, (row, col): (u16, u16), enc: vt100::MouseProtocolEncoding) -> Option<Vec<u8>> {
+    let sgr = enc == vt100::MouseProtocolEncoding::Sgr;
+    let code = (if release && !sgr { 3 } else { button }) | mods | if motion { 32 } else { 0 };
+    let (x, y) = (col as u32 + 1, row as u32 + 1);
+    match enc {
+        vt100::MouseProtocolEncoding::Sgr => Some(format!("\x1b[<{};{};{}{}", code, x, y, if release { 'm' } else { 'M' }).into_bytes()),
+        vt100::MouseProtocolEncoding::Utf8 => {
+            let mut v = b"\x1b[M".to_vec();
+            for n in [32 + code as u32, 32 + x, 32 + y] {
+                let mut b = [0u8; 4];
+                v.extend(char::from_u32(n).filter(|_| n <= 2047)?.encode_utf8(&mut b).as_bytes());
+            }
+            Some(v)
+        }
+        vt100::MouseProtocolEncoding::Default => {
+            if x > 223 || y > 223 {
+                return None;
+            }
+            Some(vec![0x1b, b'[', b'M', 32 + code, (32 + x) as u8, (32 + y) as u8])
+        }
+    }
+}
+
 /// What pasting `text` sends: lines end with Enter, the control characters (and so Escape, with
 /// which pasted text could send commands of its own to the terminal) are left out, and a program
 /// that asked for it (`bracketed`) is told where the paste begins and ends.
@@ -292,8 +329,8 @@ pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
 
 // ------------------------------------------------------------------------------- colours
 
-/// Colour number `i` of the 256 (the first 16 by theme).
-fn palette(pal: &Pal, i: u8) -> Color32 {
+/// Colour number `i` of the 256 (the first 16 are the terminal's own, made for a dark background).
+fn palette(i: u8) -> Color32 {
     const DARK: [(u8, u8, u8); 16] = [
         (72, 76, 88),
         (240, 106, 106),
@@ -312,27 +349,9 @@ fn palette(pal: &Pal, i: u8) -> Color32 {
         (120, 225, 235),
         (245, 246, 250),
     ];
-    const LIGHT: [(u8, u8, u8); 16] = [
-        (30, 34, 40),
-        (190, 40, 40),
-        (30, 130, 50),
-        (150, 110, 0),
-        (30, 90, 200),
-        (140, 50, 170),
-        (0, 125, 140),
-        (110, 116, 128),
-        (90, 96, 108),
-        (215, 60, 60),
-        (40, 155, 70),
-        (175, 130, 10),
-        (50, 110, 225),
-        (165, 70, 195),
-        (10, 145, 160),
-        (60, 66, 76),
-    ];
     match i {
         0..=15 => {
-            let (r, g, b) = if pal.dark { DARK[i as usize] } else { LIGHT[i as usize] };
+            let (r, g, b) = DARK[i as usize];
             Color32::from_rgb(r, g, b)
         }
         16..=231 => {
@@ -347,7 +366,7 @@ fn palette(pal: &Pal, i: u8) -> Color32 {
     }
 }
 
-/// A cell's colour: its own, or the theme's text (`fg`) or background.
+/// A cell's colour: its own, or the terminal's text (`fg`) or background (`pal`: the dark theme's).
 fn colour(pal: &Pal, c: vt100::Color, fg: bool, bold: bool) -> Color32 {
     match c {
         vt100::Color::Default => {
@@ -358,7 +377,7 @@ fn colour(pal: &Pal, c: vt100::Color, fg: bool, bold: bool) -> Color32 {
             }
         }
         // (bold text is bright)
-        vt100::Color::Idx(i) => palette(pal, if fg && bold && i < 8 { i + 8 } else { i }),
+        vt100::Color::Idx(i) => palette(if fg && bold && i < 8 { i + 8 } else { i }),
         vt100::Color::Rgb(r, g, b) => Color32::from_rgb(r, g, b),
     }
 }
@@ -446,6 +465,11 @@ pub struct TerminalView {
     seen: u64,
     /// Why the other program wasn't started.
     open_error: Option<String>,
+    /// The mouse button a program was told is down (its code), and the cell the mouse was last told to be at.
+    mouse_held: Option<u8>,
+    mouse_at: Option<(u16, u16)>,
+    /// When Paste in the right-click menu asked for the clipboard (it comes as a paste event a moment later).
+    paste_asked: Option<Instant>,
 }
 
 impl TerminalView {
@@ -469,6 +493,9 @@ impl TerminalView {
             sel: None,
             copied: None,
             open_error: None,
+            mouse_held: None,
+            mouse_at: None,
+            paste_asked: None,
             seen: 0,
         }
     }
@@ -662,6 +689,9 @@ impl TerminalView {
         if self.session.is_none() || done == Done::Close {
             return done;
         }
+        // the screen is dark in both themes (colours made for a light background aren't what programs
+        // expect): its colours are the dark theme's, and the strip above it follows the theme
+        let pal = &crate::theme::DARK;
         let area = ui.available_rect_before_wrap().shrink2(vec2(8.0, 0.0));
         let view_only = crate::conn::view_only();
         ui.allocate_rect(area, Sense::hover());
@@ -684,7 +714,17 @@ impl TerminalView {
                 self.ended = Some(ended_text(code, &session.text()));
             }
         }
-        // the wheel scrolls back; with Ctrl it sets the text's size (over the screen only)
+        let (mouse_mode, mouse_enc) = session.parser.lock().map(|p| (p.screen().mouse_protocol_mode(), p.screen().mouse_protocol_encoding())).unwrap_or_default();
+        // a program that asked for the mouse gets it (clicks, drags, the wheel), unless Shift is held:
+        // then it selects text as in any terminal; View only lets nothing through
+        let mouse_on = mouse_mode != vt100::MouseProtocolMode::None && !view_only && self.ended.is_none() && allow_keyboard && !ui.input(|i| i.modifiers.shift);
+        if !mouse_on {
+            self.mouse_held = None;
+            self.mouse_at = None;
+        }
+        let at = |p: egui::Pos2| -> (u16, u16) { (((p.y - origin.y) / ch).floor().clamp(0.0, grid.0 as f32 - 1.0) as u16, ((p.x - origin.x) / cw).floor().clamp(0.0, grid.1 as f32 - 1.0) as u16) };
+        let mut mouse: Vec<u8> = vec![];
+        // the wheel scrolls back (or goes to the program); with Ctrl it sets the text's size (over the screen only)
         if resp.hovered() {
             let (wheel, zoom) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
             if (zoom - 1.0).abs() > 0.001 {
@@ -693,13 +733,91 @@ impl TerminalView {
             self.scroll_part += wheel / ch;
             let whole = self.scroll_part.trunc();
             self.scroll_part -= whole;
-            if whole != 0.0 {
+            if whole != 0.0 && mouse_on {
+                // (a turn up is button 4, down 5; a line at a time, as many as the wheel turned)
+                let cell = resp.hover_pos().map(at).unwrap_or_default();
+                let mods = ui.input(|i| mouse_mods(i.modifiers));
+                for _ in 0..(whole.abs() as usize).min(8) {
+                    mouse.extend(mouse_bytes(if whole > 0.0 { 64 } else { 65 }, mods, false, false, cell, mouse_enc).unwrap_or_default());
+                }
+            } else if whole != 0.0 {
                 self.scroll = (self.scroll as i64 + whole as i64).clamp(0, SCROLLBACK as i64) as usize;
                 self.sel = None;
             }
         }
+        if mouse_on {
+            self.sel = None;
+            for e in ui.input(|i| i.events.clone()) {
+                match e {
+                    Event::PointerButton { pos, button, pressed: true, modifiers } if area.contains(pos) && resp.hovered() => {
+                        let code = match button {
+                            egui::PointerButton::Primary => 0,
+                            egui::PointerButton::Middle => 1,
+                            egui::PointerButton::Secondary => 2,
+                            _ => continue,
+                        };
+                        let cell = at(pos);
+                        (self.mouse_held, self.mouse_at) = (Some(code), Some(cell));
+                        mouse.extend(mouse_bytes(code, mouse_mods(modifiers), false, false, cell, mouse_enc).unwrap_or_default());
+                    }
+                    Event::PointerButton { pos, pressed: false, modifiers, .. } => {
+                        // (its end is told even when the pointer has left the screen; X10 mode has none)
+                        if let Some(code) = self.mouse_held.take() {
+                            if mouse_mode != vt100::MouseProtocolMode::Press {
+                                mouse.extend(mouse_bytes(code, mouse_mods(modifiers), false, true, at(pos), mouse_enc).unwrap_or_default());
+                            }
+                        }
+                    }
+                    Event::PointerMoved(pos) => {
+                        let tell = match mouse_mode {
+                            vt100::MouseProtocolMode::AnyMotion => self.mouse_held.is_some() || area.contains(pos),
+                            vt100::MouseProtocolMode::ButtonMotion => self.mouse_held.is_some(),
+                            _ => false,
+                        };
+                        let cell = at(pos);
+                        if tell && self.mouse_at != Some(cell) {
+                            self.mouse_at = Some(cell);
+                            // (no button down: code 3, "none")
+                            mouse.extend(mouse_bytes(self.mouse_held.unwrap_or(3), mouse_mods(ui.input(|i| i.modifiers)), true, false, cell, mouse_enc).unwrap_or_default());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !mouse.is_empty() {
+            session.send(&mouse);
+        }
+        // a right-click opens Copy and Paste, unless a program has the mouse (Shift takes it back, as
+        // it does for selecting); it doesn't touch the selection
+        let (mut menu_copy, mut menu_paste) = (false, false);
+        let has_sel = self.sel.is_some();
+        let can_paste = !view_only && self.ended.is_none();
+        if !mouse_on || resp.context_menu_opened() {
+            resp.context_menu(|ui| {
+                if ui.add_enabled(has_sel, egui::Button::new("Copy").shortcut_text("Ctrl+Shift+C")).on_disabled_hover_text("Select some text first").clicked() {
+                    menu_copy = true;
+                    crate::app::close_menu(ui);
+                }
+                let why = if view_only { "View only is on: the terminal takes no keys" } else { "The session has ended" };
+                if ui.add_enabled(can_paste, egui::Button::new("Paste").shortcut_text("Ctrl+Shift+V")).on_disabled_hover_text(why).clicked() {
+                    menu_paste = true;
+                    crate::app::close_menu(ui);
+                }
+            });
+        }
+        if menu_paste {
+            // (the clipboard comes back as the same paste event Ctrl+Shift+V gives, and goes the same way)
+            self.paste_asked = Some(Instant::now());
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            ui.memory_mut(|m| m.request_focus(screen_id()));
+        }
+        let paste_asked = paste_is_asked(self.paste_asked);
+        if !paste_asked {
+            self.paste_asked = None;
+        }
         let live = self.ended.is_none() && focused && allow_keyboard && !view_only;
-        let (mut copy_sel, mut scroll_by) = (false, 0i64);
+        let (mut copy_sel, mut scroll_by) = (menu_copy, 0i64);
         let mut sent: Vec<u8> = vec![];
         let app_cursor = session.parser.lock().map(|p| p.screen().application_cursor()).unwrap_or(false);
         let bracketed = session.parser.lock().map(|p| p.screen().bracketed_paste()).unwrap_or(false);
@@ -712,7 +830,10 @@ impl TerminalView {
                     Event::Copy => sent.push(0x03),
                     Event::Cut => sent.push(0x18),
                     // Ctrl+Shift+V pastes this computer's clipboard; Ctrl+V is the terminal's own
-                    Event::Paste(t) if mods.shift => sent.extend(paste_bytes(&t, bracketed)),
+                    Event::Paste(t) if mods.shift || paste_asked => {
+                        sent.extend(paste_bytes(&t, bracketed));
+                        self.paste_asked = None;
+                    }
                     Event::Paste(_) => sent.push(0x16),
                     Event::Text(t) => {
                         if mods.alt && !mods.ctrl {
@@ -749,9 +870,8 @@ impl TerminalView {
             (r.get(), c.get())
         };
         // the mouse: a drag selects (copied when it ends), a double click a word, a triple click a line
-        let at = |p: egui::Pos2| -> (u16, u16) { (((p.y - origin.y) / ch).floor().clamp(0.0, rows as f32 - 1.0) as u16, ((p.x - origin.x) / cw).floor().clamp(0.0, cols as f32 - 1.0) as u16) };
         let mut copy_now = copy_sel;
-        if let Some(p) = resp.interact_pointer_pos() {
+        if let Some(p) = resp.interact_pointer_pos().filter(|_| !mouse_on) {
             if resp.drag_started() {
                 let c = at(p);
                 self.sel = Some(Sel { anchor: c, head: c });
@@ -820,7 +940,14 @@ impl TerminalView {
                 if bg != pal.input {
                     painter.rect_filled(rect, CornerRadius::ZERO, bg);
                 }
-                if cell.has_contents() && cell.contents() != " " {
+                let boxed = cell.contents().chars().next().filter(|_| cell.contents().chars().count() == 1).and_then(|ch| crate::termbox::shapes(ch, rect, ui.ctx().pixels_per_point(), fg, bg));
+                if let Some(shapes) = boxed {
+                    // lines and blocks are drawn, not typed, so they join up at any size
+                    painter.extend(shapes);
+                    if cell.underline() {
+                        texts.push((pos, rect, "", fg, self.size, true));
+                    }
+                } else if cell.has_contents() && cell.contents() != " " {
                     // a glyph wider than its cell: it may take the next cell when that is empty, and is
                     // made smaller to fit when it isn't
                     let next_empty = !cell.is_wide() && screen.cell(r, c + 1).map_or(false, |n| !n.has_contents() || n.contents() == " ");
@@ -920,16 +1047,17 @@ mod tests {
     }
 
     #[test]
-    fn colours_are_the_themes_and_the_256() {
-        let (dark, light) = (crate::theme::DARK, crate::theme::LIGHT);
+    fn colours_are_the_dark_themes_and_the_256() {
+        let dark = crate::theme::DARK;
         assert_eq!(colour(&dark, vt100::Color::Default, true, false), dark.ink);
-        assert_eq!(colour(&light, vt100::Color::Default, false, false), light.input);
-        assert_ne!(palette(&dark, 1), palette(&light, 1));
-        assert_eq!(colour(&dark, vt100::Color::Idx(1), true, true), palette(&dark, 9));
-        assert_eq!(colour(&dark, vt100::Color::Idx(1), false, true), palette(&dark, 1));
-        assert_eq!(palette(&dark, 16), Color32::from_rgb(0, 0, 0));
-        assert_eq!(palette(&dark, 231), Color32::from_rgb(255, 255, 255));
-        assert_eq!(palette(&dark, 232), Color32::from_rgb(8, 8, 8));
+        assert_eq!(colour(&dark, vt100::Color::Default, false, false), dark.input);
+        assert_eq!(colour(&dark, vt100::Color::Idx(1), true, true), palette(9));
+        assert_eq!(colour(&dark, vt100::Color::Idx(1), false, true), palette(1));
+        assert_eq!(palette(16), Color32::from_rgb(0, 0, 0));
+        assert_eq!(palette(231), Color32::from_rgb(255, 255, 255));
+        assert_eq!(palette(232), Color32::from_rgb(8, 8, 8));
+        // (white, as a program asks for it, is light: on the dark screen, in either theme)
+        assert!(palette(7).r() > 180 && palette(15).r() > 230);
         assert_eq!(colour(&dark, vt100::Color::Rgb(1, 2, 3), true, false), Color32::from_rgb(1, 2, 3));
     }
 
@@ -1068,5 +1196,46 @@ mod tests {
     fn with_no_ssh_program_the_help_says_how_to_get_one() {
         assert!(no_ssh_help().starts_with("This computer has no ssh program (OpenSSH)."));
         assert!(no_ssh_help().len() > crate::ssh::NO_SSH.len());
+    }
+
+    #[test]
+    fn the_mouse_is_told_in_the_encoding_the_program_asked_for() {
+        use vt100::MouseProtocolEncoding::{Default as Old, Sgr, Utf8};
+        // SGR: a press, its release (the same button, ending in m), the wheel, motion, Ctrl
+        assert_eq!(mouse_bytes(0, 0, false, false, (0, 0), Sgr).unwrap(), b"\x1b[<0;1;1M");
+        assert_eq!(mouse_bytes(0, 0, false, true, (4, 9), Sgr).unwrap(), b"\x1b[<0;10;5m");
+        assert_eq!(mouse_bytes(2, 0, false, false, (2, 4), Sgr).unwrap(), b"\x1b[<2;5;3M");
+        assert_eq!(mouse_bytes(64, 0, false, false, (2, 4), Sgr).unwrap(), b"\x1b[<64;5;3M");
+        assert_eq!(mouse_bytes(65, 0, false, false, (2, 4), Sgr).unwrap(), b"\x1b[<65;5;3M");
+        assert_eq!(mouse_bytes(0, 0, true, false, (1, 1), Sgr).unwrap(), b"\x1b[<32;2;2M");
+        assert_eq!(mouse_bytes(3, 0, true, false, (1, 1), Sgr).unwrap(), b"\x1b[<35;2;2M");
+        assert_eq!(mouse_bytes(0, mouse_mods(Modifiers { ctrl: true, alt: true, ..Modifiers::NONE }), false, false, (0, 0), Sgr).unwrap(), b"\x1b[<24;1;1M");
+        // the old one: one byte each, 32 added; a release is button 3; it can't reach past 223
+        assert_eq!(mouse_bytes(0, 0, false, false, (0, 0), Old).unwrap(), vec![0x1b, b'[', b'M', 32, 33, 33]);
+        assert_eq!(mouse_bytes(0, 0, false, true, (0, 0), Old).unwrap(), vec![0x1b, b'[', b'M', 35, 33, 33]);
+        assert_eq!(mouse_bytes(64, 0, false, false, (9, 19), Old).unwrap(), vec![0x1b, b'[', b'M', 96, 52, 42]);
+        assert_eq!(mouse_bytes(0, 0, false, false, (0, 222), Old).unwrap()[4], 255);
+        assert_eq!(mouse_bytes(0, 0, false, false, (0, 223), Old), None);
+        // UTF-8: the same, with the numbers as characters, so it reaches further
+        assert_eq!(mouse_bytes(0, 0, false, false, (0, 0), Utf8).unwrap(), vec![0x1b, b'[', b'M', 32, 33, 33]);
+        assert_eq!(mouse_bytes(0, 0, false, false, (0, 300), Utf8).unwrap(), vec![0x1b, b'[', b'M', 32, 0xc5, 0x8d, 33]);
+    }
+
+    #[test]
+    fn a_program_that_asks_for_the_mouse_is_seen_in_what_it_sent() {
+        let mut p = vt100::Parser::new(nz(24), nz(80), 0);
+        assert_eq!(p.screen().mouse_protocol_mode(), vt100::MouseProtocolMode::None);
+        p.process(b"\x1b[?1002h\x1b[?1006h");
+        assert_eq!(p.screen().mouse_protocol_mode(), vt100::MouseProtocolMode::ButtonMotion);
+        assert_eq!(p.screen().mouse_protocol_encoding(), vt100::MouseProtocolEncoding::Sgr);
+        p.process(b"\x1b[?1002l\x1b[?1006l");
+        assert_eq!(p.screen().mouse_protocol_mode(), vt100::MouseProtocolMode::None);
+    }
+
+    #[test]
+    fn a_paste_asked_from_the_menu_is_waited_for_a_moment_only() {
+        assert!(!paste_is_asked(None));
+        assert!(paste_is_asked(Some(Instant::now())));
+        assert!(!paste_is_asked(Some(Instant::now() - Duration::from_secs(2))));
     }
 }

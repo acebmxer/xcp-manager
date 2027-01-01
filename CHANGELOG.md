@@ -16,8 +16,12 @@ All notable changes to xcp-manager are listed here. The format follows
   `exit` or the VM going off; the VM's key is remembered at the first login. The password reaches
   ssh through its environment only. View only turns it off. Where there's no `ssh`, the tab says
   how to get it. It has an icon font built in (Symbols Nerd Font Mono, about 2.6 MB), so the icons of
-  prompt themes (Oh My Zsh, Powerlevel10k, Starship) show. Not tried on a real VM yet; saved logins,
-  SSH keys and servers come next.
+  prompt themes (Oh My Zsh, Powerlevel10k, Starship) show. Saved logins,
+  SSH keys and servers come next. The screen is dark in both themes. A program that asks for the
+  mouse (vim, tmux, htop) gets clicks, drags and the wheel, and Shift selects text as usual; View only
+  lets none through. A right-click in the terminal opens Copy and Paste (Shift+right-click while a
+  program has the mouse). Line-drawing and block characters are drawn by the app, so they join up at any
+  size and none shows as a square. Not tried on a real VM yet.
 - Open in, beside Connect and above a running terminal: starts the VM's SSH login in another program
   found on the computer (Termius, PuTTY, Konsole, GNOME Terminal, kitty and others; on Windows also
   KiTTY, MobaXterm, Tabby and Windows Terminal). It needs the address and the username; the other

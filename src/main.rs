@@ -38,6 +38,7 @@ mod shown;
 mod single;
 mod ssh;
 mod sshswitch;
+mod termbox;
 mod terminal;
 mod theme;
 mod update;

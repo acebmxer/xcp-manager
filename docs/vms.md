@@ -96,6 +96,18 @@ What it does:
 - **Ctrl+C** stops a command, as in any terminal. Every other key goes to the VM:
   the app's own shortcuts (Ctrl+B and the like) are off while the mouse is over
   the terminal.
+- The screen is dark in both themes, so the colours programs use read the same
+  in the light theme; the login form and the strip above it follow the theme.
+- A right-click opens a small menu with **Copy** (greyed out while nothing is
+  selected, and it keeps the selection) and **Paste** (the same as Ctrl+Shift+V;
+  greyed out with View only). When a program has asked for the mouse, the
+  right-click goes to the program; hold Shift to get the menu.
+- A program that asks for the mouse (`vim`, `tmux`, `htop`, `mc` and the like)
+  gets clicks, drags and the wheel. Hold **Shift** to select text as usual. With
+  no program asking for it, the mouse selects and the wheel goes back, as below.
+  **View only** lets no mouse through.
+- Lines, corners and blocks (the frames of `htop` or `mc`, shades, half blocks)
+  are drawn by the app itself, so they join up at any text size.
 - The mouse wheel goes back up to 5,000 lines; Shift+Page Up and Page Down too.
   Ctrl and the mouse wheel change the text size. Typing takes you back to the
   bottom.
@@ -126,8 +138,8 @@ Activities for it and doesn't remember the program.
 made.
 
 Not there yet: a saved login, using an SSH key, and a terminal for a server.
-Programs that take the mouse (such as `vim` or `tmux` with the mouse on) don't get
-it.
+Japanese, Chinese and Korean text shows as squares (no font for it is built in),
+and bold text is a brighter colour, not thicker letters.
 
 ## Tried on a real pool
 
