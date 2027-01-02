@@ -64,6 +64,14 @@ once and is kept, and so is **Theme** (Light, Dark, System). There are four desi
 - **Evergreen**: everything floats as rounded cards on the page, with a round bar of buttons under the top.
 - **Original**: the look of earlier versions, the buttons across the top.
 
+With **Nebula** chosen, a **Colors** row under Design offers **Default**, **Nord**, **Solarized**,
+**Dracula** and **Monokai**. Only the colors change, at once, and each has a light and a dark
+version that follow **Theme**. The choice is kept when another design is picked and Nebula is
+chosen again. Solarized and Dracula (its light version is called Alucard) publish both; Nord and
+Monokai publish a dark one only, so their light versions were made for this app from their colors.
+Solarized's blue and green are a little lighter (dark) or darker (light) than the published ones,
+so text in them is easy to read; the hue is the same, and its other colors are as published.
+
 Every design has the same buttons and pages. Nebula, Ember and Evergreen draw the title
 bar themselves: drag it to move the window, double-click it to maximize or restore, and drag an
 edge or corner to resize. Original keeps the desktop's own title bar.

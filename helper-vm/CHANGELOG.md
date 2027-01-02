@@ -4,6 +4,11 @@
 
 ### Added
 
+- The app's Helper page can Stop the helper (the VM keeps running; its checks, alerts and starting
+  of VMs in order are paused until Start), Reinstall it (the same release is put in again, settings
+  kept) and Unregister it (the service is turned off; the app clears what the helper left in the
+  pool). The heartbeat says `controls`, `paused` and, on its last beat, `off`. This is version 0.4.0:
+  a helper at 0.3.1 or older has to be updated once before these buttons work.
 - The app's "Update it" button installs the newest signed release on the VM. Install this version
   by hand once; the button works from then on.
 - Its releases are now attached to xcp-manager's releases.

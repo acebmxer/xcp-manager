@@ -252,6 +252,8 @@ install -d -m 0755 "$APP"
 install -d -m 0750 -o root -g svm-helper /etc/svm-helper
 install -d -m 0700 -o svm-helper -g svm-helper /var/lib/svm-helper
 install -d -m 0750 -o root -g svm-helper /var/lib/svm-helper-update # root's: how an update went
+# set up again, it goes back to work: Unregister left this file
+rm -f /var/lib/svm-helper/unregistered
 
 # its files: only those beside this script
 for f in svm-helper.py svm-helper.service svm-helper-update.service svm-helper-update.path VERSION release-signers pool-CLAUDE.md requirements.txt requirements-build.txt LICENSE; do

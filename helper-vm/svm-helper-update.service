@@ -1,6 +1,6 @@
 # svm-helper: installs the newest signed release, as root, when the app asks.
 [Unit]
-Description=svm-helper: install the newest signed release
+Description=svm-helper: install, reinstall or remove the helper, as the app asked
 Wants=network-online.target
 After=network-online.target
 

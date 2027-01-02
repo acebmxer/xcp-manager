@@ -102,6 +102,16 @@ older than the one installed. Your answers stay.
 On Rocky or Alma, 0.1.0 (then called `svm-vmhelper`) answers `command not found`. Update that
 version with `sudo /usr/local/bin/svm-vmhelper update`; later versions don't need the path.
 
+## Stop, Reinstall, Unregister
+
+The app's Helper page has these three buttons (version 0.4.0 and later). The app asks through the
+pool, the helper answers in its heartbeat (`controls`, `paused`, `off`). Stop pauses everything but
+the heartbeat and the requests; Reinstall and Unregister are done by root through the same
+`svm-helper-update.path` as Update it: Reinstall puts the newest signed release in again, Unregister
+runs `systemctl disable --now svm-helper.service`. The app then clears what the helper left in the
+pool. To do it by hand: `sudo systemctl disable --now svm-helper.service`. To put it on again:
+`sudo systemctl enable --now svm-helper.service` (its request to be off is cleared by setup.sh).
+
 ## How it's kept safe
 
 - The pool's password and Claude's token or key are encrypted on the VM and unlocked only for the

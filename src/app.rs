@@ -26,7 +26,7 @@ use crate::secrets;
 use crate::update;
 use crate::icons::*;
 use crate::model::*;
-use crate::theme::{self, Design, Pal, ThemeMode};
+use crate::theme::{self, ColorSet, Design, Pal, ThemeMode};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontFamily, FontId, Key, Modifiers, Rect, CornerRadius, Sense, Stroke, Ui};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -717,6 +717,10 @@ enum Dialog {
     /// Deleting a VM: whether it's on (turned off first), its disks, how many snapshots it has,
     /// and whether its disks go too (ticked to begin with).
     ConfirmDeleteVm { sid: u32, vm: String, name: String, running: bool, disks: Vec<VmDisk>, snapshots: usize, delete_disks: bool },
+    /// Stop, Reinstall, Unregister or clearing what the Helper VM left, on pool `sid`. `vm` is its
+    /// VM (reference, name) when it is known for certain, `why_not` says why it isn't; `answers`:
+    /// it answers (an Unregister then asks it to turn itself off first).
+    ConfirmHelper { sid: u32, what: &'static str, vm: Option<(String, String)>, why_not: String, delete: bool, answers: bool },
     /// Take Snapshot: of VM `vm`; `can_memory`: it's running, so its memory can go in too
     /// (`memory_size` of it); `focus`: put the cursor in the name on the next frame.
     TakeSnapshot { sid: u32, vm: String, vm_name: String, name: String, description: String, memory: bool, can_memory: bool, memory_size: i64, focus: bool },
@@ -822,6 +826,11 @@ enum Intent {
     HelperUpdate(u32),
     /// The x on the Helper VM update card: its note is closed.
     HelperNoteClose(u32),
+    /// Stop, Reinstall, Unregister or clearing what the Helper VM left ("stop", "reinstall",
+    /// "unregister", "clear"), on pool `sid`: the question first.
+    AskHelperControl(u32, &'static str),
+    /// Its VM's Terminal, for commands to run by hand.
+    HelperTerminal(u32),
     /// One of the Advisor's fixes, done on pool `sid` (the check's id, what to do).
     AdvisorFix(u32, String, crate::helper::Fix),
     /// What the owner says about one of the Advisor's checks: (pool, its key, its title, what).
@@ -958,6 +967,7 @@ pub struct Startup {
     pub shot_show: String,
     pub theme: Option<ThemeMode>,
     pub design: Option<Design>,
+    pub colors: Option<ColorSet>,
     pub sidebar_open: Option<bool>,
 }
 
@@ -1020,6 +1030,8 @@ pub struct App {
     sidebar_open: bool,
     theme_mode: ThemeMode,
     design: Design,
+    /// The colors Nebula is drawn in.
+    colors: ColorSet,
     /// The interface's size (egui's zoom factor), kept in the settings.
     zoom: f32,
     /// The window's size as last seen (not maximized), in logical pixels; kept in the settings once
@@ -1043,7 +1055,7 @@ pub struct App {
     /// A newer version found while another dialog was open: offered once it closes.
     pending_update: Option<update::Release>,
     pal: Pal,
-    applied_dark: Option<(bool, Design)>,
+    applied_dark: Option<(bool, Design, ColorSet)>,
     /// Whether the window has the system's title bar, as last told to it (none: not yet told).
     decorated: Option<bool>,
     /// The app's own icon as a picture (for the menu's corner), made when first needed.
@@ -1230,6 +1242,7 @@ impl App {
         let saved = if shot { Settings::default() } else { load_settings() };
         let theme_mode = start.theme.unwrap_or(if shot { ThemeMode::Light } else { saved.theme });
         let design = start.design.unwrap_or(saved.design);
+        let colors = start.colors.unwrap_or(saved.colors);
         let (tx, rx) = mpsc::channel();
         let mut app = App {
             servers: vec![],
@@ -1275,6 +1288,7 @@ impl App {
             sidebar_open: start.sidebar_open.unwrap_or(saved.sidebar_open),
             theme_mode,
             design,
+            colors,
             zoom: saved.zoom,
             window: saved.window,
             place: saved.place,
@@ -1451,14 +1465,14 @@ impl App {
             }));
         }
         let dark = self.wants_dark(ctx);
-        if self.applied_dark == Some((dark, self.design)) {
+        if self.applied_dark == Some((dark, self.design, self.colors)) {
             return;
         }
-        self.pal = theme::palette(self.design, dark);
+        self.pal = theme::palette(self.design, self.colors, dark);
         theme::set_design(self.design);
         ctx.set_theme(if dark { egui::ThemePreference::Dark } else { egui::ThemePreference::Light });
         ctx.set_visuals(theme::visuals(&self.pal));
-        self.applied_dark = Some((dark, self.design));
+        self.applied_dark = Some((dark, self.design, self.colors));
     }
 
     /// The window's size is kept in the settings (not while it's maximized or full screen, and
@@ -1538,7 +1552,7 @@ impl App {
 
     fn save_settings(&self) {
         if self.shot_path.is_none() {
-            save_settings(&Settings { theme: self.theme_mode, design: self.design, sidebar_open: self.sidebar_open, zoom: self.zoom, updates: self.check_updates, betas: self.check_betas, repair: self.auto_repair, clipboard: self.share_clipboard, view_only: crate::conn::view_only(), window: self.window, place: self.place });
+            save_settings(&Settings { theme: self.theme_mode, design: self.design, colors: self.colors, sidebar_open: self.sidebar_open, zoom: self.zoom, updates: self.check_updates, betas: self.check_betas, repair: self.auto_repair, clipboard: self.share_clipboard, view_only: crate::conn::view_only(), window: self.window, place: self.place });
         }
     }
 
@@ -2741,6 +2755,31 @@ impl App {
     }
 
     /// Deletes a VM (and, with `disks`, its disks) in the background.
+    /// The question before Stop, Reinstall, Unregister or clearing what the Helper VM left, on pool `sid`.
+    pub(super) fn ask_helper_control(&mut self, sid: u32, what: &'static str) {
+        if crate::conn::view_only() {
+            return;
+        }
+        let now = unix_now();
+        let st = self.helper.get(&sid).and_then(|v| v.status()).cloned();
+        // (its VM, only when the heartbeat names one that is a VM of this pool, for certain)
+        let (vm, why_not) = match (&st, self.server(sid).and_then(|s| s.data.as_ref())) {
+            (Some(st), Some(_)) if st.vm.is_empty() => {
+                (None, "The Helper VM doesn't say which VM it runs in, so this app can't be sure which one to delete.".to_string())
+            }
+            (Some(st), Some(d)) => {
+                let found: Vec<_> = d.vms.iter().filter(|v| v.uuid == st.vm).collect();
+                match found.as_slice() {
+                    [v] => (Some((v.rref.clone(), v.name.clone())), String::new()),
+                    _ => (None, "The VM the Helper VM says it runs in isn't one of this pool's VMs, so there's nothing to delete here.".to_string()),
+                }
+            }
+            _ => (None, "The pool's VMs aren't known yet.".to_string()),
+        };
+        let answers = st.as_ref().is_some_and(|st| st.fresh(now));
+        self.dialog = Dialog::ConfirmHelper { sid, what, vm, why_not, delete: false, answers };
+    }
+
     fn delete_vm(&mut self, sid: u32, vm: String, name: String, disks: bool, ctx: &egui::Context) {
         let Some((conn, server)) = self.server(sid).map(|s| (s.conn.clone(), s.name())) else { return };
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
@@ -4870,9 +4909,9 @@ impl App {
                 }
                 Msg::ToolDone { sid, key, log, failed, then, result } => self.tool_done(sid, key, log, failed, then, result, ctx),
                 Msg::ToolPicked(path) => self.tool_picked(path),
-                Msg::HelperState { sid, result } => self.helper_state_done(sid, result),
+                Msg::HelperState { sid, result } => self.helper_state_done(sid, result, ctx),
                 Msg::HelperRead { sid, result } => self.helper_read_done(sid, result),
-                Msg::HelperDone { sid, log, what, result } => self.helper_done(sid, log, what, result),
+                Msg::HelperDone { sid, log, what, result } => self.helper_done(sid, log, what, result, ctx),
                 Msg::ScheduleDone { sid, key, log, done, failed, result } => {
                     self.sched_busy.remove(&key);
                     if let Some(e) = self.log.get_mut(log) {
@@ -4964,6 +5003,12 @@ impl App {
                     }
                 }
             }
+        }
+        // Stop, Start, Reinstall, Unregister: answered by the Helper VM's heartbeat, also while
+        // another page is shown
+        let asked: Vec<u32> = self.helper.iter().filter(|(_, v)| v.control.is_some()).map(|(s, _)| *s).collect();
+        for sid in asked {
+            self.helper_poll(sid, ctx);
         }
         for (sid, sr) in std::mem::take(&mut self.auto_queue) {
             if !self.sr_busy.contains(&sr) {
@@ -5077,7 +5122,7 @@ impl App {
                     if shot && is_demo {
                         match self.shot_show.as_str() {
                             "home" | "iso-library" | "vm-storage" | "new-storage" | "new-storage-inside" | "new-storage-error" => self.select("root".into()),
-                            "storage" | "pool" | "pool-details" | "pool-updates" | "pool-updates-beta" | "pool-stuck-vms" | "pool-confirm" | "pool-confirm-schedule" | "pool-update-due" | "pool-updating" | "pool-update-stopped" | "pool-update-schedule" | "pool-update-scheduled" | "pool-update-missed" | "pool-upgrade" | "pool-upgrade-checked" | "pool-upgrade-blocked" | "pool-upgrading" | "pool-upgrade-by-hand" | "status-report" | "root-password" | "pool-actions" | "helper" => self.select(format!("srv:{}", id)),
+                            "storage" | "pool" | "pool-details" | "pool-updates" | "pool-updates-beta" | "pool-stuck-vms" | "pool-confirm" | "pool-confirm-schedule" | "pool-update-due" | "pool-updating" | "pool-update-stopped" | "pool-update-schedule" | "pool-update-scheduled" | "pool-update-missed" | "pool-upgrade" | "pool-upgrade-checked" | "pool-upgrade-blocked" | "pool-upgrading" | "pool-upgrade-by-hand" | "status-report" | "root-password" | "pool-actions" | "helper" | "helper-stop" | "helper-reinstall" | "helper-unregister" => self.select(format!("srv:{}", id)),
                             "isos" | "iso-disconnect" | "iso-delete" | "iso-describe" | "iso-upload" | "iso-upload-choose" | "iso-upload-web" | "iso-upload-done" | "sr-unmounted" | "sr-detached" | "sr-auto-repair" | "sr-repair-failed" => self.select(format!("sr:{}:sr-iso", id)),
                             "search" | "logs" => self.select("root".into()),
                             "host-down" => self.select(format!("host:{}:host-b", id)),
@@ -5108,6 +5153,8 @@ impl App {
                             "vm-actions" | "console-actions" | "console-actions-windows" => self.select(format!("vm:{}:vm-web", id)),
                             "sr-shared" | "sr-stuck" | "sr-reconnect" | "sr-reconnect-address" | "sr-reconnect-steps" | "sr-reconnecting" | "sr-reconnected" | "sr-reconnect-held" => self.select(format!("sr:{}:sr-nfs", id)),
                             "vm-bios" => self.select(format!("vm:{}:vm-db", id)),
+                            // (Build Agent: suspended)
+                            "vm-suspended" => self.select(format!("vm:{}:vm-build", id)),
                             "objects" => {
                                 self.objects_view = true;
                                 self.expanded.insert("cat:vms".into());
@@ -5831,6 +5878,15 @@ impl App {
                 }
                 Intent::AdvisorCheck(sid) => self.helper_ask(sid, "advice", ctx),
                 Intent::HelperUpdate(sid) => self.helper_ask(sid, "update", ctx),
+                Intent::AskHelperControl(sid, what) => self.ask_helper_control(sid, what),
+                Intent::HelperTerminal(sid) => {
+                    let vm = self.helper.get(&sid).and_then(|v| v.status()).map(|st| st.vm.clone()).unwrap_or_default();
+                    let found = self.server(sid).and_then(|s| s.data.as_ref()).and_then(|d| d.vms.iter().find(|v| !vm.is_empty() && v.uuid == vm)).map(|v| v.rref.clone());
+                    if let Some(r) = found {
+                        self.select(format!("vm:{}:{}", sid, r));
+                        self.tab = Tab::Terminal;
+                    }
+                }
                 Intent::HelperNoteClose(sid) => {
                     if let Some(v) = self.helper.get_mut(&sid) {
                         v.update_note = None;
@@ -7037,9 +7093,11 @@ impl App {
         if selected || resp.hovered() {
             p.rect_filled(row, if side { egui::CornerRadius::from(pal.shape().row) } else { crate::theme::round(5.0) }, bg);
         }
+        // (the arrow and the icon of a selected row are as readable as its text)
+        let on_sel = if side { pal.sel_ink } else { pal.on_accent };
         if has_kids {
             let c = pos2(x0 + 5.0, rect.center().y);
-            let s = Stroke::new(1.4_f32, pal.ink_soft);
+            let s = Stroke::new(1.4_f32, if selected { on_sel } else { pal.ink_soft });
             let pts = if open {
                 vec![c + vec2(-3.5, -1.5), c + vec2(0.0, 2.0), c + vec2(3.5, -1.5)]
             } else {
@@ -7048,8 +7106,8 @@ impl App {
             p.add(egui::Shape::line(pts, s));
         }
         let icon_bg = if selected || resp.hovered() { bg } else { pal.sidebar };
-        paint_icon(p, Rect::from_center_size(pos2(x0 + 26.0, rect.center().y), vec2(16.0, 16.0)), node.icon, &pal, icon_bg);
-        let on_sel = if side { pal.sel_ink } else { pal.on_accent };
+        let icon_pal = if selected { Pal { icon: on_sel, ..pal } } else { pal };
+        paint_icon(p, Rect::from_center_size(pos2(x0 + 26.0, rect.center().y), vec2(16.0, 16.0)), node.icon, &icon_pal, icon_bg);
         let text_col = if selected { on_sel } else { pal.ink };
         p.text(pos2(x0 + 40.0, rect.center().y), Align2::LEFT_CENTER, &node.text, font.clone(), text_col);
         // The note is cut short with "…" when the sidebar is too narrow for it.
@@ -7376,17 +7434,25 @@ impl App {
     }
 
     /// The icons left of a VM's Console and Actions, for what's used most (also in the Actions),
-    /// left to right: Shut Down while it runs (Start while it's off); while its console's shown,
+    /// always in the same three places, grayed out when the VM's state doesn't allow them: Shut Down
+    /// (Start while it's off), Reboot, Suspend (Resume while it's suspended); a server's two: Shut
+    /// Down (Power On while it's off) and Restart. While its console's shown,
     /// Ctrl+Alt+Del and this computer's clipboard (pasted on a Windows VM with VM Tools, typed
     /// elsewhere). Their names show when the mouse is over them.
     fn quick_actions(&self, sel: &Node, current: Tab) -> Vec<Quick> {
         let mut q = vec![];
-        let Some((_, _, v)) = self.vm_of(sel) else { return q };
-        match v.power {
-            PowerState::Running => q.push(Quick::ShutDown),
-            PowerState::Halted => q.push(Quick::Start),
-            _ => {}
+        // a server: Power On while it's off, else Shut Down; then Restart (as in its Actions)
+        if self.host_of(sel).is_some() {
+            q.push(if self.power_on_of(sel).is_some() { Quick::PowerOn } else { Quick::HostShutDown });
+            q.push(Quick::HostRestart);
+            return q;
         }
+        let Some((_, _, v)) = self.vm_of(sel) else { return q };
+        // (while it's off Shut Down is Start, while it's suspended Suspend is Resume; the other
+        // state leaves the running one's button, grayed out)
+        q.push(if v.power == PowerState::Halted { Quick::Start } else { Quick::ShutDown });
+        q.push(Quick::Reboot);
+        q.push(if v.power == PowerState::Suspended { Quick::Resume } else { Quick::Suspend });
         if current == Tab::Console && self.console.is_some() {
             q.push(Quick::CtrlAltDel);
             // (the demo's Windows VMs aren't running: its screenshot gives Web Server VM Tools)
@@ -7396,6 +7462,43 @@ impl App {
             q.push(Quick::Screenshot);
         }
         q
+    }
+
+    /// What a power button does: whether it can run now, why not (for its hover text), and what
+    /// it asks for: the same as the entry of the Actions it stands for. None for the others.
+    fn quick_power(&self, q: Quick, sel: &Node) -> Option<(bool, String, Intent)> {
+        match q {
+            Quick::PowerOn => self.power_on_of(sel).map(|(sid, href, tip, ok)| (ok, tip, Intent::PowerOn(sid, href))),
+            Quick::HostShutDown | Quick::HostRestart => self
+                .host_of(sel)
+                .map(|(s, h)| (self.host_can_power(h), "It's off, or something's under way on it".to_string(), Intent::AskShutdownHost(s.id, h.rref.clone(), q == Quick::HostRestart))),
+            _ => {
+                let i = ACTIONS.iter().position(|a| Some(a.op) == q.op())?;
+                let ok = self.can_run(&ACTIONS[i], sel);
+                let why = if ok { String::new() } else { self.power_why(sel) };
+                Some((ok, why, Intent::Action(i)))
+            }
+        }
+    }
+
+    /// Why a VM's power button is grayed out, when its state says so ("" when it doesn't).
+    fn power_why(&self, sel: &Node) -> String {
+        let Some((s, _, v)) = self.vm_of(sel) else { return String::new() };
+        if s.busy.contains_key(&v.rref) {
+            return "Something's under way on it".into();
+        }
+        match v.power {
+            PowerState::Halted => "It's off".into(),
+            PowerState::Suspended => "It's suspended: resume it first".into(),
+            PowerState::Running => String::new(),
+            _ => String::new(),
+        }
+    }
+
+    /// Whether a server can be shut down or restarted now: it's on and nothing's under way on it.
+    fn host_can_power(&self, h: &HostInfo) -> bool {
+        let idle = !self.host_busy.contains(&h.rref) && !self.host_rebooting.contains_key(&h.rref) && !self.host_maint.contains_key(&h.rref);
+        h.is_up() && idle
     }
 
     /// How wide those buttons are, with their gaps.
@@ -7470,8 +7573,7 @@ impl App {
         // Maintenance Mode, Restart and Shut Down, while it's on and nothing's under way on it
         let wake = self.power_on_of(sel);
         let host = self.host_of(sel).filter(|_| wake.is_none()).map(|(s, h)| {
-            let idle = !self.host_busy.contains(&h.rref) && !self.host_rebooting.contains_key(&h.rref) && !self.host_maint.contains_key(&h.rref);
-            (s.id, h.rref.clone(), h.is_up() && idle, h.in_maintenance())
+            (s.id, h.rref.clone(), self.host_can_power(h), h.in_maintenance())
         });
         let maint_tip = |on: bool, maint: bool| match (on, maint) {
             (false, _) => "It's off",
@@ -7485,9 +7587,8 @@ impl App {
         // the buttons beside a VM's Actions
         let quick = self.quick_actions(sel, current);
         let quick_w = self.quick_width(sel, current);
-        // Shut Down and Start: which, and whether it can run now
-        let power_of = |op: &str| ACTIONS.iter().position(|a| a.op == op).map(|i| (i, self.can_run(&ACTIONS[i], sel)));
-        let (shut_down, start) = (power_of("clean_shutdown"), power_of("start"));
+        // the power action a button runs: which, and whether it can run now
+        let power: Vec<Option<(bool, String, Intent)>> = quick.iter().map(|q| self.quick_power(*q, sel)).collect();
         let vm_name = self.vm_of(sel).map(|x| x.2.name.clone()).unwrap_or_default();
         let mut console = if current == Tab::Console { self.console.as_mut() } else { None };
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(free).layout(egui::Layout::right_to_left(egui::Align::Center)));
@@ -7691,20 +7792,22 @@ impl App {
         if show_quick {
             // left of the Console and Actions, icons alone (their names when the mouse is over
             // them), drawn right to left
-            for q in quick.iter().rev() {
+            for (q, power) in quick.iter().zip(power).rev() {
                 let on = console.as_ref().map_or(false, |c| c.connected());
-                let (glyph, tint, ok) = match q {
-                    Quick::ShutDown => ("power", pal.red, shut_down.map_or(false, |a| a.1)),
-                    Quick::Start => ("power", pal.green, start.map_or(false, |a| a.1)),
-                    Quick::CtrlAltDel => ("cad", pal.accent, on),
-                    Quick::Paste => ("paste", pal.accent, on),
-                    Quick::Type => ("keyboard", pal.accent, on),
-                    Quick::Screenshot => ("camera", pal.accent, on),
+                // (a power button: the action it runs, as in the Actions, with its icon and color)
+                let (tint, ok) = match &power {
+                    Some((ok, _, _)) => (q.op().map_or(pal.accent, |op| crate::icons::tool_color(op, &pal)), *ok),
+                    None => (pal.accent, on),
                 };
-                if flat_button(ui, glyph, q.label(), Some(tint), ok, true, &pal).clicked() {
+                // (grayed out: its name, and why when that's known)
+                let name = match power.as_ref() {
+                    Some((false, why, _)) if !why.is_empty() => format!("{}. {}", q.label(), why),
+                    _ => q.label().to_string(),
+                };
+                let resp = flat_button(ui, q.glyph(), &name, Some(tint), ok, true, &pal);
+                if resp.clicked() {
                     match q {
-                        Quick::ShutDown => out.extend(shut_down.map(|a| Intent::Action(a.0))),
-                        Quick::Start => out.extend(start.map(|a| Intent::Action(a.0))),
+                        Quick::ShutDown | Quick::Start | Quick::Reboot | Quick::Suspend | Quick::Resume | Quick::PowerOn | Quick::HostShutDown | Quick::HostRestart => out.extend(power.map(|p| p.2)),
                         Quick::Screenshot => out.push(Intent::Screenshot(vm_name.clone())),
                         _ => {
                             if let Some(c) = console.as_deref_mut() {
@@ -8064,7 +8167,10 @@ impl App {
             let listed = if side { 0 } else { listed };
             let (list, _) = ui.allocate_exact_size(vec2(full, listed as f32 * row_h), Sense::hover());
             let list = Rect::from_min_max(list.min + vec2(pad, 0.0), list.max - vec2(pad, 0.0));
-            ui.painter().rect(list, crate::theme::round(10.0), pal.surface, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
+            // (none of it in the designs that list the servers as cards: an empty box is a line)
+            if listed > 0 {
+                ui.painter().rect(list, crate::theme::round(10.0), pal.surface, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
+            }
             let mut y = list.min.y;
             let mut divider = false;
             for (s, h) in hosts.iter().filter(|_| !side) {
@@ -10770,6 +10876,8 @@ impl App {
         let mut xcp_confirmed: Option<bool> = None;
         // from the Delete VM question: server, VM, its name, whether its disks go too
         let mut delete_vm: Option<(u32, String, String, bool)> = None;
+        // from the Helper VM's questions: pool, what, the VM to delete too
+        let mut helper_go: Option<(u32, &'static str, Option<(String, String)>)> = None;
         // from the snapshot dialogs: take one (server, VM, name, description, memory), revert to
         // one (server, snapshot, a snapshot of now first), delete one (server, snapshot)
         let mut take_snap: Option<(u32, String, String, String, bool)> = None;
@@ -10798,6 +10906,7 @@ impl App {
         // from Settings: the theme and size chosen, a saved password to forget
         let mut theme: Option<ThemeMode> = None;
         let mut design_pick: Option<Design> = None;
+        let mut colors_pick: Option<ColorSet> = None;
         let mut zoom: Option<f32> = None;
         let mut forget: Option<(String, String)> = None;
         // from Settings and the Update dialog
@@ -10809,7 +10918,7 @@ impl App {
         let mut check_now = false;
         let mut start_update = false;
         let (update_checking, update_note, blocked) = (self.update_checking, self.update_note.clone(), self.update_blocked());
-        let (theme_mode, zoom_now, design_now) = (self.theme_mode, self.zoom, self.design);
+        let (theme_mode, zoom_now, design_now, colors_now) = (self.theme_mode, self.zoom, self.design, self.colors);
         let saved_keys: Vec<(String, String)> = self.saved.keys().cloned().collect();
         let mut new_vm: Option<(u32, NewVm, Arc<Trace>)> = None;
         // New VM, from a file: the file chooser, or the import to start
@@ -11317,6 +11426,50 @@ impl App {
                         }
                         if dialog_button(ui, &pal, "trash", if *running { "Shut down and delete" } else { "Delete" }, Look::Danger, true) {
                             delete_vm = Some((*sid, vm.clone(), name.clone(), *delete_disks && !disks.is_empty()));
+                        }
+                    });
+                });
+            }
+            Dialog::ConfirmHelper { sid, what, vm, why_not, delete, answers } => {
+                let (title, go) = match *what {
+                    "stop" => ("Stop the Helper VM", "Stop"),
+                    "reinstall" => ("Reinstall the Helper VM", "Reinstall"),
+                    "clear" => ("Clear what the Helper VM left", "Clear it"),
+                    _ => ("Unregister the Helper VM", "Unregister"),
+                };
+                dialog_window(ctx, title).show(ctx, |ui| {
+                    ui.set_max_width(440.0);
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    let lines: Vec<&str> = match *what {
+                        "stop" => vec!["The VM keeps running, but the Helper VM's checks, alerts and starting of VMs in order stop until you press Start."],
+                        "reinstall" => vec!["The Helper VM installs itself again from GitHub, with its settings kept. If it doesn't answer, the commands to run in its Terminal are shown here."],
+                        "clear" => vec!["Everything the Helper VM left in the pool is cleared: its alert settings, its notes and the Advisor's list. VMs it started in order start with their server by themselves again."],
+                        _ if *answers => vec!["The Helper VM turns itself off, and everything it left in the pool is cleared: its alert settings, its notes and the Advisor's list. VMs it started in order start with their server by themselves again."],
+                        _ => vec!["The Helper VM isn't answering, so it can't be asked to turn itself off. What it left in the pool is cleared: its alert settings, its notes and the Advisor's list. VMs it started in order start with their server by themselves again.", "If its VM runs again, it puts itself back in the pool."],
+                    };
+                    for l in lines {
+                        ui.add(egui::Label::new(l).wrap());
+                    }
+                    if matches!(*what, "unregister" | "clear") {
+                        match vm {
+                            Some((_, name)) => {
+                                tick(ui, &pal, delete, format!("Delete the VM '{}' too", name));
+                                let note = if *delete { format!("'{}' and all its disks are deleted, with everything on them. This can't be undone.", name) } else { format!("Otherwise '{}' stays, and can be deleted later.", name) };
+                                ui.add(egui::Label::new(egui::RichText::new(note).size(12.5).color(if *delete { pal.red } else { pal.ink_soft })).wrap());
+                            }
+                            None => {
+                                ui.add(egui::Label::new(egui::RichText::new(format!("Its VM stays. {}", why_not)).size(12.5).color(pal.ink_soft)).wrap());
+                            }
+                        }
+                    }
+                    ui.add_space(4.0);
+                    dialog_buttons(ui, |ui| {
+                        if dialog_button(ui, &pal, "close", "Cancel", Look::Plain, true) || ui.input(|i| i.key_pressed(Key::Escape)) {
+                            close = true;
+                        }
+                        let danger = matches!(*what, "unregister" | "clear");
+                        if dialog_button(ui, &pal, if danger { "trash" } else { "check" }, go, if danger { Look::Danger } else { Look::Primary }, true) {
+                            helper_go = Some((*sid, *what, vm.clone().filter(|_| *delete)));
                         }
                     });
                 });
@@ -11900,6 +12053,20 @@ impl App {
                     ui.add_space(2.0);
                     note(ui, "How the whole window looks: where the menu is, the shapes and the colors.");
                     ui.add_space(10.0);
+                    // (Nebula's colors: the layout stays, the colors change)
+                    if design_now == Design::Nebula {
+                        ui.horizontal(|ui| {
+                            field_label(ui, "Colors:", label_w);
+                            let names: Vec<&str> = ColorSet::ALL.iter().map(|c| c.name()).collect();
+                            let mut chosen = ColorSet::ALL.iter().position(|c| *c == colors_now).unwrap_or(0);
+                            if crate::isolib::segmented(ui, &pal, &names, &mut chosen, ui.available_width()) {
+                                colors_pick = Some(ColorSet::ALL[chosen]);
+                            }
+                        });
+                        ui.add_space(2.0);
+                        note(ui, "Only the colors change. Each set has a light and a dark version.");
+                        ui.add_space(10.0);
+                    }
                     ui.horizontal(|ui| {
                         field_label(ui, "Size:", label_w);
                         let mut chosen = ZOOMS.iter().enumerate().min_by(|a, b| (a.1 - zoom_now).abs().total_cmp(&(b.1 - zoom_now).abs())).map_or(1, |(i, _)| i);
@@ -12514,6 +12681,11 @@ impl App {
             self.apply_theme(ctx);
             self.save_settings();
         }
+        if let Some(c) = colors_pick {
+            self.colors = c;
+            self.apply_theme(ctx);
+            self.save_settings();
+        }
         if let Some(z) = zoom {
             self.zoom = z;
             ctx.set_zoom_factor(z);
@@ -12532,6 +12704,16 @@ impl App {
         }
         if save_rules {
             self.save_alert_rules(ctx);
+        }
+        if let Some((sid, what, delete)) = helper_go {
+            self.dialog = Dialog::None;
+            match what {
+                "clear" => {
+                    self.helper.entry(sid).or_default().delete_after = delete;
+                    self.helper_clear_job(sid, ctx);
+                }
+                _ => self.helper_control(sid, what, delete, ctx),
+            }
         }
         if let Some((sid, vm, name, disks)) = delete_vm {
             self.dialog = Dialog::None;
@@ -12839,7 +13021,8 @@ impl eframe::App for App {
                 }
                 "snapshots" => out.push(Intent::Tab(Tab::Snapshots)),
                 // the pool's Helper tab (with SVM_DEMO_HELPER: it has a Helper VM)
-                "helper" => out.push(Intent::Tab(Tab::Helper)),
+                // (the question opens once the Helper VM has been heard from: helper_state_done)
+                "helper" | "helper-stop" | "helper-reinstall" | "helper-unregister" => out.push(Intent::Tab(Tab::Helper)),
                 // the Advisor (with SVM_DEMO_HELPER), its first check opened (or SVM_SHOT_CHECK's,
                 // its fix asked about with SVM_SHOT_CONFIRM)
                 "advisor" => {
@@ -14849,6 +15032,13 @@ fn console_button(ui: &mut Ui, pal: &Pal, on: bool, label: &str) -> egui::Respon
 enum Quick {
     ShutDown,
     Start,
+    Reboot,
+    Suspend,
+    Resume,
+    /// A server's Power On, Shut Down and Restart (its Actions' entries).
+    PowerOn,
+    HostShutDown,
+    HostRestart,
     CtrlAltDel,
     /// This computer's clipboard to a Windows VM's VM Tools, then Ctrl+V.
     Paste,
@@ -14864,10 +15054,45 @@ impl Quick {
         match self {
             Quick::ShutDown => "Shut Down",
             Quick::Start => "Start",
+            Quick::Reboot => "Reboot",
+            Quick::Suspend => "Suspend",
+            Quick::Resume => "Resume",
+            Quick::PowerOn => "Power On",
+            Quick::HostShutDown => "Shut Down",
+            Quick::HostRestart => "Restart",
             Quick::CtrlAltDel => "Send Ctrl+Alt+Del",
             Quick::Paste => "Paste the clipboard (VM Tools)",
             Quick::Type => "Type the clipboard",
             Quick::Screenshot => "Screenshot",
+        }
+    }
+
+    /// The power action it stands for, for its icon's color (a VM's is in `ACTIONS`).
+    fn op(self) -> Option<&'static str> {
+        match self {
+            Quick::ShutDown => Some("clean_shutdown"),
+            Quick::Start => Some("start"),
+            Quick::Reboot => Some("clean_reboot"),
+            Quick::Suspend => Some("suspend"),
+            Quick::Resume => Some("resume"),
+            Quick::PowerOn => Some("power_on"),
+            Quick::HostShutDown => Some("clean_shutdown"),
+            Quick::HostRestart => Some("clean_reboot"),
+            _ => None,
+        }
+    }
+
+    /// Its icon (a power action's is the one of its name).
+    fn glyph(self) -> &'static str {
+        match self {
+            Quick::ShutDown | Quick::Start | Quick::PowerOn | Quick::HostShutDown => "power",
+            Quick::Reboot | Quick::HostRestart => "reboot",
+            Quick::Resume => "resume",
+            Quick::Suspend => "suspend",
+            Quick::CtrlAltDel => "cad",
+            Quick::Paste => "paste",
+            Quick::Type => "keyboard",
+            Quick::Screenshot => "camera",
         }
     }
 }
@@ -15175,6 +15400,8 @@ pub(crate) fn config_dir() -> Option<std::path::PathBuf> {
 struct Settings {
     theme: ThemeMode,
     design: Design,
+    /// The colors Nebula is drawn in (kept while another design is chosen).
+    colors: ColorSet,
     sidebar_open: bool,
     /// The interface's size, 1.0 being the system's own (Settings, or Ctrl + / Ctrl -).
     zoom: f32,
@@ -15197,7 +15424,7 @@ struct Settings {
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { theme: ThemeMode::System, design: Design::Nebula, sidebar_open: true, zoom: 1.0, updates: false, betas: false, repair: true, clipboard: true, view_only: true, window: None, place: None }
+        Settings { theme: ThemeMode::System, design: Design::Nebula, colors: ColorSet::Default, sidebar_open: true, zoom: 1.0, updates: false, betas: false, repair: true, clipboard: true, view_only: true, window: None, place: None }
     }
 }
 
@@ -15225,6 +15452,7 @@ fn settings_from(text: &str) -> Settings {
             match k.trim() {
                 "theme" => s.theme = ThemeMode::parse(v).unwrap_or(s.theme),
                 "design" => s.design = Design::parse(v).unwrap_or(s.design),
+                "colors" => s.colors = ColorSet::parse(v).unwrap_or(s.colors),
                 "sidebar" => s.sidebar_open = v.trim() != "folded",
                 "updates" => s.updates = v.trim() == "on",
                 "betas" => s.betas = v.trim() == "on",
@@ -15246,7 +15474,7 @@ fn settings_from(text: &str) -> Settings {
 /// The settings file's text.
 fn settings_text(s: &Settings) -> String {
     let on = |b: bool| if b { "on" } else { "off" };
-    let text = format!("theme={}\ndesign={}\nsidebar={}\nzoom={:.2}\nupdates={}\nbetas={}\nrepair={}\nclipboard={}\nview_only={}\n", s.theme.as_str(), s.design.as_str(), if s.sidebar_open { "open" } else { "folded" }, s.zoom, on(s.updates), on(s.betas), on(s.repair), on(s.clipboard), on(s.view_only));
+    let text = format!("theme={}\ndesign={}\ncolors={}\nsidebar={}\nzoom={:.2}\nupdates={}\nbetas={}\nrepair={}\nclipboard={}\nview_only={}\n", s.theme.as_str(), s.design.as_str(), s.colors.as_str(), if s.sidebar_open { "open" } else { "folded" }, s.zoom, on(s.updates), on(s.betas), on(s.repair), on(s.clipboard), on(s.view_only));
     let window = s.window.map(|(w, h)| format!("window={}x{}\n", w.round(), h.round())).unwrap_or_default();
     let place = s.place.map(|p| format!("place={}\n", p.text())).unwrap_or_default();
     text + &window + &place
@@ -15619,6 +15847,15 @@ mod tests {
         assert_eq!(settings_from("design=original\n").design, Design::Original);
         assert_eq!(settings_from("design=nonsense\n").design, Design::Nebula);
         assert_eq!(settings_from("design=side\n").design, Design::Nebula); // (an unknown value is the default, not an error)
+        assert_eq!(settings_from("colors=nonsense\n").colors, ColorSet::Default);
+        assert_eq!(settings_from("").colors, ColorSet::Default);
+        for c in ColorSet::ALL {
+            // (the colors are kept whichever design is chosen)
+            for d in Design::ALL {
+                let read = settings_from(&settings_text(&Settings { design: d, colors: c, ..Settings::default() }));
+                assert_eq!((read.design, read.colors), (d, c));
+            }
+        }
         for d in Design::ALL {
             assert_eq!(Design::parse(d.as_str()), Some(d));
             assert_eq!(settings_from(&format!("design={}\n", d.as_str())).design, d);

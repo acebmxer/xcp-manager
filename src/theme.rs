@@ -485,9 +485,9 @@ pub const EVERGREEN_DARK: Pal = Pal {
     track: Color32::from_rgb(42, 54, 48),
 };
 
-/// The palette of a design, light or dark.
-pub fn palette(design: Design, dark: bool) -> Pal {
-    match (design, dark) {
+/// The palette of a design, light or dark; in Nebula, in a set of colors.
+pub fn palette(design: Design, colors: ColorSet, dark: bool) -> Pal {
+    let base = match (design, dark) {
         (Design::Original, false) => LIGHT,
         (Design::Original, true) => DARK,
         (Design::Nebula, false) => NEBULA_LIGHT,
@@ -496,6 +496,181 @@ pub fn palette(design: Design, dark: bool) -> Pal {
         (Design::Ember, true) => EMBER_DARK,
         (Design::Evergreen, false) => EVERGREEN_LIGHT,
         (Design::Evergreen, true) => EVERGREEN_DARK,
+    };
+    match colors.scheme(dark).filter(|_| design == Design::Nebula) {
+        Some(s) => s.recolor(base),
+        None => base,
+    }
+}
+
+/// A set of colors for Nebula (Settings, Colors). Only colors: the layout, shapes and sizes are
+/// the design's. A new set is a value here, its name and its two `Scheme`s.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ColorSet {
+    /// Nebula's own colors.
+    Default,
+    Nord,
+    Solarized,
+    Dracula,
+    Monokai,
+}
+
+impl ColorSet {
+    pub const ALL: [ColorSet; 5] = [ColorSet::Default, ColorSet::Nord, ColorSet::Solarized, ColorSet::Dracula, ColorSet::Monokai];
+    pub fn parse(s: &str) -> Option<ColorSet> {
+        ColorSet::ALL.into_iter().find(|c| c.as_str() == s.trim().to_ascii_lowercase())
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ColorSet::Default => "default",
+            ColorSet::Nord => "nord",
+            ColorSet::Solarized => "solarized",
+            ColorSet::Dracula => "dracula",
+            ColorSet::Monokai => "monokai",
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            ColorSet::Default => "Default",
+            ColorSet::Nord => "Nord",
+            ColorSet::Solarized => "Solarized",
+            ColorSet::Dracula => "Dracula",
+            ColorSet::Monokai => "Monokai",
+        }
+    }
+    /// The colors of this set, light or dark (None: the design's own).
+    fn scheme(self, dark: bool) -> Option<&'static Scheme> {
+        match (self, dark) {
+            (ColorSet::Default, _) => None,
+            (ColorSet::Nord, false) => Some(&NORD_LIGHT),
+            (ColorSet::Nord, true) => Some(&NORD_DARK),
+            (ColorSet::Solarized, false) => Some(&SOLARIZED_LIGHT),
+            (ColorSet::Solarized, true) => Some(&SOLARIZED_DARK),
+            (ColorSet::Dracula, false) => Some(&DRACULA_LIGHT),
+            (ColorSet::Dracula, true) => Some(&DRACULA_DARK),
+            (ColorSet::Monokai, false) => Some(&MONOKAI_LIGHT),
+            (ColorSet::Monokai, true) => Some(&MONOKAI_DARK),
+        }
+    }
+}
+
+/// What a set of colors says, as 0xRRGGBB: the rest of a palette is worked out from these.
+pub struct Scheme {
+    /// The page, and the cards on it.
+    pub bg: u32,
+    pub surface: u32,
+    /// Text, and softer text (about 4.5:1 on both, where the set allows).
+    pub text: u32,
+    pub soft: u32,
+    /// The accent, and the text on it.
+    pub accent: u32,
+    pub on_accent: u32,
+    /// Running, off, a warning, a link-like blue, a second accent.
+    pub green: u32,
+    pub red: u32,
+    pub orange: u32,
+    pub blue: u32,
+    pub teal: u32,
+    /// A selected row, and its text.
+    pub sel: u32,
+    pub sel_ink: u32,
+}
+
+// Each set's own published colors (Nord: nordtheme.com, MIT; Solarized: ethanschoonover.com, MIT;
+// Dracula and its light version Alucard: draculatheme.com, MIT; Monokai: the classic scheme by
+// Wimer Hazenberg, as in Visual Studio Code's Monokai theme, MIT). Nord and Monokai have no
+// light version: theirs are made here, the set's own hues on its light page, each made darker
+// (and no less saturated than it needs to stay apart from the others) until it reads at 4.5:1 on
+// the card. Solarized's own blue and green (the accent, links and filled buttons are the blue) are
+// too faint for text at 3.5:1 or less: here they keep their hue and are made lighter (dark) or darker
+// (light) until they read at 4.6:1, and the light set's filled buttons take its own cream for text;
+// they differ from the published values. Its other colors are as published. Licenses: assets/colors/LICENSE-COLOR-SETS.txt.
+
+pub const NORD_DARK: Scheme = Scheme { bg: 0x2e3440, surface: 0x3b4252, text: 0xeceff4, soft: 0xacb1ba, accent: 0x88c0d0, on_accent: 0x2e3440, green: 0xa3be8c, red: 0xbf616a, orange: 0xd08770, blue: 0x81a1c1, teal: 0x8fbcbb, sel: 0x434c5e, sel_ink: 0xeceff4 };
+pub const NORD_LIGHT: Scheme = Scheme { bg: 0xe5e9f0, surface: 0xeceff4, text: 0x2e3440, soft: 0x616671, accent: 0x3f6da5, on_accent: 0xffffff, green: 0x4e752c, red: 0xb5454f, orange: 0xa85237, blue: 0x3c6e9f, teal: 0x2d7674, sel: 0xd8dee9, sel_ink: 0x2e3440 };
+pub const SOLARIZED_DARK: Scheme = Scheme { bg: 0x002b36, surface: 0x073642, text: 0x93a1a1, soft: 0x839496, accent: 0x4aa1de, on_accent: 0x002b36, green: 0x8fa400, red: 0xdc322f, orange: 0xcb4b16, blue: 0x4aa1de, teal: 0x2aa198, sel: 0x586e75, sel_ink: 0xfdf6e3 };
+pub const SOLARIZED_LIGHT: Scheme = Scheme { bg: 0xeee8d5, surface: 0xfdf6e3, text: 0x073642, soft: 0x586e75, accent: 0x1d6ca2, on_accent: 0xfdf6e3, green: 0x5f6d00, red: 0xdc322f, orange: 0xcb4b16, blue: 0x1d6ca2, teal: 0x2aa198, sel: 0xeee8d5, sel_ink: 0x073642 };
+pub const DRACULA_DARK: Scheme = Scheme { bg: 0x282a36, surface: 0x363848, text: 0xf8f8f2, soft: 0xa3a4a7, accent: 0xbd93f9, on_accent: 0x282a36, green: 0x50fa7b, red: 0xff5555, orange: 0xffb86c, blue: 0x8be9fd, teal: 0xff79c6, sel: 0x44475a, sel_ink: 0xf8f8f2 };
+pub const DRACULA_LIGHT: Scheme = Scheme { bg: 0xfffbeb, surface: 0xfffdf5, text: 0x1f1f1f, soft: 0x72716e, accent: 0x644ac9, on_accent: 0xffffff, green: 0x14710a, red: 0xcb3a2a, orange: 0xa34d14, blue: 0x036a96, teal: 0xa3144d, sel: 0xcfcfde, sel_ink: 0x1f1f1f };
+pub const MONOKAI_DARK: Scheme = Scheme { bg: 0x272822, surface: 0x3e3d32, text: 0xf8f8f2, soft: 0xaaa9a1, accent: 0x66d9ef, on_accent: 0x272822, green: 0xa6e22e, red: 0xf92672, orange: 0xfd971f, blue: 0x66d9ef, teal: 0xae81ff, sel: 0x49483e, sel_ink: 0xf8f8f2 };
+pub const MONOKAI_LIGHT: Scheme = Scheme { bg: 0xefefe6, surface: 0xf8f8f2, text: 0x272822, soft: 0x6a6b65, accent: 0x0f7a8e, on_accent: 0xffffff, green: 0x577a11, red: 0xde0654, orange: 0xaa5d02, blue: 0x0f7a8e, teal: 0x8541ff, sel: 0xe0e0d2, sel_ink: 0x272822 };
+
+/// A color from 0xRRGGBB.
+const fn hex(c: u32) -> Color32 {
+    Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
+}
+
+/// `a` with `t` (0 to 1) of `b` mixed in.
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let m = |x: u8, y: u8| (x as f32 * (1.0 - t) + y as f32 * t).round() as u8;
+    Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+}
+
+/// How well `a` reads on `b`: 1 to 21 (WCAG's contrast ratio).
+pub fn contrast(a: Color32, b: Color32) -> f32 {
+    let l = |c: Color32| {
+        let f = |v: u8| {
+            let v = v as f32 / 255.0;
+            if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
+    };
+    let (x, y) = (l(a), l(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
+/// `fg` moved towards `toward` until it reads at 4.5:1 on `bg` (as is when it already does).
+fn readable(fg: Color32, bg: Color32, toward: Color32) -> Color32 {
+    (0..=100).map(|i| mix(fg, toward, i as f32 / 100.0)).find(|c| contrast(*c, bg) >= 4.5).unwrap_or(toward)
+}
+
+impl Scheme {
+    /// `base` (Nebula's palette) in these colors: what isn't said is worked out from what is.
+    fn recolor(&self, base: Pal) -> Pal {
+        let (bg, surface, text, accent) = (hex(self.bg), hex(self.surface), hex(self.text), hex(self.accent));
+        let (red, orange) = (hex(self.red), hex(self.orange));
+        // (black on a light page, white on a dark one)
+        let extreme = if base.dark { Color32::WHITE } else { Color32::BLACK };
+        let border = mix(surface, text, 0.16);
+        let caution = mix(surface, orange, 0.2);
+        let danger = mix(surface, red, 0.2);
+        Pal {
+            ink: text,
+            ink_soft: hex(self.soft),
+            ink_faint: mix(text, surface, 0.55),
+            window: bg,
+            surface,
+            sidebar: mix(bg, surface, 0.5),
+            rail: if base.dark { mix(bg, Color32::BLACK, 0.3) } else { surface },
+            input: surface,
+            border,
+            border_strong: mix(surface, text, 0.38),
+            toolbar: if base.dark { mix(bg, Color32::BLACK, 0.3) } else { surface },
+            hover: mix(surface, accent, 0.14),
+            accent,
+            on_accent: hex(self.on_accent),
+            link: accent,
+            icon: mix(text, surface, 0.15),
+            art: accent,
+            art_fill: mix(surface, accent, 0.12),
+            nav_on: hex(self.sel),
+            green: hex(self.green),
+            red,
+            orange,
+            blue: hex(self.blue),
+            grey: hex(self.soft),
+            stripe: mix(surface, bg, 0.5),
+            caution,
+            caution_ink: readable(orange, caution, extreme),
+            danger,
+            danger_ink: readable(red, danger, extreme),
+            card: surface,
+            accent2: hex(self.teal),
+            sel: hex(self.sel),
+            sel_ink: hex(self.sel_ink),
+            track: border,
+            ..base
+        }
     }
 }
 
@@ -580,4 +755,123 @@ pub fn as_before_style(s: &mut egui::Style) {
     s.interaction.resize_grab_radius_side = 5.0;
     s.animation_time = 1.0 / 12.0;
     s.text_styles.insert(egui::TextStyle::Monospace, egui::FontId::monospace(12.0));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set_pal(c: ColorSet, dark: bool) -> Pal {
+        palette(Design::Nebula, c, dark)
+    }
+
+    /// The default colors are Nebula's own, and a set only changes Nebula's colors.
+    #[test]
+    fn the_default_colors_are_nebulas_and_the_other_designs_keep_theirs() {
+        for dark in [false, true] {
+            assert_eq!(set_pal(ColorSet::Default, dark).accent, if dark { NEBULA_DARK.accent } else { NEBULA_LIGHT.accent });
+            for d in [Design::Original, Design::Ember, Design::Evergreen] {
+                let own = palette(d, ColorSet::Default, dark);
+                for c in ColorSet::ALL {
+                    assert_eq!(palette(d, c, dark).accent, own.accent, "{:?} is drawn in its own colors", d);
+                }
+            }
+            for c in ColorSet::ALL.into_iter().skip(1) {
+                let p = set_pal(c, dark);
+                assert_eq!((p.design, p.dark), (Design::Nebula, dark));
+                assert_ne!(p.window, set_pal(ColorSet::Default, dark).window, "{} has its own colors", c.name());
+            }
+        }
+    }
+
+    #[test]
+    fn a_color_set_is_read_back_by_its_name_and_an_unknown_one_is_none() {
+        for c in ColorSet::ALL {
+            assert_eq!(ColorSet::parse(c.as_str()), Some(c));
+        }
+        assert_eq!(ColorSet::parse(" Nord "), Some(ColorSet::Nord));
+        assert_eq!(ColorSet::parse("gruvbox"), None);
+    }
+
+    /// Text reads at 4.5:1 on the page and on the cards in every set, light and dark, and the
+    /// light versions made here (Nord, Monokai) read at 4.5:1 in every color of theirs too. The
+    /// official ones (Solarized's greens and reds, and the like) are kept as published, and the
+    /// ones that come out lower are listed in the CHANGELOG notes, not hidden.
+    #[test]
+    fn text_reads_in_every_set_and_the_made_light_versions_read_in_every_color() {
+        // (the default's own colors are Nebula's, as before)
+        for c in ColorSet::ALL.into_iter().skip(1) {
+            for dark in [false, true] {
+                let p = set_pal(c, dark);
+                let what = format!("{} {}", c.name(), if dark { "dark" } else { "light" });
+                assert!(contrast(p.ink, p.window) >= 4.5, "{}: text on the page", what);
+                assert!(contrast(p.ink, p.surface) >= 4.5, "{}: text on a card", what);
+                assert!(contrast(p.sel_ink, p.sel) >= 4.5, "{}: text on a selected row", what);
+                assert!(contrast(p.caution_ink, p.caution) >= 4.5, "{}: a caution's text", what);
+                assert!(contrast(p.danger_ink, p.danger) >= 4.5, "{}: a stop's text", what);
+                if c == ColorSet::Solarized {
+                    for (n, col) in [("accent", p.accent), ("green", p.green), ("blue", p.blue)] {
+                        assert!(contrast(col, p.surface) >= 4.5 && contrast(col, p.window) >= 4.5, "{}: {}", what, n);
+                    }
+                    assert!(contrast(p.on_accent, p.accent) >= 4.5, "{}: text on a filled button", what);
+                }
+                let made = !dark && matches!(c, ColorSet::Nord | ColorSet::Monokai);
+                if made {
+                    for (n, col) in [("soft text", p.ink_soft), ("accent", p.accent), ("green", p.green), ("red", p.red), ("orange", p.orange), ("blue", p.blue)] {
+                        assert!(contrast(col, p.surface) >= 4.5, "{}: {} on a card", what, n);
+                    }
+                    assert!(contrast(p.on_accent, p.accent) >= 4.5, "{}: text on a filled button", what);
+                }
+            }
+        }
+    }
+
+    /// Running, off and a warning stay apart in every set (a shade of each is not the other's).
+    #[test]
+    fn running_off_and_a_warning_are_told_apart_in_every_set() {
+        // (hues in degrees: Nord's own red and orange are 22 apart)
+        let hue = |c: Color32| {
+            let (r, g, b) = (c.r() as f32, c.g() as f32, c.b() as f32);
+            let (mx, mn) = (r.max(g).max(b), r.min(g).min(b));
+            let h = if mx == r { (g - b) / (mx - mn) } else if mx == g { 2.0 + (b - r) / (mx - mn) } else { 4.0 + (r - g) / (mx - mn) };
+            (h * 60.0).rem_euclid(360.0)
+        };
+        let far = |a: Color32, b: Color32| {
+            let d = (hue(a) - hue(b)).abs();
+            d.min(360.0 - d) >= 15.0
+        };
+        for c in ColorSet::ALL {
+            for dark in [false, true] {
+                let p = set_pal(c, dark);
+                assert!(far(p.green, p.red) && far(p.red, p.orange) && far(p.green, p.orange), "{} {}", c.name(), if dark { "dark" } else { "light" });
+            }
+        }
+    }
+
+    /// Prints each set's contrasts, for the notes (`cargo test contrast_table -- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn contrast_table() {
+        for c in ColorSet::ALL.into_iter().skip(1) {
+            for dark in [false, true] {
+                let p = set_pal(c, dark);
+                let r = |n: &str, a: Color32, b: Color32| format!("{} {:.1}", n, contrast(a, b));
+                println!(
+                    "{:10} {:5} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {}",
+                    c.name(),
+                    if dark { "dark" } else { "light" },
+                    r("text/page", p.ink, p.window),
+                    r("text/card", p.ink, p.surface),
+                    r("soft/card", p.ink_soft, p.surface),
+                    r("faint/card", p.ink_faint, p.surface),
+                    r("onaccent", p.on_accent, p.accent),
+                    r("accent/card", p.accent, p.surface),
+                    r("green/card", p.green, p.surface),
+                    r("red/card", p.red, p.surface),
+                    r("orange/card", p.orange, p.surface),
+                    r("sel", p.sel_ink, p.sel),
+                );
+            }
+        }
+    }
 }

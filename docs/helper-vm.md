@@ -37,6 +37,23 @@ didn't work stays until you close it with the x.
 See
 [Updating](../helper-vm/README.md#updating).
 
+## Stop, Reinstall, Unregister
+
+Under **Controls** on the **Helper** tab. Each asks first, and none works in View only.
+They need Helper VM 0.4.0: an older one says so, and **Update it** brings the new one.
+
+- **Stop**: the VM keeps running, but its checks, alerts and starting of VMs in order wait.
+  The button becomes **Start**.
+- **Reinstall**: the helper installs itself again from GitHub (the release is checked against the
+  release key as for Update it), keeping its settings. If it doesn't answer, the page shows the two
+  commands to run in its Terminal, and **Open its Terminal** goes there.
+- **Unregister**: the helper turns itself off, then the app clears everything it left in the pool:
+  its alert settings (and the secret holding the channels' tokens), notes, the Advisor's list. VMs it
+  started in order start with their server by themselves again. The VM stays, unless you tick
+  **Delete the VM too**; that deletes its disks too and is offered only when the app is certain which
+  VM the helper runs in. A helper that no longer answers is cleared at once; if its VM runs again,
+  it puts itself back.
+
 ## Tried on a real pool
 
 An earlier beta's setup was run, and **Update it** took a real helper from 0.2.0

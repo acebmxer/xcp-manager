@@ -15,6 +15,19 @@ pub(super) enum Did {
     Fixed,
     /// What the owner said about one of the Advisor's checks (dismissed, explained to Claude).
     Noted,
+    /// Stop, Start, Reinstall or Unregister, asked of the Helper VM.
+    Control(&'static str),
+    /// What the Helper VM left in the pool, taken away.
+    Cleared,
+}
+
+/// Stop, Start, Reinstall or Unregister, asked of the Helper VM and waited for.
+#[derive(Clone)]
+pub(super) struct Control {
+    pub what: &'static str,
+    /// When it was asked (seconds since 1970), and its line under Activities.
+    pub at: i64,
+    pub log: Option<usize>,
 }
 
 /// A pool's Helper VM, as this app knows it: its heartbeat and the Advisor's checklist as last
@@ -57,6 +70,15 @@ pub(super) struct HelperView {
     pub busy: Option<Did>,
     /// The last job's outcome: (fine, what).
     pub note: Option<(bool, String)>,
+    /// What was asked of it with the Controls buttons, while it's waited for; how it went.
+    pub control: Option<Control>,
+    pub control_note: Option<(bool, String)>,
+    /// A reinstall it didn't answer or didn't finish: its VM's Terminal and the commands are shown.
+    pub terminal: bool,
+    /// Unregister: the VM to delete (its reference and name) once what it left is cleared; and
+    /// whether clearing it is offered on its own (it didn't turn itself off, or clearing failed).
+    pub delete_after: Option<(String, String)>,
+    pub clear_stuck: bool,
 }
 
 impl HelperView {
@@ -109,7 +131,7 @@ impl App {
             self.helper_ask(sid, "advice", ctx);
         }
         let v = self.helper.entry(sid).or_default();
-        let waiting = [v.asked_advice, v.asked_test].iter().flatten().any(|t| now - t < ANSWER_WITHIN) || v.asked_update.is_some_and(|t| now - t < UPDATE_WITHIN);
+        let waiting = [v.asked_advice, v.asked_test].iter().flatten().any(|t| now - t < ANSWER_WITHIN) || v.asked_update.is_some_and(|t| now - t < UPDATE_WITHIN) || v.control.is_some();
         let every = Duration::from_secs(if waiting { 5 } else { 60 });
         if v.polling {
             return;
@@ -127,7 +149,7 @@ impl App {
         });
     }
 
-    pub(super) fn helper_state_done(&mut self, sid: u32, result: Result<(String, String, String), ApiError>) {
+    pub(super) fn helper_state_done(&mut self, sid: u32, result: Result<(String, String, String), ApiError>, ctx: &egui::Context) {
         let now = unix_now();
         let v = self.helper.entry(sid).or_default();
         v.polling = false;
@@ -191,11 +213,93 @@ impl App {
                 v.note = Some((ok, text));
             }
         }
+        // Stop, Start, Reinstall, Unregister: answered by its heartbeat
+        let mut clear = false;
+        if let Some(c) = v.control.clone() {
+            let late = now - c.at >= if c.what == "reinstall" { UPDATE_WITHIN } else { ANSWER_WITHIN };
+            let outcome: Option<(bool, String)> = match (c.what, v.status().cloned()) {
+                ("stop", Some(st)) if st.paused => Some((true, "Stopped: the VM runs, but its checks, alerts and starting of VMs in order wait until you press Start.".into())),
+                ("start", Some(st)) if !st.paused => Some((true, "Started: it goes by its settings again from its next look.".into())),
+                ("reinstall", Some(st)) => match st.update.clone().filter(|u| u.1 >= c.at - 300) {
+                    Some((_, _, true, _)) => Some((true, format!("Reinstalled: the Helper VM is version {} now, with its settings as they were.", st.shown_version()))),
+                    Some((_, _, false, why)) => Some((false, format!("The reinstall didn't work: {}.", if why.is_empty() { "see 'journalctl -u svm-helper-update' on the Helper VM" } else { why.trim_end_matches('.') }))),
+                    None if late => Some((false, "The Helper VM didn't reinstall in fifteen minutes: is it running, and does it reach GitHub?".to_string())),
+                    None => None,
+                },
+                ("unregister", Some(st)) if st.off && st.last_look >= c.at - 300 => {
+                    clear = true;
+                    None
+                }
+                ("unregister", _) if late => Some((false, "The Helper VM didn't turn itself off in five minutes: is it running? What it left in the pool can be cleared anyway.".to_string())),
+                _ if late => Some((false, "The Helper VM didn't answer in five minutes: is it running? ('svm-helper status' on it tells.)".to_string())),
+                _ => None,
+            };
+            if clear {
+                v.control = None;
+                ended.push((c.log, "Done", "Helper VM: it turned itself off".into()));
+            } else if let Some((ok, text)) = outcome {
+                v.control = None;
+                v.terminal = !ok && c.what == "reinstall";
+                v.clear_stuck = !ok && c.what == "unregister";
+                ended.push((c.log, if ok { "Done" } else { "Failed" }, format!("Helper VM: {}", text)));
+                v.control_note = Some((ok, text));
+            }
+        }
         for (log, status, text) in ended {
             if let Some(l) = log {
                 self.end_log(l, status, Some(text));
             }
         }
+        if clear {
+            self.helper_clear_job(sid, ctx);
+        }
+        // (a screenshot of one of the questions: asked once the Helper VM is known)
+        let ask = match self.shot_show.as_str() {
+            "helper-stop" => Some("stop"),
+            "helper-reinstall" => Some("reinstall"),
+            "helper-unregister" => Some("unregister"),
+            _ => None,
+        };
+        if let (true, Some(what), true) = (self.shot_path.is_some(), ask, matches!(self.dialog, Dialog::None)) {
+            if self.helper.get(&sid).is_some_and(|v| v.status().is_some()) {
+                self.ask_helper_control(sid, what);
+            }
+        }
+    }
+
+    /// Stop, Start, Reinstall or Unregister, asked of pool `sid`'s Helper VM (Unregister also says
+    /// which VM to delete once what the helper left is cleared). Its heartbeat answers: see
+    /// helper_state_done. A Helper VM that isn't answering can't be asked to turn itself off: what it
+    /// left is cleared at once.
+    pub(super) fn helper_control(&mut self, sid: u32, what: &'static str, delete: Option<(String, String)>, ctx: &egui::Context) {
+        let now = unix_now();
+        let server = self.server(sid).map(|s| s.name()).unwrap_or_default();
+        if what == "unregister" && !self.helper.get(&sid).and_then(|v| v.status()).is_some_and(|st| st.fresh(now)) {
+            self.helper.entry(sid).or_default().delete_after = delete;
+            self.helper_clear_job(sid, ctx);
+            return;
+        }
+        let text = match what {
+            "stop" => format!("Stopping the Helper VM of {}: its checks, alerts and starting VMs in order wait", server),
+            "start" => format!("Starting the Helper VM's work again in {}", server),
+            "reinstall" => format!("Reinstalling the Helper VM of {}, with its settings kept", server),
+            _ => format!("Unregistering the Helper VM of {}", server),
+        };
+        let log = self.add_log(sid, &server, None, &server, &text, "In progress");
+        let v = self.helper.entry(sid).or_default();
+        v.control = Some(Control { what, at: now, log: Some(log) });
+        (v.control_note, v.terminal, v.clear_stuck) = (None, false, false);
+        v.delete_after = delete;
+        let betas = self.check_betas;
+        self.helper_job(sid, Did::Control(what), None, move |c| c.helper_ask(what, now, betas).map(|_| String::new()), ctx);
+    }
+
+    /// Takes away what the Helper VM left in pool `sid` (then, if it was asked, deletes its VM).
+    pub(super) fn helper_clear_job(&mut self, sid: u32, ctx: &egui::Context) {
+        let server = self.server(sid).map(|s| s.name()).unwrap_or_default();
+        let v = self.helper.entry(sid).or_default();
+        (v.clear_stuck, v.control_note) = (false, None);
+        self.helper_job(sid, Did::Cleared, Some(format!("Clearing what the Helper VM left in {}", server)), |c| c.helper_clear().map(|_| String::new()), ctx);
     }
 
     /// Its settings, read once.
@@ -299,7 +403,7 @@ impl App {
         });
     }
 
-    pub(super) fn helper_done(&mut self, sid: u32, log: Option<usize>, what: Did, result: Result<String, ApiError>) {
+    pub(super) fn helper_done(&mut self, sid: u32, log: Option<usize>, what: Did, result: Result<String, ApiError>, ctx: &egui::Context) {
         if let Some(l) = log {
             match &result {
                 Ok(_) => self.end_log(l, "Done", None),
@@ -345,6 +449,33 @@ impl App {
                 if let Some((l, text)) = log {
                     self.end_log(l, "Failed", Some(text));
                 }
+            }
+            (Did::Control(_), Ok(_)) => v.polled = None,
+            (Did::Control(_), Err(e)) => {
+                let c = v.control.take();
+                v.delete_after = None;
+                let why = format!("Couldn't ask the Helper VM: {}", e.message());
+                v.control_note = Some((false, why.clone()));
+                if let Some(l) = c.and_then(|c| c.log) {
+                    self.end_log(l, "Failed", Some(format!("Helper VM: {}", why)));
+                }
+            }
+            (Did::Cleared, Ok(_)) => {
+                // (what the page shows is the pool without a Helper VM now)
+                let delete = v.delete_after.take();
+                *v = HelperView::default();
+                v.vm = Some(Ok(None));
+                v.polled = Some(Instant::now());
+                let gone = if delete.is_some() { " Its VM is being deleted." } else { " Its VM is still there: delete it when you like." };
+                v.control_note = Some((true, format!("Unregistered: everything it left in the pool is cleared.{}", gone)));
+                self.refresh_soon(sid);
+                if let Some((vm, name)) = delete {
+                    self.delete_vm(sid, vm, name, true, ctx);
+                }
+            }
+            (Did::Cleared, Err(e)) => {
+                v.clear_stuck = true;
+                v.control_note = Some((false, format!("Couldn't clear what it left in the pool: {}", e.message())));
             }
             (Did::Noted, Ok(text)) => {
                 v.notes = Notes::parse(&text);
@@ -437,6 +568,9 @@ impl App {
             HelperAct::Test => self.helper_ask(sid, "test", &ctx),
             HelperAct::Advisor => out.push(Intent::Advisor),
             HelperAct::Update => self.helper_ask(sid, "update", &ctx),
+            HelperAct::Start => self.helper_control(sid, "start", None, &ctx),
+            HelperAct::Ask(what) => out.push(Intent::AskHelperControl(sid, what)),
+            HelperAct::Terminal => out.push(Intent::HelperTerminal(sid)),
             HelperAct::CloseNote => out.push(Intent::HelperNoteClose(sid)),
         }
     }
@@ -450,6 +584,13 @@ enum HelperAct {
     Advisor,
     Update,
     CloseNote,
+    /// Start (its work again): asked at once.
+    Start,
+    /// Stop, Reinstall, Unregister, or clearing what it left: asked first ("stop", "reinstall",
+    /// "unregister", "clear").
+    Ask(&'static str),
+    /// Open its VM's Terminal.
+    Terminal,
 }
 
 /// When the Helper VM is older than the one this app comes with: a card that says so, with Update
@@ -686,6 +827,10 @@ fn vm_card(ui: &mut Ui, pal: &Pal, v: &HelperView, now: i64, act: &mut Option<He
         }
         Some(Ok(Some(st))) => st,
         Some(Ok(None)) => {
+            if let Some((ok, text)) = &v.control_note {
+                ui.add(egui::Label::new(egui::RichText::new(text.as_str()).size(13.5).color(if *ok { pal.green } else { pal.red })).wrap());
+                ui.add_space(12.0);
+            }
             soft(ui, pal, "A small Linux VM in this pool that looks after it, also while this app is closed: the pool's alerts on your phone (Telegram, ntfy, Discord, Home Assistant or any webhook), any storage nearly full, missed snapshot schedule runs made up, the NAS mounted again after a server started before it, VMs started in order, a weekly review of the pool, and a daily check of good practice for the Advisor, in Claude's words. Nothing is installed on the servers.");
             ui.add_space(14.0);
             boxed(ui, pal, |ui| {
@@ -751,6 +896,82 @@ fn vm_card(ui: &mut Ui, pal: &Pal, v: &HelperView, now: i64, act: &mut Option<He
         Some(CardDid::Close) => *act = Some(HelperAct::CloseNote),
         None => {}
     }
+    controls_ui(ui, pal, st, v, now, act);
+}
+
+/// Stop (Start), Reinstall and Unregister, each asked about first (app.rs's ConfirmHelper); what
+/// is under way or how it went; and, for a reinstall that didn't work, its Terminal's commands.
+fn controls_ui(ui: &mut Ui, pal: &Pal, st: &VmStatus, v: &HelperView, now: i64, act: &mut Option<HelperAct>) {
+    ui.add_space(14.0);
+    super::overview::section(ui, pal, "Controls");
+    let view_only = crate::conn::view_only();
+    let working = v.control.is_some() || v.busy.is_some();
+    // (one that doesn't answer can still be unregistered: what it left is cleared)
+    let gone = !st.fresh(now);
+    let said = if view_only {
+        "View only is on: turn it off in Settings to use these."
+    } else if !st.controls && gone {
+        "This Helper VM isn't answering, and it's older than these buttons: Unregister still clears what it left in the pool."
+    } else if !st.controls {
+        "This Helper VM is older than these buttons: update it first (above), then they work."
+    } else if st.paused {
+        "Stopped: the VM runs, but its checks, alerts and starting of VMs in order wait until you press Start."
+    } else {
+        "Stop pauses its work and keeps the VM running. Reinstall puts it in again and keeps its settings. Unregister turns it off and clears what it left in the pool."
+    };
+    super::overview::panel(ui, pal, |ui| {
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.add_space(16.0);
+            ui.vertical(|ui| {
+                ui.set_max_width((ui.available_width() - 16.0).max(200.0));
+                ui.add(egui::Label::new(egui::RichText::new(said).size(13.0).color(pal.ink_soft)).wrap());
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let on = !view_only && st.controls && !working;
+                    let off_why = if view_only { "View only is on" } else if !st.controls { "Update the Helper VM first" } else { "Wait for what's asked of it to finish" };
+                    let (glyph, label) = if st.paused { ("start", "Start") } else { ("power", "Stop") };
+                    if dialog_button_response(ui, pal, glyph, label, Look::Plain, on).on_disabled_hover_text(off_why).clicked() {
+                        *act = Some(if st.paused { HelperAct::Start } else { HelperAct::Ask("stop") });
+                    }
+                    if dialog_button_response(ui, pal, "download", "Reinstall", Look::Plain, on).on_disabled_hover_text(off_why).clicked() {
+                        *act = Some(HelperAct::Ask("reinstall"));
+                    }
+                    let un = !view_only && (st.controls || gone) && !working;
+                    let un_why = if view_only { "View only is on" } else if !st.controls { "Update the Helper VM first" } else { "Wait for what's asked of it to finish" };
+                    if dialog_button_response(ui, pal, "trash", "Unregister", Look::Danger, un).on_disabled_hover_text(un_why).clicked() {
+                        *act = Some(HelperAct::Ask("unregister"));
+                    }
+                    if v.control.is_some() || matches!(v.busy, Some(Did::Control(_) | Did::Cleared)) {
+                        ui.add(crate::shown::Spinner::new().size(14.0));
+                    }
+                });
+                if let Some((ok, text)) = &v.control_note {
+                    ui.add_space(6.0);
+                    ui.add(egui::Label::new(egui::RichText::new(text.as_str()).size(12.5).color(if *ok { pal.green } else { pal.red })).wrap());
+                }
+                if v.clear_stuck && !working && !view_only {
+                    ui.add_space(6.0);
+                    if dialog_button(ui, pal, "trash", "Clear what it left", Look::Danger, true) {
+                        *act = Some(HelperAct::Ask("clear"));
+                    }
+                }
+                if v.terminal {
+                    ui.add_space(8.0);
+                    ui.add(egui::Label::new(egui::RichText::new("To put it in by hand, open its Terminal and run these two commands (your answers stay):").size(12.5).color(pal.ink_soft)).wrap());
+                    ui.add_space(4.0);
+                    for c in crate::helper::setup_commands() {
+                        command_row(ui, pal, &c);
+                    }
+                    if dialog_button(ui, pal, "console", "Open its Terminal", Look::Plain, true) {
+                        *act = Some(HelperAct::Terminal);
+                    }
+                }
+            });
+        });
+        ui.add_space(10.0);
+    });
 }
 
 fn settings_ui(ui: &mut Ui, pal: &Pal, v: &mut HelperView, d: &PoolData, can_ask: bool, act: &mut Option<HelperAct>) {

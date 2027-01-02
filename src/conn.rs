@@ -871,6 +871,10 @@ pub trait Connection: Send + Sync {
     /// Saves them; then each VM (`autostart`: VM, on) starts with its server by itself or not:
     /// the ones the helper starts in order don't, those taken off its list do again.
     fn save_helper_settings(&self, json: &str, autostart: &[(String, bool)]) -> Result<(), ApiError>;
+    /// Unregister, once the Helper VM is off (or can't be asked): takes away everything it left in
+    /// the pool (its keys, and the secret with its channels), and turns Start with the server back
+    /// on for the VMs it started in order. The VM itself is left alone.
+    fn helper_clear(&self) -> Result<(), ApiError>;
     fn close(&self);
 }
 
@@ -2915,6 +2919,7 @@ impl Connection for RealConnection {
                 disk_report: s(&other, REPORT_KEY),
             });
         }
+        pd.sort_hosts();
         self.knock_hosts(&mut pd.hosts);
         // Each storage is plugged into the servers that can use it (a PBD per server): local storage
         // into one, shared storage into all of them.
@@ -5523,6 +5528,31 @@ impl Connection for RealConnection {
         Ok(())
     }
 
+    fn helper_clear(&self) -> Result<(), ApiError> {
+        let t = 30_000;
+        let pool = self.all("pool", t)?.keys().next().cloned().unwrap_or_default();
+        let oc = self.call("pool.get_other_config", vec![json!(pool)], t)?;
+        let settings = s(&oc, crate::helper::KEY);
+        // (the secret first, while the settings still name it)
+        if let Some(u) = crate::helper::channels_secret(&settings) {
+            if let Ok(r) = self.call_raw("secret.get_by_uuid", vec![json!(u)], t) {
+                self.call("secret.destroy", vec![r], t)?;
+            }
+        }
+        for uuid in crate::helper::started_in_order(&settings) {
+            // (a VM that's gone from the pool since is nothing to turn on)
+            if let Ok(r) = self.call_raw("VM.get_by_uuid", vec![json!(uuid)], t) {
+                self.edit_vm(&val_str(&r), &VmChange::AutoPowerOn(true))?;
+            }
+        }
+        for key in crate::helper::KEYS {
+            if oc.get(key).is_some() {
+                self.call("pool.remove_from_other_config", vec![json!(pool), json!(key)], t)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The VM's VNC console through an HTTP CONNECT tunnel on the server's HTTPS port, as the
     /// original's console: CONNECT <console location>&session_id=<session> HTTP/1.0.
     fn open_console(&self, vm_ref: &str) -> Result<ConsoleStream, ApiError> {
@@ -5620,6 +5650,9 @@ struct DemoHelper {
     notes: String,
     /// A Check now under way: when it was asked (its answer comes a few seconds later).
     checking: Option<(i64, Instant)>,
+    /// Stopped from the app, and turned off (Unregister: its next heartbeat says so).
+    paused: bool,
+    off: bool,
 }
 
 fn demo_now() -> i64 {
@@ -5643,17 +5676,21 @@ fn demo_older_release(latest: &str) -> String {
 }
 
 /// The demo's Helper VM's heartbeat.
-fn demo_heartbeat(h: &DemoHelper) -> String {
+/// (`vm`: the uuid of the VM it runs in, as the helper's setup found it)
+fn demo_heartbeat(h: &DemoHelper, vm: &str) -> String {
     let now = demo_now();
     let advice = crate::helper::Advice::parse(&h.advice).unwrap_or_default();
     let (bad, warn) = advice.split(&crate::helper::Notes::parse(&h.notes)).0.counts();
     let mut j = json!({
-        "version": h.version, "release": h.release, "machine": "svm-helper", "address": "10.20.0.30", "vm": "", "since": now - 3 * 86400, "last_look": now - 30,
-        "claude": true, "review": { "on": true, "last": now - 2 * 86400 },
+        "version": h.version, "release": h.release, "machine": "svm-helper", "address": "10.20.0.30", "vm": vm, "since": now - 3 * 86400, "last_look": now - 30,
+        "claude": true, "review": { "on": true, "last": now - 2 * 86400 }, "controls": i32::from(!crate::helper::older(&h.release, crate::helper::LATEST)), "paused": h.paused,
         "advice": { "on": true, "last": advice.at, "request": advice.request, "bad": bad, "warn": warn }, "watching": 2, "copy": 1, "requests": 1, "updates": 1,
     });
     if let Some(t) = h.test {
         j["test"] = json!({ "request": t, "at": now, "results": { "telegram": "ok", "ntfy": "ok" } });
+    }
+    if h.off {
+        j["off"] = json!(1);
     }
     j.to_string()
 }
@@ -6332,7 +6369,7 @@ impl DemoConnection {
         };
         let advice = if helped { demo_advice(&d, 0, "") } else { String::new() };
         let release = if std::env::var("SVM_DEMO_HELPER_OLD").is_ok() { demo_older_release(crate::helper::LATEST) } else { crate::helper::LATEST.to_string() };
-        let helper = DemoHelper { vm: helped, version: crate::helper::LATEST.to_string(), release, settings: helper_settings, advice, test: None, notes: String::new(), checking: None };
+        let helper = DemoHelper { vm: helped, version: crate::helper::LATEST.to_string(), release, settings: helper_settings, advice, test: None, notes: String::new(), checking: None, paused: false, off: false };
         DemoConnection { data: Mutex::new(d), helper: Mutex::new(helper), updates: Mutex::new(found), alerts: Mutex::new(alerts), upgrade_ready: Mutex::new(vec![]), late: Mutex::new(vec![]), installed: Mutex::new(vec![]), fail_install: Mutex::new(vec![]), fail_eject: Mutex::new(vec![]), fail_ssh: Mutex::new(vec![]), lose_ssh: Mutex::new(vec![]), ha_on: Mutex::new(std::env::var("SVM_DEMO_HA").is_ok()), ha_log: Mutex::new(vec![]), fail_ha_enable: Mutex::new(false), stuck_extra: Mutex::new(vec![]), no_clean: Mutex::new(vec![]), beta_installed: Mutex::new(vec![]), ssh_log: Mutex::new(vec![]), ssh_refuse: Mutex::new(vec![]), ssh_timeout_now: Mutex::new(0) }
     }
 
@@ -8549,7 +8586,9 @@ impl Connection for DemoConnection {
             h.advice = demo_advice(&d, asked, &h.notes);
             h.checking = None;
         }
-        Ok((if h.vm { demo_heartbeat(&h) } else { String::new() }, h.advice.clone(), h.notes.clone()))
+        // (it runs in the demo's Backup Appliance)
+        let vm = self.data.lock().unwrap().vms.iter().find(|v| v.rref == "vm-backup").map(|v| v.uuid.clone()).unwrap_or_default();
+        Ok((if h.vm { demo_heartbeat(&h, &vm) } else { String::new() }, h.advice.clone(), h.notes.clone()))
     }
     fn helper_note(&self, key: &str, title: &str, change: &crate::helper::NoteChange, now: i64) -> Result<String, ApiError> {
         said("pool.add_to_other_config", &[json!(crate::helper::NOTES_KEY), json!(format!("{:?} {}", change, key))]);
@@ -8570,6 +8609,10 @@ impl Connection for DemoConnection {
             "advice" => h.checking = Some((now, Instant::now())),
             "test" => h.test = Some(now),
             "update" => h.release = crate::helper::LATEST.to_string(),
+            "reinstall" => h.release = crate::helper::LATEST.to_string(),
+            "stop" => h.paused = true,
+            "start" => h.paused = false,
+            "unregister" => h.off = true,
             _ => {}
         }
         Ok(())
@@ -8611,11 +8654,58 @@ impl Connection for DemoConnection {
         }
         Ok(())
     }
+    fn helper_clear(&self) -> Result<(), ApiError> {
+        said("pool.remove_from_other_config", &crate::helper::KEYS.iter().map(|k| json!(k)).collect::<Vec<_>>());
+        demo_work(500);
+        let mut h = self.helper.lock().unwrap();
+        let order = crate::helper::started_in_order(&h.settings);
+        let mut d = self.data.lock().unwrap();
+        for v in d.vms.iter_mut().filter(|v| order.contains(&v.uuid)) {
+            v.auto_power_on = true;
+        }
+        h.vm = false;
+        h.settings.clear();
+        h.advice.clear();
+        h.notes.clear();
+        h.paused = false;
+        h.off = false;
+        Ok(())
+    }
     fn close(&self) {}
 }
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_demos_helper_stops_starts_and_unregisters_and_unregistering_clears_what_it_left() {
+        use crate::helper::{Settings, VmStatus};
+        let c = DemoConnection::new();
+        let status = |c: &DemoConnection| VmStatus::parse(&c.helper_state().unwrap().0).unwrap();
+        let vm = {
+            let d = c.data.lock().unwrap();
+            d.vms[0].uuid.clone()
+        };
+        {
+            let mut h = c.helper.lock().unwrap();
+            h.vm = true;
+            let mut x = Settings::default();
+            (x.order_on, x.order) = (true, vec![(vm.clone(), 0)]);
+            h.settings = x.to_json();
+            c.data.lock().unwrap().vms[0].auto_power_on = false;
+        }
+        assert!(status(&c).controls && !status(&c).paused);
+        c.helper_ask("stop", 10, false).unwrap();
+        assert!(status(&c).paused);
+        c.helper_ask("start", 11, false).unwrap();
+        assert!(!status(&c).paused);
+        c.helper_ask("unregister", 12, false).unwrap();
+        assert!(status(&c).off);
+        c.helper_clear().unwrap();
+        assert!(c.helper_state().unwrap().0.is_empty(), "no heartbeat is left");
+        assert!(c.helper_settings().unwrap().is_empty());
+        assert!(c.data.lock().unwrap().vms[0].auto_power_on, "the VM it started in order starts with its server again");
+    }
 
     #[test]
     fn the_demos_old_helper_is_older_than_the_one_this_app_comes_with_and_update_it_makes_it_current() {

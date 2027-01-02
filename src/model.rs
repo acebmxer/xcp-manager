@@ -1631,11 +1631,23 @@ pub fn address_problem(typed: &str, was: &str) -> Option<&'static str> {
     None
 }
 
+/// Where a server comes in its pool's list: the coordinator, then by name.
+fn host_order(h: &HostInfo) -> (bool, String) {
+    (!h.is_master, h.name.to_lowercase())
+}
+
 impl PoolData {
+    /// Puts its servers in the order they are listed in everywhere (the tree, Home, the pool's
+    /// pages): the coordinator first, directly below its pool, then the others by name. The pool
+    /// gives them in no order of use (by reference), so this is done once where the list is made.
+    pub fn sort_hosts(&mut self) {
+        self.hosts.sort_by_key(host_order);
+    }
+
     /// Its servers, the coordinator first, then by name.
     pub fn hosts_master_first(&self) -> Vec<&HostInfo> {
         let mut hosts: Vec<&HostInfo> = self.hosts.iter().collect();
-        hosts.sort_by_key(|h| (!h.is_master, h.name.to_lowercase()));
+        hosts.sort_by_key(|h| host_order(h));
         hosts
     }
 
@@ -2544,6 +2556,18 @@ mod iso_tests {
         let answer = "<?xml version=\"1.0\" ?>\n<nfs-exports>\n\t<Export>\n\t\t<Target>192.168.1.50</Target>\n\t\t<Path>/srv/xen</Path>\n\t\t<Accesslist>192.168.1.0/24</Accesslist>\n\t</Export>\n\t<Export>\n\t\t<Target>192.168.1.50</Target>\n\t\t<Path>/mnt/isos</Path>\n\t\t<Accesslist>*</Accesslist>\n\t</Export>\n</nfs-exports>";
         assert_eq!(nfs_exports(answer), vec!["/mnt/isos".to_string(), "/srv/xen".to_string()]);
         assert!(nfs_exports("The request is missing the serverpath parameter").is_empty());
+    }
+
+    /// The coordinator is listed first whatever its reference and name sort like, the others by
+    /// name (the pool hands its servers over by reference, in no order of use).
+    #[test]
+    fn the_coordinator_is_listed_first_and_the_others_by_name() {
+        let host = |r: &str, name: &str, master: bool| HostInfo { rref: r.into(), name: name.into(), is_master: master, ..Default::default() };
+        let mut d = PoolData { hosts: vec![host("OpaqueRef:a", "alpha", false), host("OpaqueRef:b", "Beta", false), host("OpaqueRef:z", "zulu", true), host("OpaqueRef:c", "charlie", false)], ..Default::default() };
+        d.sort_hosts();
+        let names: Vec<&str> = d.hosts.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(names, ["zulu", "alpha", "Beta", "charlie"]);
+        assert_eq!(d.hosts_master_first().iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), names);
     }
 
     #[test]

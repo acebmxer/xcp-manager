@@ -8,7 +8,7 @@
 # Remove it again with:  sudo pacman -R xcp-manager
 
 pkgname=xcp-manager
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="Simple desktop console for XCP-ng pools: browse servers and VMs, use their consoles, start, shut down, reboot, suspend"
 arch=('x86_64' 'aarch64')

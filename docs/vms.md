@@ -10,6 +10,17 @@ Terminal are buttons at the end of the row, beside **Actions**.
 
 ## Start, stop and more
 
+Icons left of **Console** do the most used ones, always in the same three places for a VM, and
+grayed out when its state doesn't allow them (the name, and why, show when the mouse is over
+one; each asks first, as in **Actions**):
+
+1. **Shut Down** while it runs, **Start** while it is off (grayed out while it is suspended).
+2. **Reboot** (grayed out unless it runs).
+3. **Suspend** while it runs, **Resume** while it is suspended (grayed out while it is off).
+
+A server has two: **Shut Down** (**Power On** while it is off) and **Restart** (grayed out while
+it is off).
+
 Open **Actions** beside the tabs:
 
 - **Start**, **Shut Down**, **Reboot**, **Suspend**, **Resume**

@@ -525,6 +525,87 @@ class Advisor(unittest.TestCase):
                 h.cmd_update, h.UPDATES_DIR, h.shutil.chown, h.APP_DIR = saved
         self.assertEqual(seen, [[], ["--betas"], [], []])
 
+    def _asked(self, request):
+        """A helper that looks once at a pool where the app has left `request`."""
+        fp = advisor_pool()
+        fp.other_config[h.REQUEST_KEY] = json.dumps(request)
+        record = fp.x.pool.get_record
+        fp.x.pool.get_record = lambda p: dict(record(p), other_config=fp.other_config)
+        helper = h.Helper(jobs=True)
+        helper.conf = h.merged(helper.conf, {"helper_id": "this-one"})  # (its own heartbeat isn't another helper's)
+        helper.spawn = lambda name, fn: True
+        helper.pool = FakeConn(fp.x)
+        return fp, helper
+
+    def test_stop_pauses_the_helper_until_start(self):
+        fp, helper = self._asked({"stop": 10})
+        ran = []
+        saved = h.remount
+        h.remount = lambda look: ran.append("remount") or []
+        try:
+            state = {}
+            helper.look(state, time.time())
+            self.assertTrue(state["paused"])
+            beat = json.loads(fp.other_config[h.STATUS_KEY])
+            self.assertEqual((beat["controls"], beat["paused"]), (1, True))
+            self.assertEqual(ran, [], "no check runs while it is stopped")
+            fp.other_config[h.REQUEST_KEY] = json.dumps({"stop": 10, "start": 20})
+            helper.look(state, time.time())
+            self.assertFalse(state["paused"])
+            self.assertFalse(json.loads(fp.other_config[h.STATUS_KEY])["paused"])
+        finally:
+            h.remount = saved
+
+    def test_unregister_says_it_is_off_and_asks_root_to_turn_the_service_off(self):
+        fp, helper = self._asked({"unregister": 10})
+        request = os.path.join(h.STATE_DIR, h.UPDATE_REQUEST)
+        state = {}
+        helper.look(state, time.time())
+        beat = json.loads(fp.other_config[h.STATUS_KEY])
+        self.assertEqual(beat.get("off"), 1)
+        with open(request) as f:
+            self.assertEqual(f.read(), h.UNREGISTER_ASKED)
+        os.unlink(request)
+        marker = os.path.join(h.STATE_DIR, h.UNREGISTERED)
+        self.assertTrue(os.path.exists(marker))
+        os.unlink(marker)
+
+    def test_a_reinstall_is_left_for_root_and_root_puts_the_same_release_in_again(self):
+        fp, helper = self._asked({"reinstall": 10, "update_betas": True})
+        helper.look({}, time.time())
+        request = os.path.join(h.STATE_DIR, h.UPDATE_REQUEST)
+        with open(request) as f:
+            self.assertEqual(set(f.read().split()), {h.BETAS_ASKED, h.REINSTALL_ASKED})
+        saved = h.cmd_update, h.UPDATES_DIR, h.shutil.chown, h.APP_DIR
+        with tempfile.TemporaryDirectory() as folder:
+            h.UPDATES_DIR, h.shutil.chown, h.APP_DIR = folder, lambda *a, **k: None, folder
+            with open(os.path.join(folder, "VERSION"), "w") as f:
+                f.write(h.VERSION)
+            seen = []
+            h.cmd_update = lambda args: seen.append(args)
+            try:
+                h.asked_update()
+                done = h.load_json(os.path.join(folder, "update.json"), {})
+            finally:
+                h.cmd_update, h.UPDATES_DIR, h.shutil.chown, h.APP_DIR = saved
+        self.assertEqual(sorted(seen[0]), ["--betas", "--reinstall"])
+        self.assertTrue(done["ok"], "the same version is fine for a reinstall")
+
+    def test_root_turns_the_service_off_only_on_the_unregister_word(self):
+        calls = []
+        saved = h.subprocess.run
+        h.subprocess.run = lambda cmd, **k: calls.append(cmd)
+        request = os.path.join(h.STATE_DIR, h.UPDATE_REQUEST)
+        try:
+            with open(request, "w") as f:
+                f.write(h.UNREGISTER_ASKED)
+            h.asked_update()
+            self.assertEqual(calls, [["systemctl", "disable", "--now", "svm-helper.service"]])
+        finally:
+            h.subprocess.run = saved
+            if os.path.exists(request):
+                os.unlink(request)
+
     def test_the_newest_release_is_picked_with_or_without_betas(self):
         r = lambda tag, **k: dict({"tag_name": tag, "draft": False, "prerelease": "beta" in tag}, **k)
         two = [r("v0.1.0-beta.2"), r("v0.1.0-beta.10"), r("v0.1.0-beta.6"), r("v0.0.9"), r("junk"), r("v9.9.9-beta.1", draft=True)]

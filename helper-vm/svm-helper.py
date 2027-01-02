@@ -1633,16 +1633,17 @@ def services(look):
     return done
 
 
-def heartbeat(look, started, force=False):
-    """Every five minutes: this helper's news in the pool, for xcp-manager to show."""
+def heartbeat(look, started, force=False, off=False):
+    """Every five minutes: this helper's news in the pool, for xcp-manager to show. `off`: its
+    last one, as it turns itself off (Unregister)."""
     st = look.state
     adv = load_json(state_path("advice"), {})
     test = load_json(state_path("test"), {})
     done = load_json(os.path.join(UPDATES_DIR, "update.json"), {})
-    fresh = max(adv.get("at", 0), test.get("at", 0), done.get("at", 0)) > st.get("beat_at", 0) or st.get("beat_version") != VERSION
+    fresh = max(adv.get("at", 0), test.get("at", 0), done.get("at", 0)) > st.get("beat_at", 0) or st.get("beat_version") != VERSION or st.get("beat_paused") != bool(st.get("paused"))
     if not force and not fresh and look.now - st.get("beat_at", 0) < 300:
         return
-    st["beat_at"], st["beat_version"] = look.now, VERSION
+    st["beat_at"], st["beat_version"], st["beat_paused"] = look.now, VERSION, bool(st.get("paused"))
     r = load_json(state_path("review"), {})
     conf = look.conf
     news = {
@@ -1660,7 +1661,11 @@ def heartbeat(look, started, force=False):
         "advice": {"on": on(conf, "claude", "advice", "on", default=True), "last": adv.get("at", 0), "request": adv.get("request", 0), "bad": adv.get("bad", 0), "warn": adv.get("warn", 0)},
         "requests": 1,  # it answers the app's requests (REQUEST_KEY)
         "updates": 1 if can_update() else 0,  # it updates itself when asked
+        "controls": 1,  # it answers Stop, Start, Reinstall and Unregister
+        "paused": bool(st.get("paused")),  # Stop: the VM runs, its work is paused
     }
+    if off:
+        news["off"] = 1  # it has turned itself off: the app clears what it left in the pool
     if done:
         news["update"] = done
     if test:
@@ -1970,7 +1975,7 @@ def write_review(pool, conf, secrets, send_it=True):
 # ---------------------------------------------------------------- the Advisor: good practice, checked
 
 ADVICE_KEY = "svm-helper-advice"  # the checklist, for the app's Advisor page (JSON in the pool)
-REQUEST_KEY = "svm-helper-request"  # what the app asks for: {"advice": when, "test": when}
+REQUEST_KEY = "svm-helper-request"  # what the app asks for: {"advice": when, "test": when, "stop", "start", "reinstall", "unregister"}
 NOTES_KEY = "svm-helper-notes"  # what the owner said about the Advisor's checks (dismissed, explained)
 TOPICS = ["backups", "storage", "servers", "vms", "security"]
 
@@ -2486,11 +2491,30 @@ class Helper:
             self.fails = 0
             return ["another helper (%s) looks after this pool: shut one down" % other]
         look = Look(self.pool, self.conf, self.secrets, state, now)
+        done = []
+        # what the app controls comes first: Stop and Start, Unregister, and (also while stopped)
+        # an update or a reinstall
+        asked = requests_of(look.pool_rec)
+        answered = state.setdefault("answered", {})
+        for key in sorted(("stop", "start"), key=lambda k: asked.get(k, 0)):
+            if asked.get(key, 0) > answered.get(key, 0):
+                answered[key] = asked[key]
+                state["paused"] = key == "stop"
+                done.append("stopped its work, as the app asked" if key == "stop" else "started its work again, as the app asked")
+        if asked.get("unregister", 0) > answered.get("unregister", 0):
+            answered["unregister"] = asked["unregister"]
+            return done + self.turn_off(look, state)
+        self.answer_update(look, asked, answered, done)
+        if state.get("paused"):
+            # the VM runs, its work is paused: no checks, alerts, starting in order, review or Advisor
+            state["last_look"] = now
+            heartbeat(look, self.started)
+            look.save()
+            return done
         lost = state.pop("unreachable_since", None)
         if lost is not None:
             look.alert("SVM_POOL_BACK", 3, "Pool", look.pool_uuid, "Reached the pool again, after %s" % span(now - lost))
         self.fails = 0
-        done = []
         queue_review(state)
         steps = [remount, storage, schedules, hosts_watch, services, clocks, forward]
         for step in steps:
@@ -2519,8 +2543,6 @@ class Helper:
             if self.spawn("weekly review", lambda p: write_review(p, conf, sec)):
                 done.append("writing the weekly review")
         # the Advisor: when the app asks (its "Check now"), and once a day
-        asked = requests_of(look.pool_rec)
-        answered = state.setdefault("answered", {})
         ad = (self.conf.get("claude") or {}).get("advice") or {}
         ads = load_json(state_path("advice"), {})
         conf, sec = self.conf, self.secrets
@@ -2537,17 +2559,45 @@ class Helper:
             t, settings, name = asked["test"], dict(look.settings), look.pool_name
             if self.spawn("test alert", lambda p, t=t: send_test(p, settings, name, t)):
                 answered["test"] = t
-        if asked.get("update", 0) > answered.get("update", 0):
-            answered["update"] = asked["update"]
-            # only the request is left here; root installs (svm-helper-update.path). Whether betas
-            # may be taken goes in it as a word, nothing else.
-            with open(os.path.join(STATE_DIR, UPDATE_REQUEST), "w") as f:
-                f.write(BETAS_ASKED if request_record(look.pool_rec).get("update_betas") is True else "")
-            log("an update, as the app asked")
         state["last_look"] = now
         heartbeat(look, self.started)
         look.save()
         return done
+
+    def answer_update(self, look, asked, answered, done):
+        """An update or a reinstall the app asked for: only the request is left here; root does it
+        (svm-helper-update.path). What it may do goes in it as words, nothing else: betas (the app's
+        "Include beta versions" was on), reinstall (the release already installed is put in again)."""
+        record = request_record(look.pool_rec)
+        words = []
+        for key in ("update", "reinstall"):
+            if asked.get(key, 0) > answered.get(key, 0):
+                answered[key] = asked[key]
+                words.append(key)
+        if not words:
+            return
+        if "reinstall" in words:
+            words = [REINSTALL_ASKED]
+        else:
+            words = []
+        if record.get("update_betas") is True:
+            words.insert(0, BETAS_ASKED)
+        with open(os.path.join(STATE_DIR, UPDATE_REQUEST), "w") as f:
+            f.write(" ".join(words))
+        done.append("a reinstall, as the app asked" if REINSTALL_ASKED in words else "an update, as the app asked")
+        log(done[-1])
+
+    def turn_off(self, look, state):
+        """Unregister: one last heartbeat that says it is off (the app then clears what it left in
+        the pool), the request for root to turn the service off, and no more looks."""
+        with open(os.path.join(STATE_DIR, UNREGISTERED), "w") as f:
+            f.write("turned off from the app\n")
+        heartbeat(look, self.started, force=True, off=True)
+        look.save()
+        with open(os.path.join(STATE_DIR, UPDATE_REQUEST), "w") as f:
+            f.write(UNREGISTER_ASKED)
+        log("turning itself off, as the app asked")
+        return ["turning itself off, as the app asked"]
 
     def tick(self):
         if self.want_reload:
@@ -2559,6 +2609,10 @@ class Helper:
             failed = True
             state = load_state(self.secrets)
             state["version"] = VERSION
+            if os.path.exists(os.path.join(STATE_DIR, UNREGISTERED)):
+                # (turned off by the app, until root stops the service: nothing is done or written
+                # to the pool; setup.sh takes the file away)
+                return ["turned off, as the app asked"]
             try:
                 done = self.look(state, now)
                 failed = False
@@ -3467,6 +3521,12 @@ RELEASE_LIST = "https://api.github.com/repos/acebmxer/xcp-manager/releases?per_p
 RELEASE_FILES = "https://github.com/acebmxer/xcp-manager/releases/download/%s/"
 # what the service leaves in the request for root when the app allows beta releases
 BETAS_ASKED = "betas"
+# what the service leaves for root when the app asks to put the installed release in again, and
+# to turn the helper off
+REINSTALL_ASKED = "reinstall"
+UNREGISTER_ASKED = "unregister"
+# the file that keeps it idle after Unregister, until setup.sh is run again
+UNREGISTERED = "unregistered"
 ARCHIVE = "svm-helper.tar.gz"
 SIGNER = "svm-helper-release"
 UPDATE_REQUEST = "update.request"
@@ -3482,22 +3542,28 @@ def can_update():
 def asked_update():
     """The update the app asked for (root, from svm-helper-update.service). The request names no
     release: the newest signed one, a beta too only if the request says "betas" (the app's
-    "Include beta versions" was on). Anything else in it is ignored."""
+    "Include beta versions" was on). "reinstall" puts the newest signed release in even when it is
+    the one installed; "unregister" turns the service off. Anything else in it is ignored."""
     path = os.path.join(STATE_DIR, UPDATE_REQUEST)
     try:
         with open(path) as f:
-            betas = f.read(64).strip() == BETAS_ASKED
+            words = set(f.read(64).split())
         os.unlink(path)
     except FileNotFoundError:
         return
+    if UNREGISTER_ASKED in words:
+        subprocess.run(["systemctl", "disable", "--now", "svm-helper.service"], timeout=120, capture_output=True)
+        return
+    betas = BETAS_ASKED in words
+    reinstall = REINSTALL_ASKED in words
     error = ""
     try:
-        cmd_update(["--betas"] if betas else [])
+        cmd_update((["--betas"] if betas else []) + (["--reinstall"] if reinstall else []))
     except SystemExit as e:
         if e.code:
             error = "see 'journalctl -u svm-helper-update' on the Helper VM"
     now = read_version(APP_DIR)
-    if not error and now == VERSION:
+    if not error and now == VERSION and not reinstall:
         error = "GitHub's newest release has no newer Helper VM yet"
     path = os.path.join(UPDATES_DIR, "update.json")
     with open(path + ".new", "w") as f:
@@ -3580,7 +3646,7 @@ def release_address(betas):
 
 
 def cmd_update(args):
-    """update [--betas]  |  update --from svm-helper.tar.gz   (its .sig beside it)"""
+    """update [--betas] [--reinstall]  |  update --from svm-helper.tar.gz   (its .sig beside it)"""
     if os.geteuid() != 0:
         die("Run it as root: sudo svm-helper update")
     if args == ["--asked"]:
@@ -3588,9 +3654,9 @@ def cmd_update(args):
     signers = os.path.join(APP_DIR, "release-signers")
     if not release_keys(signers):
         die("This install has no release key yet, so no update can be checked: install a release by hand (see the README).")
-    betas = args[:1] == ["--betas"]
-    if betas:
-        args = args[1:]
+    betas = "--betas" in args
+    reinstall = "--reinstall" in args
+    args = [a for a in args if a not in ("--betas", "--reinstall")]
     with tempfile.TemporaryDirectory(prefix="svm-update-") as folder:
         try:
             if len(args) == 2 and args[0] == "--from":
@@ -3603,11 +3669,11 @@ def cmd_update(args):
                     with open(path, "wb") as f:
                         f.write(data)
             else:
-                die("Usage: sudo svm-helper update [--betas] [--from FILE]")
+                die("Usage: sudo svm-helper update [--betas] [--reinstall] [--from FILE]")
             inside, version = checked_release(archive, signature, signers, VERSION, folder)
         except (PoolError, OSError, subprocess.SubprocessError) as e:
             die(short_error(e))
-        if version == VERSION:
+        if version == VERSION and not reinstall:
             ui.ok("Already at %s" % VERSION)
             return
         ui.ok("Signed with the release key: %s → %s" % (VERSION, version))
@@ -3629,7 +3695,7 @@ COMMANDS = {
     "shell": (cmd_shell, "a Python shell on the pool's API"),
     "trust": (cmd_trust, "read and pin the servers' certificates again"),
     "setup": (cmd_setup, "the questions"),
-    "update": (cmd_update, "install the newest signed release (--betas: a beta too)"),
+    "update": (cmd_update, "install the newest signed release (--betas: a beta too; --reinstall: even the one installed)"),
     "version": (lambda a: print(VERSION), "its version"),
     "fetch-claude": (lambda a: fetch_claude_code(a[0]), None),
 }

@@ -296,6 +296,14 @@ pub struct VmStatus {
     pub update: Option<(String, i64, bool, String)>,
     /// The last test alert sent as asked: the request it answered, and what each channel said.
     pub test: Option<(i64, Vec<(String, String)>)>,
+    /// It takes Stop, Start, Reinstall and Unregister from this app (Helper VM 0.4.0 and later).
+    pub controls: bool,
+    /// Stopped from this app: the VM runs, its checks, alerts and starting of VMs in order don't.
+    pub paused: bool,
+    /// Its last heartbeat, after Unregister: it has turned itself off.
+    pub off: bool,
+    /// Its VM's uuid, as it knows it ("" when it doesn't).
+    pub vm: String,
 }
 
 impl VmStatus {
@@ -317,6 +325,10 @@ impl VmStatus {
             watching: i(&j, "watching"),
             requests: i(&j, "requests") >= 1,
             updates: i(&j, "updates") >= 1,
+            controls: i(&j, "controls") >= 1,
+            paused: b(&j, "paused", false),
+            off: i(&j, "off") >= 1,
+            vm: s(&j, "vm"),
             update: j.get("update").filter(|u| u.is_object()).map(|u| (s(u, "ref"), i(u, "at"), b(u, "ok", false), s(u, "error"))),
             test,
         })
@@ -528,16 +540,27 @@ impl Notes {
     }
 }
 
-/// The request to leave in the pool: what was there, with `what` asked at `now`. An update also
-/// says whether it may take a beta release (`betas`: "Include beta versions" in Settings, Updates);
-/// the Helper VM takes only full releases unless it's there and true.
+/// The keys the Helper VM leaves in the pool: what Unregister takes away (its alert settings hold
+/// the name of the secret with the channels' tokens: see `channels_secret`).
+pub const KEYS: [&str; 5] = [KEY, VM_KEY, ADVICE_KEY, REQUEST_KEY, NOTES_KEY];
+
+/// The VMs it starts in order (their uuids), when that is on: they don't start with their server
+/// by themselves, so Unregister turns that on again for them.
+pub fn started_in_order(settings: &str) -> Vec<String> {
+    let x = Settings::parse(settings);
+    if x.order_on { x.order.iter().map(|o| o.0.clone()).collect() } else { vec![] }
+}
+
+/// The request to leave in the pool: what was there, with `what` asked at `now`. An update or a
+/// reinstall also says whether it may take a beta release (`betas`: "Include beta versions" in
+/// Settings, Updates); the Helper VM takes only full releases unless it's there and true.
 pub fn request(before: &str, what: &str, now: i64, betas: bool) -> String {
     let mut m = match serde_json::from_str::<Value>(before) {
         Ok(Value::Object(m)) => m,
         _ => Map::new(),
     };
     m.insert(what.to_string(), json!(now));
-    if what == "update" {
+    if what == "update" || what == "reinstall" {
         m.insert("update_betas".to_string(), json!(betas));
     }
     Value::Object(m).to_string()
@@ -546,6 +569,28 @@ pub fn request(before: &str, what: &str, now: i64, betas: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_controls_are_read_from_the_heartbeat_and_a_reinstall_may_take_betas() {
+        let old = VmStatus::parse(r#"{"release": "0.3.1", "last_look": 5}"#).unwrap();
+        assert!(!old.controls && !old.paused && !old.off && old.vm.is_empty());
+        let new = VmStatus::parse(r#"{"release": "0.4.0", "controls": 1, "paused": true, "off": 1, "vm": "abc"}"#).unwrap();
+        assert!(new.controls && new.paused && new.off && new.vm == "abc");
+        let r: Value = serde_json::from_str(&request("", "reinstall", 7, true)).unwrap();
+        assert_eq!((r["reinstall"].as_i64(), r["update_betas"].as_bool()), (Some(7), Some(true)));
+        let r: Value = serde_json::from_str(&request(&request("", "stop", 5, true), "unregister", 9, true)).unwrap();
+        assert!(r.get("update_betas").is_none() && r["stop"] == 5 && r["unregister"] == 9);
+    }
+
+    #[test]
+    fn the_vms_started_in_order_are_known_only_while_that_is_on() {
+        let mut x = Settings::default();
+        x.order = vec![("a".into(), 0), ("b".into(), 5)];
+        x.order_on = true;
+        assert_eq!(started_in_order(&x.to_json()), vec!["a", "b"]);
+        x.order_on = false;
+        assert!(started_in_order(&x.to_json()).is_empty() && started_in_order("").is_empty());
+    }
 
     #[test]
     fn where_alerts_go_is_kept_in_a_secret() {

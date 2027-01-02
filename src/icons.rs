@@ -106,6 +106,19 @@ fn poly(p: &Painter, o: Pos2, pts: &[(f32, f32)], fill: Color32) {
 }
 
 /// A camera around `c`: its body, the bump on top and the lens.
+/// The Reboot glyph: a ring open at the top right, with an arrow head (the toolbar's and the
+/// buttons beside a VM's Actions).
+fn reboot(p: &Painter, c: Pos2, s: Stroke) {
+    arc(p, c, 5.6, -30.0, 270.0, s);
+    poly(p, c, &[(4.2, -8.2), (7.6, -3.0), (1.8, -2.6)], s.color);
+}
+
+/// The Suspend glyph: two bars.
+fn suspend(p: &Painter, c: Pos2, col: Color32) {
+    p.rect_filled(Rect::from_min_size(c + vec2(-4.5, -5.0), vec2(3.2, 10.0)), CornerRadius::from(1.0), col);
+    p.rect_filled(Rect::from_min_size(c + vec2(1.3, -5.0), vec2(3.2, 10.0)), CornerRadius::from(1.0), col);
+}
+
 fn camera(p: &Painter, c: Pos2, s: Stroke) {
     p.rect_stroke(Rect::from_min_max(c + vec2(-6.5, -3.5), c + vec2(6.5, 5.5)), CornerRadius::from(1.6), s, StrokeKind::Middle);
     line(p, c, &[(-3.0, -3.5), (-1.8, -5.6), (1.8, -5.6), (3.0, -3.5)], s);
@@ -283,14 +296,8 @@ pub fn paint_tool_glyph(p: &Painter, rect: Rect, op: &str, enabled: bool, pal: &
                 poly(p, o, &[(16.5, 12.0), (20.5, 12.0), (18.5, 15.5), (21.0, 15.5), (15.0, 22.0), (16.2, 17.5), (14.0, 17.5)], if enabled { pal.orange } else { pal.ink_faint });
             }
         }
-        "clean_reboot" | "hard_reboot" => {
-            arc(p, c, 5.6, -30.0, 270.0, s);
-            poly(p, c, &[(4.2, -8.2), (7.6, -3.0), (1.8, -2.6)], col);
-        }
-        "suspend" => {
-            p.rect_filled(Rect::from_min_size(c + vec2(-4.5, -5.0), vec2(3.2, 10.0)), CornerRadius::from(1.0), col);
-            p.rect_filled(Rect::from_min_size(c + vec2(1.3, -5.0), vec2(3.2, 10.0)), CornerRadius::from(1.0), col);
-        }
+        "clean_reboot" | "hard_reboot" => reboot(p, c, s),
+        "suspend" => suspend(p, c, col),
         "resume" => {
             p.rect_filled(Rect::from_min_size(c + vec2(-5.5, -5.0), vec2(2.4, 10.0)), CornerRadius::from(1.0), col);
             poly(p, c, &[(-1.5, -5.5), (5.5, 0.0), (-1.5, 5.5)], col);
@@ -488,6 +495,8 @@ pub fn paint_glyph_on(p: &Painter, rect: Rect, name: &str, col: Color32, bg: Col
     let s = Stroke::new(1.5_f32, col);
     match name {
         "camera" => camera(p, c, s),
+        "reboot" => reboot(p, c, s),
+        "suspend" => suspend(p, c, col),
         "activity" => line(p, c, &[(-7.0, 1.0), (-3.5, 1.0), (-1.5, -5.0), (1.5, 6.0), (3.5, -1.0), (7.0, -1.0)], s),
         "template" => {
             // a screen with copies of it behind (as the Template icon)
