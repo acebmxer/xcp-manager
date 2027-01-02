@@ -12,7 +12,7 @@ use crate::icons::paint_glyph;
 use crate::model::*;
 use crate::theme::Pal;
 use crate::update_schedule::{Form, Scheduled};
-use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Rect, CornerRadius, Sense, Ui};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Rect, Sense, Ui};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1715,7 +1715,7 @@ impl PoolUpdateDialog {
             }
             return;
         }
-        egui::Frame::new().fill(pal.surface).corner_radius(CornerRadius::from(8.0)).inner_margin(egui::Margin::from(egui::vec2(10.0, 7.0))).line(egui::Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
+        egui::Frame::new().fill(pal.surface).corner_radius(crate::theme::round(8.0)).inner_margin(egui::Margin::from(egui::vec2(10.0, 7.0))).line(egui::Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
                 paint_glyph(ui.painter(), r, "clock", pal.blue);
@@ -1761,7 +1761,7 @@ impl PoolUpdateDialog {
     /// The beta (test) updates of XCP-ng: a tick, off, that asks for a warning to be accepted.
     fn xcp_beta(&mut self, ui: &mut Ui, pal: &Pal, v: &PoolView, action: &mut PoolUpdateAction) {
         head(ui, pal, "Beta updates");
-        egui::Frame::new().fill(pal.surface).corner_radius(CornerRadius::from(8.0)).inner_margin(egui::Margin::from(egui::vec2(10.0, 8.0))).line(egui::Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
+        egui::Frame::new().fill(pal.surface).corner_radius(crate::theme::round(8.0)).inner_margin(egui::Margin::from(egui::vec2(10.0, 8.0))).line(egui::Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 6.0;
             let view_only = crate::conn::view_only();
@@ -1801,7 +1801,7 @@ impl PoolUpdateDialog {
             return;
         }
         head(ui, pal, "Rolling pool update");
-        egui::Frame::new().fill(pal.surface).corner_radius(CornerRadius::from(8.0)).inner_margin(egui::Margin::from(egui::vec2(10.0, 8.0))).line(egui::Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
+        egui::Frame::new().fill(pal.surface).corner_radius(crate::theme::round(8.0)).inner_margin(egui::Margin::from(egui::vec2(10.0, 8.0))).line(egui::Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 6.0;
             ui.label(egui::RichText::new("Updates every server that has something waiting, one at a time, the pool's master first. Each goes through the steps of its own Update button. It stops at the first one that fails and leaves the rest alone. If high availability is on, it is turned off before the first server is touched and on again, as it was, once every server is back up, enabled and live.").size(12.5).color(pal.ink_soft));
@@ -1880,7 +1880,7 @@ impl PoolUpdateDialog {
             });
         } else {
             head(ui, pal, &format!("{} update{}", wanted.len(), if wanted.len() == 1 { "" } else { "s" }));
-            egui::Frame::new().fill(pal.surface).corner_radius(CornerRadius::from(8.0)).line(egui::Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
+            egui::Frame::new().fill(pal.surface).corner_radius(crate::theme::round(8.0)).line(egui::Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
                 egui::ScrollArea::vertical().id_salt("updates").max_height(if v.schedule.is_some() { 150.0 } else { 200.0 }).auto_shrink([false, true]).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     for (i, u) in wanted.iter().enumerate() {
@@ -1891,7 +1891,7 @@ impl PoolUpdateDialog {
         }
         ui.add_space(4.0);
         head(ui, pal, &format!("Servers ({})", v.hosts.len()));
-        egui::Frame::new().fill(pal.surface).corner_radius(CornerRadius::from(8.0)).inner_margin(egui::Margin::from(egui::vec2(6.0, 4.0))).line(egui::Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
+        egui::Frame::new().fill(pal.surface).corner_radius(crate::theme::round(8.0)).inner_margin(egui::Margin::from(egui::vec2(6.0, 4.0))).line(egui::Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
             egui::ScrollArea::vertical().id_salt("servers").max_height(132.0).auto_shrink([false, true]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for (r, name, up, pending) in &v.hosts {
@@ -1964,7 +1964,7 @@ fn xcp_lists(ui: &mut Ui, pal: &Pal, v: &PoolView, action: &mut PoolUpdateAction
         return;
     };
     head(ui, pal, &format!("Servers ({})", v.hosts.len()));
-    egui::Frame::new().fill(pal.surface).corner_radius(CornerRadius::from(8.0)).inner_margin(egui::Margin::from(egui::vec2(6.0, 4.0))).line(egui::Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
+    egui::Frame::new().fill(pal.surface).corner_radius(crate::theme::round(8.0)).inner_margin(egui::Margin::from(egui::vec2(6.0, 4.0))).line(egui::Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
         egui::ScrollArea::vertical().id_salt("xcp-updates").max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for (r, name, up, _) in &v.hosts {
@@ -1993,7 +1993,7 @@ fn xcp_lists(ui: &mut Ui, pal: &Pal, v: &PoolView, action: &mut PoolUpdateAction
                         ("Puts it in maintenance mode (its VMs move to the other servers), installs its updates, restarts it, then takes it out of maintenance mode and brings its VMs back. If high availability is on, it is turned off first and on again at the end (once every server is up, enabled and live).".into(), true)
                     };
                     let button = Rect::from_min_size(pos2(row.max.x - 88.0, row.center().y - 11.0), vec2(80.0, 22.0));
-                    let resp = ui.add_enabled_ui(ok, |ui| ui.put(button, egui::Button::new(egui::RichText::new("Update").size(12.5)).corner_radius(CornerRadius::from(6.0)))).inner;
+                    let resp = ui.add_enabled_ui(ok, |ui| ui.put(button, egui::Button::new(egui::RichText::new("Update").size(12.5)).corner_radius(crate::theme::round(6.0)))).inner;
                     let resp = resp.on_hover_text(why.clone()).on_disabled_hover_text(why);
                     if ok && resp.clicked() {
                         *action = PoolUpdateAction::UpdateHost(r.clone());
@@ -2034,7 +2034,7 @@ fn package_row(ui: &mut Ui, pal: &Pal, p: &PackageUpdate, last: bool) {
     let (r, resp) = ui.allocate_exact_size(vec2(w, 42.0), if p.url.is_empty() { Sense::hover() } else { Sense::click() });
     let g = ui.painter();
     if resp.hovered() {
-        g.rect_filled(r.shrink(2.0), CornerRadius::from(6.0), pal.hover);
+        g.rect_filled(r.shrink(2.0), crate::theme::round(6.0), pal.hover);
     }
     let x = r.min.x + 22.0;
     if p.beta {
@@ -2100,7 +2100,7 @@ fn update_row(ui: &mut Ui, pal: &Pal, u: &UpdateInfo, last: bool) {
     let (r, resp) = ui.allocate_exact_size(vec2(w, 48.0), if u.url.is_empty() { Sense::hover() } else { Sense::click() });
     let p = ui.painter();
     if resp.hovered() {
-        p.rect_filled(r.shrink(2.0), CornerRadius::from(6.0), pal.hover);
+        p.rect_filled(r.shrink(2.0), crate::theme::round(6.0), pal.hover);
     }
     // (security in red, as the dot that says some are waiting)
     let tag = u.kind_words();
@@ -2112,7 +2112,7 @@ fn update_row(ui: &mut Ui, pal: &Pal, u: &UpdateInfo, last: bool) {
     };
     let tag = tag.as_str();
     let tag_r = Rect::from_min_size(pos2(r.min.x + 10.0, r.min.y + 9.0), vec2(82.0, 18.0));
-    p.rect_filled(tag_r, CornerRadius::from(9.0), col.gamma_multiply(if pal.dark { 0.25 } else { 0.16 }));
+    p.rect_filled(tag_r, crate::theme::round(9.0), col.gamma_multiply(if pal.dark { 0.25 } else { 0.16 }));
     p.text(tag_r.center(), Align2::CENTER_CENTER, tag, FontId::proportional(11.0), col);
     let x = tag_r.max.x + 12.0;
     let room = r.max.x - 10.0 - x;
@@ -2155,7 +2155,7 @@ fn update_row(ui: &mut Ui, pal: &Pal, u: &UpdateInfo, last: bool) {
 /// terminal), and how it ended.
 pub(crate) fn steps(ui: &mut Ui, pal: &Pal, run: &UpdateRun, copied: &mut Option<Instant>, title: &str) {
     head(ui, pal, title);
-    egui::Frame::new().fill(pal.surface).corner_radius(CornerRadius::from(8.0)).inner_margin(egui::Margin::from(10.0)).line(egui::Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
+    egui::Frame::new().fill(pal.surface).corner_radius(crate::theme::round(8.0)).inner_margin(egui::Margin::from(10.0)).line(egui::Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         // (always this tall, scrolling to the latest: the dialog doesn't grow as the steps come)
         egui::ScrollArea::vertical().id_salt("steps").min_scrolled_height(STEPS_HEIGHT).max_height(STEPS_HEIGHT).auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {

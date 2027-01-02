@@ -49,7 +49,7 @@ that server, to move it with its disks. Then **Go on with the update** or
 
 Click **Schedule update…**, pick a day and time, then **Schedule update**. The app
 must be open and connected at that time, on a computer that is awake (there is an
-option to keep it awake). It can be changed or cancelled in the same window.
+option to keep it awake). It can be changed or canceled in the same window.
 
 ## If it stops half way
 

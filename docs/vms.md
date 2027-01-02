@@ -107,7 +107,7 @@ time; **Save the key's passphrase too** keeps it, off by default). The key is ke
 in the keychain only with **Save in the keychain**. With a key and a password, the key is
 tried first, then the password. `ssh` needs a key as a file, so the app writes one in a
 folder only your account can read and removes it as soon as `ssh` has read it, when the
-login fails or is cancelled, when the session ends, and when the app closes. If the app
+login fails or is canceled, when the session ends, and when the app closes. If the app
 was killed, the next start removes what was left.
 
 **A server's terminal.** A server has a **Terminal** too, to its management address,
@@ -145,7 +145,7 @@ What it does:
 - **Ctrl+C** stops a command, as in any terminal. Every other key goes to the VM:
   the app's own shortcuts (Ctrl+B and the like) are off while the mouse is over
   the terminal.
-- The screen is dark in both themes, so the colours programs use read the same
+- The screen is dark in both themes, so the colors programs use read the same
   in the light theme; the login form and the strip above it follow the theme.
 - A right-click opens a small menu with **Copy** (greyed out while nothing is
   selected, and it keeps the selection) and **Paste** (the same as Ctrl+Shift+V;
@@ -196,7 +196,7 @@ made.
 Japanese, Chinese and Korean text is drawn with a font of the computer itself, in the
 terminal too, each character in its place on the grid. On Linux this needs `fontconfig` and
 a CJK font (Noto Sans CJK, for one); without one the text shows as squares. Bold text is a
-brighter colour, not thicker letters.
+brighter color, not thicker letters.
 
 ## Tried on a real pool
 

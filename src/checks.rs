@@ -5,7 +5,7 @@ use crate::app::FrameLine;
 use crate::icons::paint_glyph;
 use crate::model::*;
 use crate::theme::Pal;
-use eframe::egui::{self, pos2, vec2, FontFamily, FontId, Rect, CornerRadius, Sense, Ui};
+use eframe::egui::{self, pos2, vec2, FontFamily, FontId, Rect, Sense, Ui};
 
 /// One thing looked at: how it stands, in a few words, and more.
 #[derive(Clone, Debug, PartialEq)]
@@ -23,7 +23,7 @@ pub fn titles_w(ui: &Ui, titles: &[&str]) -> f32 {
 }
 
 pub fn list_frame(ui: &mut Ui, pal: &Pal, add: impl FnOnce(&mut Ui)) {
-    egui::Frame::new().fill(pal.surface).corner_radius(CornerRadius::from(8.0)).inner_margin(egui::Margin::from(egui::vec2(10.0, 4.0))).line(egui::Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
+    egui::Frame::new().fill(pal.surface).corner_radius(crate::theme::round(8.0)).inner_margin(egui::Margin::from(egui::vec2(10.0, 4.0))).line(egui::Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 0.0;
         add(ui);

@@ -10,7 +10,7 @@ use crate::conn::{ApiError, Progress, Said, Trace, CHECK_SECS, NOT_ANSWERING, NO
 use crate::icons::paint_glyph;
 use crate::model::*;
 use crate::theme::Pal;
-use eframe::egui::{self, pos2, vec2, Align2, Color32, FontFamily, FontId, Rect, CornerRadius, Sense, Stroke, Ui};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, FontFamily, FontId, Rect, Sense, Stroke, Ui};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -574,7 +574,7 @@ impl NewVmDialog {
         let w = ui.available_width();
         let (r, _) = ui.allocate_exact_size(vec2(w, 70.0), Sense::hover());
         let p = ui.painter();
-        p.rect(r, CornerRadius::from(8.0), pal.rail, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
+        p.rect(r, crate::theme::round(8.0), pal.rail, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
         let (x, right) = (r.min.x + 40.0, r.max.x - 14.0);
         crate::shown::Spinner::new().size(16.0).color(pal.accent).paint_at(ui, Rect::from_center_size(pos2(r.min.x + 21.0, r.min.y + 21.0), vec2(16.0, 16.0)));
         let pct = fraction.map(|f| p.text(pos2(right, r.min.y + 21.0), Align2::RIGHT_CENTER, format!("{}%", (f * 100.0).floor()), FontId::new(14.0, FontFamily::Name("bold".into())), pal.ink));
@@ -588,10 +588,10 @@ impl NewVmDialog {
             p.text(pos2(d.max.x + 10.0, r.min.y + 40.0), Align2::LEFT_CENTER, format!("no answer for {} s, gives up in {} s", q.as_secs(), gone), FontId::proportional(12.5), pal.orange);
         }
         let bar = Rect::from_min_max(pos2(x, r.min.y + 55.0), pos2(right, r.min.y + 60.0));
-        p.rect_filled(bar, CornerRadius::from(2.5), pal.border);
+        p.rect_filled(bar, crate::theme::round(2.5), pal.border);
         match fraction {
             Some(f) => {
-                p.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * f.clamp(0.0, 1.0), bar.height())), CornerRadius::from(2.5), pal.accent);
+                p.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * f.clamp(0.0, 1.0), bar.height())), crate::theme::round(2.5), pal.accent);
             }
             None => {
                 // a piece sliding along it: under way, how far not known
@@ -600,7 +600,7 @@ impl NewVmDialog {
                 let a = bar.min.x - len + t * (bar.width() + len);
                 let seg = Rect::from_min_max(pos2(a.max(bar.min.x), bar.min.y), pos2((a + len).min(bar.max.x), bar.max.y));
                 if seg.width() > 0.0 {
-                    p.rect_filled(seg, CornerRadius::from(2.5), pal.accent);
+                    p.rect_filled(seg, crate::theme::round(2.5), pal.accent);
                 }
             }
         }
@@ -1200,7 +1200,7 @@ impl NewVmDialog {
             _ => self.net.and_then(|i| self.nets.get(i)).map(|n| n.1.clone()).unwrap_or_else(|| "no network".into()),
         };
         parts.push(net);
-        egui::Frame::new().fill(pal.rail).corner_radius(CornerRadius::from(8.0)).inner_margin(egui::Margin::from(egui::vec2(12.0, 10.0))).line(Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
+        egui::Frame::new().fill(pal.rail).corner_radius(crate::theme::round(8.0)).inner_margin(egui::Margin::from(egui::vec2(12.0, 10.0))).line(Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 3.0;
             ui.label(egui::RichText::new(spec.name.as_str()).font(FontId::new(14.0, FontFamily::Name("bold".into()))).color(pal.ink));
@@ -1448,7 +1448,7 @@ impl NewVmDialog {
         };
         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
         if resp.hovered() {
-            ui.painter().rect_filled(r, CornerRadius::from(5.0), pal.hover);
+            ui.painter().rect_filled(r, crate::theme::round(5.0), pal.hover);
         }
         let c = pos2(r.min.x + 10.0, r.center().y);
         let chev = if self.ci_open { vec![c + vec2(-3.5, -1.5), c + vec2(0.0, 2.0), c + vec2(3.5, -1.5)] } else { vec![c + vec2(-1.5, -3.5), c + vec2(2.0, 0.0), c + vec2(-1.5, 3.5)] };
@@ -1536,7 +1536,7 @@ impl NewVmDialog {
             field_label(ui, "File:", LABEL_WIDTH);
             let w = ui.available_width() - 108.0;
             let (r, resp) = ui.allocate_exact_size(vec2(w, FIELD_HEIGHT), Sense::click());
-            ui.painter().rect(r, CornerRadius::from(5.0), pal.input, Stroke::new(1.0_f32, pal.border_strong), egui::StrokeKind::Middle);
+            ui.painter().rect(r, crate::theme::round(5.0), pal.input, Stroke::new(1.0_f32, pal.border_strong), egui::StrokeKind::Middle);
             let shown = self.file.as_ref().map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
             let (text, ink) = match &shown {
                 Some(n) => (n.clone(), pal.ink),
@@ -1559,7 +1559,7 @@ impl NewVmDialog {
                 ui.horizontal(|ui| {
                     ui.add_space(LABEL_WIDTH + ui.spacing().item_spacing.x);
                     let w = ui.available_width();
-                    egui::Frame::new().fill(pal.rail).corner_radius(CornerRadius::from(8.0)).inner_margin(egui::Margin::from(egui::vec2(12.0, 9.0))).line(Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
+                    egui::Frame::new().fill(pal.rail).corner_radius(crate::theme::round(8.0)).inner_margin(egui::Margin::from(egui::vec2(12.0, 9.0))).line(Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
                         ui.set_width(w - 24.0);
                         ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                         ui.spacing_mut().item_spacing.y = 3.0;
@@ -1662,7 +1662,7 @@ impl NewVmDialog {
         ui.horizontal(|ui| {
             ui.add_space(LABEL_WIDTH + ui.spacing().item_spacing.x);
             let w = ui.available_width();
-            let frame = egui::Frame::new().fill(pal.rail).corner_radius(CornerRadius::from(8.0)).inner_margin(egui::Margin::from(egui::vec2(0.0, 11.0))).line(Stroke::new(1.0_f32, pal.border));
+            let frame = egui::Frame::new().fill(pal.rail).corner_radius(crate::theme::round(8.0)).inner_margin(egui::Margin::from(egui::vec2(0.0, 11.0))).line(Stroke::new(1.0_f32, pal.border));
             frame.show(ui, |ui| {
                 ui.set_width(w);
                 // centred by the width the row took last time
@@ -1704,7 +1704,7 @@ impl NewVmDialog {
             }
             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
             if resp.hovered() {
-                ui.painter().rect_filled(r, CornerRadius::from(5.0), pal.hover);
+                ui.painter().rect_filled(r, crate::theme::round(5.0), pal.hover);
             }
             let c = pos2(r.min.x + 10.0, r.center().y);
             let chev = if self.advanced { vec![c + vec2(-3.5, -1.5), c + vec2(0.0, 2.0), c + vec2(3.5, -1.5)] } else { vec![c + vec2(-1.5, -3.5), c + vec2(2.0, 0.0), c + vec2(-1.5, 3.5)] };
@@ -1740,7 +1740,7 @@ impl NewVmDialog {
         let summary = format!("{}  ·  {}  ·  {}", os, boot_name(boot), sockets_text(self.sockets, cpus));
         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
         if resp.hovered() {
-            ui.painter().rect_filled(r, CornerRadius::from(5.0), pal.hover);
+            ui.painter().rect_filled(r, crate::theme::round(5.0), pal.hover);
         }
         let c = pos2(r.min.x + 10.0, r.center().y);
         let chev = if self.advanced { vec![c + vec2(-3.5, -1.5), c + vec2(0.0, 2.0), c + vec2(3.5, -1.5)] } else { vec![c + vec2(-1.5, -3.5), c + vec2(2.0, 0.0), c + vec2(-1.5, 3.5)] };
@@ -1779,13 +1779,13 @@ impl NewVmDialog {
             let modes = [Boot::Bios, Boot::Uefi, Boot::UefiSecure];
             let w = (ui.available_width() - 4.0) / 3.0;
             let (bar, _) = ui.allocate_exact_size(vec2(w * 3.0, 26.0), Sense::hover());
-            ui.painter().rect_filled(bar, CornerRadius::from(6.0), pal.rail);
+            ui.painter().rect_filled(bar, crate::theme::round(6.0), pal.rail);
             for (i, m) in modes.iter().enumerate() {
                 let pr = Rect::from_min_size(pos2(bar.min.x + i as f32 * w, bar.min.y), vec2(w, 26.0)).shrink(2.5);
                 let resp = ui.interact(pr, ui.scope_id().with(("boot", i)), if allowed[i] { Sense::click() } else { Sense::hover() });
                 let on = boot == *m;
                 if on {
-                    ui.painter().rect(pr, CornerRadius::from(4.5), pal.surface, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
+                    ui.painter().rect(pr, crate::theme::round(4.5), pal.surface, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
                 }
                 let col = if !allowed[i] { pal.ink_faint } else if on || resp.hovered() { pal.ink } else { pal.ink_soft };
                 ui.painter().text(pr.center(), Align2::CENTER_CENTER, boot_name(*m), FontId::proportional(12.5), col);
@@ -1830,7 +1830,7 @@ pub(crate) fn combo_style(ui: &mut Ui, pal: &Pal) {
         w.weak_bg_fill = pal.input;
         w.bg_fill = pal.input;
         w.bg_stroke = Stroke::new(1.0_f32, line);
-        w.corner_radius = CornerRadius::from(5.0);
+        w.corner_radius = crate::theme::round(5.0);
         w.expansion = 0.0;
     }
 }
@@ -1878,7 +1878,7 @@ pub(crate) fn transcript(ui: &mut Ui, pal: &Pal, tr: &Trace, copied: &mut Option
     ui.add_space(4.0 - ROW_GAP);
     // as tall as the window leaves room for (its title and the buttons still to come)
     let room = (ui.ctx().content_rect().height() - ui.min_rect().height() - 160.0).clamp(90.0, 300.0);
-    egui::Frame::new().fill(Color32::from_rgb(13, 17, 23)).corner_radius(CornerRadius::from(6.0)).inner_margin(egui::Margin::from(10.0)).show(ui, |ui| {
+    egui::Frame::new().fill(Color32::from_rgb(13, 17, 23)).corner_radius(crate::theme::round(6.0)).inner_margin(egui::Margin::from(10.0)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         let area = match height {
             Some(h) => egui::ScrollArea::vertical().min_scrolled_height(h).max_height(h).auto_shrink([false, false]),
@@ -1922,7 +1922,7 @@ pub(crate) fn alert(ui: &mut Ui, pal: &Pal, stop: bool, title: &str, text: &str,
     job.append(text, 0.0, fmt(FontFamily::Proportional));
     let margin = egui::Margin { left: 34, right: 12, top: 9, bottom: if button.is_some() { 5 } else { 9 } };
     let mut clicked = false;
-    let shown = egui::Frame::new().fill(bg).corner_radius(CornerRadius::from(6.0)).inner_margin(margin).show(ui, |ui| {
+    let shown = egui::Frame::new().fill(bg).corner_radius(crate::theme::round(6.0)).inner_margin(margin).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 0.0;
         ui.add(egui::Label::new(job).wrap());
@@ -1935,7 +1935,7 @@ pub(crate) fn alert(ui: &mut Ui, pal: &Pal, stop: bool, title: &str, text: &str,
                 // its icon under the text's first letter
                 let (r, resp) = ui.allocate_exact_size(vec2(w, 24.0), Sense::click());
                 if resp.hovered() {
-                    ui.painter().rect_filled(r.expand2(vec2(4.0, 0.0)), CornerRadius::from(5.0), ink.gamma_multiply(0.1));
+                    ui.painter().rect_filled(r.expand2(vec2(4.0, 0.0)), crate::theme::round(5.0), ink.gamma_multiply(0.1));
                 }
                 paint_glyph(ui.painter(), Rect::from_center_size(pos2(r.min.x + 7.0, r.center().y), vec2(14.0, 14.0)), glyph, ink);
                 ui.painter().text(pos2(r.min.x + 19.0, r.center().y), Align2::LEFT_CENTER, label, font, ink);
@@ -1969,7 +1969,7 @@ fn size_card(ui: &mut Ui, pal: &Pal, size: egui::Vec2, title: &str, lines: &[Str
     let p = ui.painter();
     let fill = if on { pal.accent.gamma_multiply(if pal.dark { 0.18 } else { 0.08 }) } else if resp.hovered() { pal.hover } else { pal.surface };
     let stroke = if on { Stroke::new(1.6_f32, pal.accent) } else { Stroke::new(1.0_f32, if resp.hovered() { pal.border_strong } else { pal.border }) };
-    p.rect(r, CornerRadius::from(8.0), fill, stroke, egui::StrokeKind::Middle);
+    p.rect(r, crate::theme::round(8.0), fill, stroke, egui::StrokeKind::Middle);
     let title_font = FontId::new(CARD_TITLE, FontFamily::Name("bold".into()));
     let (title_h, line_h) = ui.fonts_mut(|f| (f.row_height(&title_font), f.row_height(&FontId::proportional(CARD_LINE))));
     let x = r.center().x;

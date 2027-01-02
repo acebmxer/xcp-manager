@@ -5,6 +5,15 @@ All notable changes to xcp-manager are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- A choice of design in Settings, Appearance, for the whole window, each in light and dark: **Nebula** (now the default: the buttons in a menu down the left side, round cards, rings for shares of a whole, the app's icon at the top), **Ember** (square and compact, a strip and a row of buttons along the top, figures in the monospace font, a status line), **Evergreen** (rounded cards floating on the page, a round bar of buttons), and **Original**, the look of earlier versions. The three new ones draw the window's title bar themselves (move, maximize by double click, resize from every edge). More designs can be added.
+
+### Fixed
+
+- The window's size wasn't remembered on Wayland desktops (KDE, GNOME), where the desktop can't tell an app where its window is; it is now, and opens at 1430 x 940 (or what the screen holds) when nothing is saved.
+- Settings said "colours" and one message "cancelled"; they now use American spelling, as the rest.
+
 ### Changed
 
 - The graphics library is updated (eframe and egui 0.32 to 0.38, wgpu 30). Buttons, corners,

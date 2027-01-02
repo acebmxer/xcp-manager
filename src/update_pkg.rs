@@ -112,7 +112,7 @@ pub struct Package<'a> {
 fn said(code: Option<i32>, output: &str, kind: Pkg) -> String {
     match code {
         // pkexec: the password window was closed or cancelled / the password wasn't accepted
-        Some(126) => "The password prompt was cancelled, so nothing was installed.".into(),
+        Some(126) => "The password prompt was canceled, so nothing was installed.".into(),
         Some(127) => "The password wasn't accepted, or this account may not install programs, so nothing was installed.".into(),
         _ => {
             let lines: Vec<&str> = output.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
@@ -379,7 +379,7 @@ mod tests {
 
     #[test]
     fn the_prompts_answers_are_said_in_words() {
-        assert!(said(Some(126), "", Pkg::Rpm).contains("cancelled"));
+        assert!(said(Some(126), "", Pkg::Rpm).contains("canceled"));
         assert!(said(Some(127), "", Pkg::Rpm).contains("wasn't accepted"));
         assert!(said(Some(1), "", Pkg::Arch).starts_with("pacman couldn't"));
         assert!(said(None, "x", Pkg::Rpm).contains("dnf"));
@@ -409,7 +409,7 @@ mod tests {
         assert_eq!(&got[24..32], b"SUMSSIG!");
         assert_eq!(got.len(), 24 + 8 + 100_000);
         // the prompt cancelled (pkexec's 126), not allowed (127), and a failure that says what
-        for (code, word) in [(126, "cancelled"), (127, "wasn't accepted"), (1, "E: broke"), (2, "couldn't install")] {
+        for (code, word) in [(126, "canceled"), (127, "wasn't accepted"), (1, "E: broke"), (2, "couldn't install")] {
             let script = d.join("pk2");
             std::fs::write(&script, format!("#!/bin/sh\ncat > /dev/null\necho 'E: broke' >&2\nexit {}\n", code)).unwrap();
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();

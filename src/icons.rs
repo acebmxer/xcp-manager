@@ -2,7 +2,7 @@
 //! the theme palette, so they adapt to light and dark mode.
 
 use crate::model::PowerState;
-use crate::theme::Pal;
+use crate::theme::{Design, Pal};
 use eframe::egui::{pos2, vec2, Color32, Painter, Pos2, Rect, CornerRadius, Shape, Stroke, StrokeKind};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -235,6 +235,11 @@ pub fn paint_tool(p: &Painter, rect: Rect, op: &str, enabled: bool, pal: &Pal) {
 
 /// A toolbar glyph's colour: its action's (a VM's state's, for the power menu's face).
 pub fn tool_color(op: &str, pal: &Pal) -> Color32 {
+    // the designs of one colour: the page buttons' icons are all the menu's colour (a state keeps
+    // its own)
+    if pal.design != Design::Original && matches!(op, "newvm" | "iso" | "updates" | "alerts" | "storage" | "templates" | "snapshots" | "networks" | "convert" | "advisor" | "connect") {
+        return pal.icon;
+    }
     match op {
         "clean_shutdown" | "hard_shutdown" => pal.red,
         "clean_reboot" => pal.green,
@@ -804,5 +809,27 @@ pub fn paint_glyph_on(p: &Painter, rect: Rect, name: &str, col: Color32, bg: Col
             }
         }
         _ => {}
+    }
+}
+
+/// A ring in parts, each a share (0 to 1) of the whole in its colour, from the top round clockwise,
+/// over a track: the designs' way to show a share of a whole where a bar would take too much room.
+pub fn paint_ring_parts(p: &Painter, c: Pos2, radius: f32, width: f32, parts: &[(f64, Color32)], track: Color32) {
+    p.circle_stroke(c, radius, Stroke::new(width, track));
+    let mut from = 0.0_f32;
+    for (share, col) in parts {
+        let share = (*share as f32).clamp(0.0, 1.0 - from);
+        if share <= 0.003 {
+            continue;
+        }
+        let steps = ((share * 72.0).ceil() as usize).max(2);
+        let pts: Vec<Pos2> = (0..=steps)
+            .map(|k| {
+                let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * (from + share * k as f32 / steps as f32);
+                c + vec2(a.cos(), a.sin()) * radius
+            })
+            .collect();
+        p.add(Shape::line(pts, Stroke::new(width, *col)));
+        from += share;
     }
 }

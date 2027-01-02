@@ -706,7 +706,7 @@ impl MoveManyDialog {
                 if ui.add_enabled_ui(!can.is_empty(), |ui| tick(ui, pal, &mut all, label)).inner.changed() {
                     self.picked = if all { can.iter().cloned().collect() } else { Default::default() };
                 }
-                egui::Frame::new().corner_radius(egui::CornerRadius::from(6.0)).inner_margin(egui::Margin::from(egui::vec2(10.0, 4.0))).line(egui::Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
+                egui::Frame::new().corner_radius(crate::theme::round(6.0)).inner_margin(egui::Margin::from(egui::vec2(10.0, 4.0))).line(egui::Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
                     egui::ScrollArea::vertical().id_salt("many-vms").max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         for v in &self.vms {
@@ -844,7 +844,7 @@ pub fn room_bar(ui: &mut Ui, pal: &Pal, width: f32, what: &str, figures: Option<
     let line = r.top() + 8.0;
     p.text(pos2(r.left(), line), Align2::LEFT_CENTER, what, FontId::proportional(12.5), pal.ink);
     let bar = Rect::from_min_max(pos2(r.left(), r.bottom() - 8.0), r.right_bottom());
-    let round = CornerRadius::from(4.0);
+    let round = crate::theme::round(4.0);
     p.rect_filled(bar, round, pal.border);
     let font = FontId::proportional(12.0);
     let Some((total, used, need)) = figures else {

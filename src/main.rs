@@ -60,6 +60,7 @@ struct Args {
     shot: Option<String>,
     show: String,
     theme: Option<theme::ThemeMode>,
+    design: Option<theme::Design>,
     sidebar_open: Option<bool>,
     /// The screenshot window's width: 760 (narrower than the window can be, to check a tight layout) to 2560.
     width: f32,
@@ -129,7 +130,7 @@ fn main() -> eframe::Result {
     // sets the screenshot window's width (1180 by default; wider to check a wide layout), --height
     // 480…1600 its height (740 by default).
     let argv: Vec<String> = std::env::args().collect();
-    let mut args = Args { shot: None, show: "vm".into(), theme: None, sidebar_open: None, width: 1180.0, height: 740.0 };
+    let mut args = Args { shot: None, show: "vm".into(), theme: None, design: None, sidebar_open: None, width: 1180.0, height: 740.0 };
     let mut i = 1;
     while i < argv.len() {
         let next = argv.get(i + 1).cloned();
@@ -144,6 +145,10 @@ fn main() -> eframe::Result {
             }
             ("--theme", Some(v)) => {
                 args.theme = theme::ThemeMode::parse(&v);
+                i += 1;
+            }
+            ("--design", Some(v)) => {
+                args.design = theme::Design::parse(&v);
                 i += 1;
             }
             ("--sidebar", Some(v)) => {
@@ -181,6 +186,8 @@ fn main() -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size(opening)
         .with_min_inner_size(least)
+        // (the designs that draw the title bar themselves start without the system's)
+        .with_decorations(!args.design.unwrap_or_else(app::saved_design).own_title_bar())
         .with_title("xcp-manager")
         // Wayland app id / X11 class: matches packaging/xcp-manager.desktop (Hyprland, GNOME, KDE)
         .with_app_id("xcp-manager")
@@ -220,6 +227,6 @@ fn run(viewport: egui::ViewportBuilder, renderer: eframe::Renderer, args: Args) 
             builder.with_activate_ignoring_other_apps(false);
         }));
     }
-    let start = app::Startup { shot_path: args.shot, shot_show: args.show, theme: args.theme, sidebar_open: args.sidebar_open };
+    let start = app::Startup { shot_path: args.shot, shot_show: args.show, theme: args.theme, design: args.design, sidebar_open: args.sidebar_open };
     eframe::run_native("xcp-manager", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, start)))))
 }

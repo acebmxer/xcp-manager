@@ -26,7 +26,7 @@ use crate::secrets;
 use crate::update;
 use crate::icons::*;
 use crate::model::*;
-use crate::theme::{self, Pal, ThemeMode};
+use crate::theme::{self, Design, Pal, ThemeMode};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontFamily, FontId, Key, Modifiers, Rect, CornerRadius, Sense, Stroke, Ui};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -957,6 +957,7 @@ pub struct Startup {
     pub shot_path: Option<String>,
     pub shot_show: String,
     pub theme: Option<ThemeMode>,
+    pub design: Option<Design>,
     pub sidebar_open: Option<bool>,
 }
 
@@ -1018,6 +1019,7 @@ pub struct App {
     objects_view: bool,
     sidebar_open: bool,
     theme_mode: ThemeMode,
+    design: Design,
     /// The interface's size (egui's zoom factor), kept in the settings.
     zoom: f32,
     /// The window's size as last seen (not maximized), in logical pixels; kept in the settings once
@@ -1041,7 +1043,11 @@ pub struct App {
     /// A newer version found while another dialog was open: offered once it closes.
     pending_update: Option<update::Release>,
     pal: Pal,
-    applied_dark: Option<bool>,
+    applied_dark: Option<(bool, Design)>,
+    /// Whether the window has the system's title bar, as last told to it (none: not yet told).
+    decorated: Option<bool>,
+    /// The app's own icon as a picture (for the menu's corner), made when first needed.
+    logo: Option<egui::TextureHandle>,
     /// The theme choice the window's title bar was told (see `apply_theme`).
     title_theme: Option<ThemeMode>,
     tab: Tab,
@@ -1223,6 +1229,7 @@ impl App {
         // unless --theme / --sidebar say otherwise.
         let saved = if shot { Settings::default() } else { load_settings() };
         let theme_mode = start.theme.unwrap_or(if shot { ThemeMode::Light } else { saved.theme });
+        let design = start.design.unwrap_or(saved.design);
         let (tx, rx) = mpsc::channel();
         let mut app = App {
             servers: vec![],
@@ -1267,6 +1274,7 @@ impl App {
             objects_view: false,
             sidebar_open: start.sidebar_open.unwrap_or(saved.sidebar_open),
             theme_mode,
+            design,
             zoom: saved.zoom,
             window: saved.window,
             place: saved.place,
@@ -1280,6 +1288,8 @@ impl App {
             pending_update: None,
             pal: theme::LIGHT,
             applied_dark: None,
+            decorated: None,
+            logo: None,
             title_theme: None,
             tab: Tab::Home,
             before_console: Tab::Overview,
@@ -1441,13 +1451,14 @@ impl App {
             }));
         }
         let dark = self.wants_dark(ctx);
-        if self.applied_dark == Some(dark) {
+        if self.applied_dark == Some((dark, self.design)) {
             return;
         }
-        self.pal = if dark { theme::DARK } else { theme::LIGHT };
+        self.pal = theme::palette(self.design, dark);
+        theme::set_design(self.design);
         ctx.set_theme(if dark { egui::ThemePreference::Dark } else { egui::ThemePreference::Light });
         ctx.set_visuals(theme::visuals(&self.pal));
-        self.applied_dark = Some(dark);
+        self.applied_dark = Some((dark, self.design));
     }
 
     /// The window's size is kept in the settings (not while it's maximized or full screen, and
@@ -1460,7 +1471,9 @@ impl App {
             let v = i.viewport();
             (v.inner_rect, v.monitor_size, v.maximized.unwrap_or(false) || v.fullscreen.unwrap_or(false))
         });
-        let Some(inner) = inner else { return };
+        // (a Wayland desktop can't tell where the window is, so there is no inner rectangle; the
+        // window's size is then what its content fills)
+        let inner = inner.unwrap_or_else(|| ctx.content_rect());
         // (egui's points are the window's logical pixels divided by the zoom)
         let zoom = ctx.zoom_factor();
         // the least size, or what the screen holds of it: told to the window again when the screen
@@ -1525,7 +1538,7 @@ impl App {
 
     fn save_settings(&self) {
         if self.shot_path.is_none() {
-            save_settings(&Settings { theme: self.theme_mode, sidebar_open: self.sidebar_open, zoom: self.zoom, updates: self.check_updates, betas: self.check_betas, repair: self.auto_repair, clipboard: self.share_clipboard, view_only: crate::conn::view_only(), window: self.window, place: self.place });
+            save_settings(&Settings { theme: self.theme_mode, design: self.design, sidebar_open: self.sidebar_open, zoom: self.zoom, updates: self.check_updates, betas: self.check_betas, repair: self.auto_repair, clipboard: self.share_clipboard, view_only: crate::conn::view_only(), window: self.window, place: self.place });
         }
     }
 
@@ -6062,6 +6075,72 @@ impl App {
 
     /// `open_activities`: Activities opens by itself, for the log's lines from there on (see
     /// `activities_due`).
+    /// The buttons that make things or open a page (Connect to Alerts), in their order: the toolbar
+    /// draws them across the top, the side menu down the left, from this one list.
+    fn tool_items(&self, sel: &Node) -> Vec<ToolItem> {
+        let pal = self.pal;
+        let page = (sel.kind == Kind::Root && self.tab.on_toolbar()).then_some(match self.tab {
+            Tab::AllSchedules => Tab::AllSnapshots,
+            Tab::Conversions => Tab::Convert,
+            // (History, the bell's page's second tab)
+            Tab::Logs => Tab::Alerts,
+            t => t,
+        });
+        let on = |t: Tab| page == Some(t);
+        let has_pool = self.servers.iter().any(|s| s.data.is_some());
+        let item = |op: &'static str, label: &'static str, enabled: bool, active: bool, rank: u8, tip: &str, intent: Intent| ToolItem { op, label, enabled, active, rank, tip: tip.to_string(), intent, badge: Badge::None };
+        let mut items = vec![
+            item("connect", "Connect", true, false, 3, "", Intent::AddServer),
+            item("newvm", "New VM", has_pool, false, 2, "Create a virtual machine that installs from an ISO file", Intent::NewVm(sel.sid, None)),
+            item("convert", "Convert", true, on(Tab::Convert), 2, "Bring VMs over from other hypervisors' disk files (.ova, .vmdk, .vhdx, .qcow2…)", Intent::Convert),
+            item("iso", "ISO Library", has_pool, on(Tab::IsoLibrary), 2, "Your installation discs (.iso files) in every library, and adding a library", Intent::IsoLibrary),
+            item("storage", "VM Storage", has_pool, on(Tab::VmStorage), 2, "Where your VMs' disks are, and adding shared storage for them", Intent::VmStorage),
+            item("templates", "Templates", has_pool, on(Tab::Templates), 2, "Your templates, and making one from a VM", Intent::Templates),
+            item("snapshots", "Snapshots", has_pool, on(Tab::AllSnapshots), 2, "Every VM's snapshots, and the schedules that take them", Intent::Snapshots),
+            item("networks", "Networks", has_pool, on(Tab::Networks), 2, "Your VMs' networks, and adding one", Intent::Networks),
+        ];
+        // a pool's updates: a red dot when one has security updates waiting, a yellow one (the
+        // network tiles' "out") when one has others, or a server to restart for them
+        let worst = self.servers.iter().filter_map(|s| self.pool_update_status(s.id)).map(|st| st.1).filter(|st| matches!(st, Standing::Pending | Standing::Bad)).max();
+        let tip = match worst {
+            Some(Standing::Bad) => "Install your pools' updates: one has security updates waiting",
+            Some(_) => "Install your pools' updates: one has updates waiting",
+            None => "Install your pools' updates",
+        };
+        let mut updates = item("updates", "Updates", has_pool, false, 2, tip, Intent::PoolUpdates(sel.sid));
+        if let Some(st) = worst {
+            updates.badge = Badge::Dot(if st == Standing::Bad { pal.red } else { pal.orange });
+        }
+        items.push(updates);
+        // the Advisor: a dot as the updates' (red: something to fix; yellow: to look at), from
+        // each pool's Helper VM
+        let worst = self.helper.values().filter_map(|v| v.advice.as_ref()).map(|a| a.counts()).fold((0, 0), |w, c| (w.0 + c.0, w.1 + c.1));
+        let tip = match worst {
+            (0, 0) => "Advisor: your pools checked against good practice, by their Helper VM".to_string(),
+            (0, w) => format!("Advisor: {} thing{} to look at", w, if w == 1 { "" } else { "s" }),
+            (b, _) => format!("Advisor: {} thing{} to fix", b, if b == 1 { "" } else { "s" }),
+        };
+        let mut advisor = item("advisor", "Advisor", has_pool, on(Tab::Advisor), 1, &tip, Intent::Advisor);
+        if worst != (0, 0) {
+            advisor.badge = Badge::Dot(if worst.0 > 0 { pal.red } else { pal.orange });
+        }
+        items.push(advisor);
+        // alerts: a bell, with how many need attention (red when one's critical)
+        let need: Vec<Severity> = self.alert_rows().into_iter().map(|r| r.sev).filter(|s| s.needs_attention()).collect();
+        let tip = match need.len() {
+            0 => "Alerts: nothing needs your attention".to_string(),
+            1 => "Alerts: 1 needs your attention".to_string(),
+            n => format!("Alerts: {} need your attention", n),
+        };
+        let mut alerts = item("alerts", "Alerts", true, on(Tab::Alerts), 2, &tip, Intent::Alerts);
+        if !need.is_empty() {
+            let text = if need.len() > 99 { "99+".to_string() } else { need.len().to_string() };
+            alerts.badge = Badge::Count(text, if need.contains(&Severity::Critical) { pal.red } else { pal.orange });
+        }
+        items.push(alerts);
+        items
+    }
+
     fn toolbar(&self, ui: &mut Ui, sel: &Node, open_activities: Option<usize>, out: &mut Vec<Intent>) {
         let pal = self.pal;
         // (A VM's power actions are next to its tabs: see tab_actions; the theme is in Settings.)
@@ -6075,100 +6154,24 @@ impl App {
         };
         let (level, with_name) = [(0, true), (0, false), (1, false), (2, true), (2, false), (3, true)].into_iter().find(|&(l, n)| fits(l, n)).unwrap_or((3, false));
         let compact = |rank: u8| level >= rank;
-        // the All servers page shown, its button pressed
-        // (the Snapshots page's two tabs, one button)
-        let page = (sel.kind == Kind::Root && self.tab.on_toolbar()).then_some(match self.tab {
-            Tab::AllSchedules => Tab::AllSnapshots,
-            Tab::Conversions => Tab::Convert,
-            // (History, the bell's page's second tab)
-            Tab::Logs => Tab::Alerts,
-            t => t,
-        });
-        let on = |t: Tab| page == Some(t);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             if icon_button(ui, "settings", &pal, true, false).on_hover_text("Settings").clicked() {
                 out.push(Intent::Settings);
             }
-            self.activities_button(ui, open_activities, out);
+            self.activities_button(ui, open_activities, None, out);
             // Settings and Activities, then the buttons that make things
             ui.add_space(2.0);
             vsep(ui, &pal);
             ui.add_space(2.0);
-            if tool_button(ui, "connect", "Connect", true, false, compact(3), &pal).clicked() {
-                out.push(Intent::AddServer);
-            }
-            let has_pool = self.servers.iter().any(|s| s.data.is_some());
-            if tool_button(ui, "newvm", "New VM", has_pool, false, compact(2), &pal).on_hover_text("Create a virtual machine that installs from an ISO file").clicked() {
-                out.push(Intent::NewVm(sel.sid, None));
-            }
-            if tool_button(ui, "convert", "Convert", true, on(Tab::Convert), compact(2), &pal).on_hover_text("Bring VMs over from other hypervisors' disk files (.ova, .vmdk, .vhdx, .qcow2…)").clicked() {
-                out.push(Intent::Convert);
-            }
-            if tool_button(ui, "iso", "ISO Library", has_pool, on(Tab::IsoLibrary), compact(2), &pal).on_hover_text("Your installation discs (.iso files) in every library, and adding a library").clicked() {
-                out.push(Intent::IsoLibrary);
-            }
-            if tool_button(ui, "storage", "VM Storage", has_pool, on(Tab::VmStorage), compact(2), &pal).on_hover_text("Where your VMs' disks are, and adding shared storage for them").clicked() {
-                out.push(Intent::VmStorage);
-            }
-            if tool_button(ui, "templates", "Templates", has_pool, on(Tab::Templates), compact(2), &pal).on_hover_text("Your templates, and making one from a VM").clicked() {
-                out.push(Intent::Templates);
-            }
-            if tool_button(ui, "snapshots", "Snapshots", has_pool, on(Tab::AllSnapshots), compact(2), &pal).on_hover_text("Every VM's snapshots, and the schedules that take them").clicked() {
-                out.push(Intent::Snapshots);
-            }
-            if tool_button(ui, "networks", "Networks", has_pool, on(Tab::Networks), compact(2), &pal).on_hover_text("Your VMs' networks, and adding one").clicked() {
-                out.push(Intent::Networks);
-            }
-            // a pool's updates: a red dot when one has security updates waiting, a yellow one (the
-            // network tiles' "out") when one has others, or a server to restart for them
-            let worst = self.servers.iter().filter_map(|s| self.pool_update_status(s.id)).map(|st| st.1).filter(|st| matches!(st, Standing::Pending | Standing::Bad)).max();
-            let resp = tool_button(ui, "updates", "Updates", has_pool, false, compact(2), &pal);
-            if let Some(st) = worst {
-                ui.painter().circle_filled(resp.rect.min + vec2(24.0, 6.0), 4.0, if st == Standing::Bad { pal.red } else { pal.orange });
-            }
-            let tip = match worst {
-                Some(Standing::Bad) => "Install your pools' updates: one has security updates waiting",
-                Some(_) => "Install your pools' updates: one has updates waiting",
-                None => "Install your pools' updates",
-            };
-            if resp.on_hover_text(tip).clicked() {
-                out.push(Intent::PoolUpdates(sel.sid));
-            }
-            // the Advisor: a dot as the updates' (red: something to fix; yellow: to look at), from
-            // each pool's Helper VM
-            let worst = self.helper.values().filter_map(|v| v.advice.as_ref()).map(|a| a.counts()).fold((0, 0), |w, c| (w.0 + c.0, w.1 + c.1));
-            let resp = tool_button(ui, "advisor", "Advisor", has_pool, on(Tab::Advisor), compact(1), &pal);
-            if worst != (0, 0) {
-                ui.painter().circle_filled(resp.rect.min + vec2(24.0, 6.0), 4.0, if worst.0 > 0 { pal.red } else { pal.orange });
-            }
-            let tip = match worst {
-                (0, 0) => "Advisor: your pools checked against good practice, by their Helper VM".to_string(),
-                (0, w) => format!("Advisor: {} thing{} to look at", w, if w == 1 { "" } else { "s" }),
-                (b, _) => format!("Advisor: {} thing{} to fix", b, if b == 1 { "" } else { "s" }),
-            };
-            if resp.on_hover_text(tip).clicked() {
-                out.push(Intent::Advisor);
-            }
-            // alerts: a bell, with how many need attention (red when one's critical)
-            let need: Vec<Severity> = self.alert_rows().into_iter().map(|r| r.sev).filter(|s| s.needs_attention()).collect();
-            let resp = tool_button(ui, "alerts", "Alerts", true, on(Tab::Alerts), compact(2), &pal);
-            if !need.is_empty() {
-                let text = if need.len() > 99 { "99+".to_string() } else { need.len().to_string() };
-                let col = if need.contains(&Severity::Critical) { pal.red } else { pal.orange };
-                let g = ui.painter().layout_no_wrap(text, FontId::new(10.0, FontFamily::Name("bold".into())), Color32::WHITE);
-                let at = if compact(2) { resp.rect.center() + vec2(8.0, -8.0) } else { resp.rect.min + vec2(23.0, 8.0) };
-                let pill = Rect::from_center_size(at, vec2((g.size().x + 8.0).max(15.0), 15.0));
-                ui.painter().rect(pill, CornerRadius::from(7.5), col, Stroke::new(1.5_f32, pal.toolbar), egui::StrokeKind::Middle);
-                ui.painter().galley(pill.center() - g.size() / 2.0, g, Color32::WHITE);
-            }
-            let tip = match need.len() {
-                0 => "Alerts: nothing needs your attention".to_string(),
-                1 => "Alerts: 1 needs your attention".to_string(),
-                n => format!("Alerts: {} need your attention", n),
-            };
-            if resp.on_hover_text(tip).clicked() {
-                out.push(Intent::Alerts);
+            for item in self.tool_items(sel) {
+                let resp = tool_button(ui, item.op, item.label, item.enabled, item.active, compact(item.rank), &pal);
+                let (dot_at, count_at) = (resp.rect.min + vec2(24.0, 6.0), if compact(2) { resp.rect.center() + vec2(8.0, -8.0) } else { resp.rect.min + vec2(23.0, 8.0) });
+                paint_badge(ui, &item.badge, dot_at, count_at, &pal);
+                let resp = if item.tip.is_empty() { resp } else { resp.on_hover_text(item.tip) };
+                if resp.clicked() {
+                    out.push(item.intent);
+                }
             }
             // the app's name in the right corner (when there's room); a click shows About. View
             // only is said there whatever the room.
@@ -6324,7 +6327,7 @@ impl App {
     /// server doesn't answer; then the last few that ended, and a way to the whole log. `open`:
     /// it opens by itself, as a click on it would (something the user started is under way, logged
     /// from that line on), and shuts by itself once that's ended (see `AutoShut`).
-    fn activities_button(&self, ui: &mut Ui, open: Option<usize>, out: &mut Vec<Intent>) {
+    fn activities_button(&self, ui: &mut Ui, open: Option<usize>, menu_w: Option<f32>, out: &mut Vec<Intent>) {
         let pal = self.pal;
         let running: Vec<usize> = (0..self.log.len()).filter(|&i| self.log[i].status == "In progress" && self.log[i].activity).collect();
         let ended: Vec<usize> = (0..self.log.len()).rev().filter(|&i| self.log[i].status != "In progress" && self.log[i].activity).take(5).collect();
@@ -6392,7 +6395,7 @@ impl App {
                 let h = 4.0 + g.size().y + if running { 20.0 } else { 0.0 } + if fraction.is_some() { 10.0 } else { 0.0 } + 6.0;
                 let (r, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
                 if resp.hovered() {
-                    ui.painter().rect_filled(r, CornerRadius::from(5.0), pal.hover);
+                    ui.painter().rect_filled(r, crate::theme::round(5.0), pal.hover);
                 }
                 let top = r.min + vec2(0.0, 4.0);
                 let mark = Rect::from_min_size(top + vec2(4.0, 1.0), vec2(16.0, 16.0));
@@ -6418,8 +6421,8 @@ impl App {
                 }
                 if let Some(f) = fraction {
                     let bar = Rect::from_min_size(pos2(top.x + 26.0, y), vec2(w - 34.0, 4.0));
-                    ui.painter().rect_filled(bar, CornerRadius::from(2.0), pal.border);
-                    ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * f.clamp(0.0, 1.0), 4.0)), CornerRadius::from(2.0), pal.accent);
+                    ui.painter().rect_filled(bar, crate::theme::round(2.0), pal.border);
+                    ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * f.clamp(0.0, 1.0), 4.0)), crate::theme::round(2.0), pal.accent);
                 }
                 if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Show what happened, and what the server said").clicked() {
                     out.push(Intent::ShowLog(i));
@@ -6467,7 +6470,7 @@ impl App {
         // where it's shown, when it is (egui's menu gives back its contents' answer only as it
         // shuts): for the mouse on it
         let mut shown: Option<Rect> = None;
-        let (m_resp, _) = egui::containers::menu::MenuButton::from_button(egui::Button::new("").frame(false).min_size(vec2(32.0, 30.0))).ui(ui, |ui| {
+        let (m_resp, _) = egui::containers::menu::MenuButton::from_button(egui::Button::new("").frame(false).min_size(menu_w.map_or(vec2(32.0, 30.0), |w| vec2(w, MENU_ROW)))).ui(ui, |ui| {
             body(ui, out);
             shown = Some(ui.min_rect());
         });
@@ -6519,7 +6522,7 @@ impl App {
             ctx.request_repaint();
         }
         if m_resp.hovered() || shown.is_some() {
-            ui.painter().set(slot, egui::epaint::RectShape::filled(r, CornerRadius::from(6.0), pal.hover));
+            ui.painter().set(slot, egui::epaint::RectShape::filled(r, crate::theme::round(6.0), pal.hover));
         }
         if self.shot_path.is_some() && matches!(self.shot_show.as_str(), "activities" | "activities-moving" | "exporting" | "importing" | "snapshots-exporting" | "snapshots-deleted") {
             // the check's screenshot shows it open
@@ -6527,13 +6530,20 @@ impl App {
                 egui::Frame::popup(ui.style()).show(ui, |ui| body(ui, &mut vec![]));
             });
         }
-        let icon = Rect::from_center_size(r.center(), vec2(16.0, 16.0));
+        // (in the side menu: a row, its icon and name as the others')
+        let icon = match menu_w {
+            Some(w) => Rect::from_center_size(r.min + vec2(if w < 100.0 { w / 2.0 } else { 28.0 + 11.0 }, r.height() / 2.0), vec2(19.0, 19.0)),
+            None => Rect::from_center_size(r.center(), vec2(16.0, 16.0)),
+        };
+        if menu_w.is_some_and(|w| w >= 100.0) {
+            ui.painter().text(pos2(r.min.x + 60.0, r.center().y), Align2::LEFT_CENTER, "Activities", FontId::proportional(14.0), pal.icon);
+        }
         if running.is_empty() {
-            paint_glyph(ui.painter(), icon, "activity", pal.ink_soft);
+            paint_glyph(ui.painter(), icon, "activity", if menu_w.is_some() { pal.icon } else { pal.ink_soft });
         } else {
             paint_icon(ui.painter(), icon, IconKind::Busy(Tone::Accent), &pal, pal.toolbar);
             // how many, in a small badge
-            let b = pos2(r.max.x - 7.0, r.min.y + 7.0);
+            let b = if menu_w.is_some() { icon.right_top() + vec2(2.0, 0.0) } else { pos2(r.max.x - 7.0, r.min.y + 7.0) };
             ui.painter().circle_filled(b, 6.5, pal.accent);
             ui.painter().text(b, Align2::CENTER_CENTER, running.len().to_string(), FontId::proportional(9.5), Color32::WHITE);
         }
@@ -6546,29 +6556,42 @@ impl App {
     }
 
     /// The unfolded sidebar: search box, the Infrastructure / Objects switch, and the resource tree.
+    /// The search box, `width` wide: what's typed picks the items the tree shows.
+    fn search_box(&mut self, ui: &mut Ui, width: f32) {
+        let pal = self.pal;
+        let shape = pal.shape();
+        let round = if pal.design == Design::Original { CornerRadius::from(6.0) } else { CornerRadius::from(shape.control) };
+        egui::Frame::new()
+            .fill(pal.input)
+            .corner_radius(round)
+            .inner_margin(egui::Margin::from(egui::vec2(6.0, if pal.design == Design::Original { 3.0 } else { 6.0 })))
+            .line(Stroke::new(1.0_f32, pal.border_strong))
+            .show(ui, |ui| {
+                ui.set_width(width);
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(16.0, 18.0), Sense::hover());
+                    paint_search(ui.painter(), r, pal.ink_soft);
+                    let resp = ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search...").frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 2))).desired_width(f32::INFINITY));
+                    if self.focus_search {
+                        resp.request_focus();
+                        self.focus_search = false;
+                    }
+                });
+            });
+    }
+
     fn sidebar(&mut self, ui: &mut Ui, tree: &Node, out: &mut Vec<Intent>) {
         let pal = self.pal;
         ui.spacing_mut().item_spacing.y = 0.0;
         egui::Frame::new().inner_margin(egui::Margin::from(egui::vec2(6.0, 6.0))).show(ui, |ui| {
             ui.horizontal(|ui| {
-                let w = ui.available_width() - 30.0;
-                egui::Frame::new()
-                    .fill(pal.input)
-                    .corner_radius(CornerRadius::from(6.0))
-                    .inner_margin(egui::Margin::from(egui::vec2(6.0, 3.0)))
-                    .line(Stroke::new(1.0_f32, pal.border_strong))
-                    .show(ui, |ui| {
-                        ui.set_width(w - 14.0);
-                        ui.horizontal(|ui| {
-                            let (r, _) = ui.allocate_exact_size(vec2(16.0, 18.0), Sense::hover());
-                            paint_search(ui.painter(), r, pal.ink_soft);
-                            let resp = ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search...").frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 2))).desired_width(f32::INFINITY));
-                            if self.focus_search {
-                                resp.request_focus();
-                                self.focus_search = false;
-                            }
-                        });
-                    });
+                // (in the designs with a strip along the top, the search is there)
+                if !pal.design.top_strip() {
+                    let w = ui.available_width() - 30.0;
+                    self.search_box(ui, w - 14.0);
+                } else {
+                    ui.add_space(ui.available_width() - 30.0);
+                }
                 if chevron_button(ui, &pal, true).on_hover_text("Fold the sidebar").clicked() {
                     out.push(Intent::Sidebar(false));
                 }
@@ -6576,15 +6599,15 @@ impl App {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 // Infrastructure | Objects: a two-part switch, the chosen half raised.
-                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width() - 32.0, 28.0), Sense::hover());
-                ui.painter().rect_filled(r, CornerRadius::from(7.0), pal.rail);
+                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width() - 32.0, if pal.design.nebula() { 32.0 } else if pal.design == Design::Original { 28.0 } else { 30.0 }), Sense::hover());
+                ui.painter().rect_filled(r, if pal.design == Design::Original { CornerRadius::from(7.0) } else { CornerRadius::from(pal.shape().control.saturating_sub(1)) }, if pal.design == Design::Original { pal.rail } else { pal.window });
                 let half = r.width() / 2.0;
                 for (i, (label, objects)) in [("Infrastructure", false), ("Objects", true)].into_iter().enumerate() {
                     let hr = Rect::from_min_size(pos2(r.min.x + i as f32 * half, r.min.y), vec2(half, r.height())).shrink(2.5);
                     let resp = ui.interact(hr, ui.scope_id().with(("view", label)), Sense::click());
                     let on = self.objects_view == objects;
                     if on {
-                        ui.painter().rect(hr, CornerRadius::from(5.0), pal.surface, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
+                        ui.painter().rect(hr, if pal.design == Design::Original { CornerRadius::from(5.0) } else { CornerRadius::from(pal.shape().control.saturating_sub(3)) }, if pal.design == Design::Original { pal.surface } else { pal.border }, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
                     }
                     let col = if on || resp.hovered() { pal.ink } else { pal.ink_soft };
                     ui.painter().text(hr.center(), Align2::CENTER_CENTER, label, FontId::proportional(12.5), col);
@@ -6618,6 +6641,337 @@ impl App {
     }
 
     /// The folded sidebar: a narrow strip of icon buttons.
+    /// The side menu's width now: its icons alone when the window is narrow.
+    fn menu_width(&self, ctx: &egui::Context) -> f32 {
+        if ctx.content_rect().width() < MENU_NARROW_BELOW {
+            MENU_NARROW
+        } else {
+            MENU_WIDTH
+        }
+    }
+
+    /// The side menu (the `Nebula` design): the app's name, Connect, a row for each button of
+    /// `tool_items`, and Activities and Settings at the bottom.
+    fn side_menu(&self, ui: &mut Ui, sel: &Node, open_activities: Option<usize>, out: &mut Vec<Intent>) {
+        let pal = self.pal;
+        let shape = pal.shape();
+        let w = ui.available_width();
+        let narrow = w < 100.0;
+        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+        // the top: a drag area for the window, the app's icon and name (About)
+        let (head, _) = ui.allocate_exact_size(vec2(w, 58.0), Sense::hover());
+        self.drag_area(ui, head, "menu-drag");
+        let icon = Rect::from_min_size(head.min + vec2(if narrow { (w - 30.0) / 2.0 } else { 18.0 }, 14.0), vec2(30.0, 30.0));
+        match &self.logo {
+            Some(t) => {
+                ui.painter().image(t.id(), icon, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            }
+            None => {
+                ui.painter().rect_filled(icon, CornerRadius::from(9.0), pal.accent);
+            }
+        }
+        let about = if narrow {
+            ui.interact(icon, ui.scope_id().with("about"), Sense::click())
+        } else {
+            let name = Rect::from_min_size(head.min + vec2(56.0, 14.0), vec2(w - 64.0, 30.0));
+            ui.painter().text(name.left_center(), Align2::LEFT_CENTER, "xcp-manager", FontId::new(15.5, FontFamily::Name("bold".into())), pal.ink);
+            ui.interact(name.union(icon), ui.scope_id().with("about"), Sense::click())
+        };
+        if about.on_hover_text("About xcp-manager").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            out.push(Intent::About);
+        }
+        let mut items = self.tool_items(sel).into_iter();
+        // Connect: the one filled button
+        if let Some(c) = items.next() {
+            let (r, resp) = ui.allocate_exact_size(vec2(w, 40.0 + 12.0), Sense::click());
+            let b = r.shrink2(vec2(if narrow { 10.0 } else { 14.0 }, 0.0)).with_max_y(r.max.y - 12.0);
+            let fill = if resp.hovered() { pal.accent.gamma_multiply(0.88) } else { pal.accent };
+            ui.painter().rect_filled(b, CornerRadius::from(shape.control), fill);
+            let white = Pal { icon: pal.on_accent, ..pal };
+            let ic = Rect::from_center_size(if narrow { b.center() } else { pos2(b.min.x + 22.0, b.center().y) }, vec2(22.0, 22.0));
+            paint_tool(ui.painter(), ic, "connect", true, &white);
+            if !narrow {
+                ui.painter().text(pos2(b.min.x + 42.0, b.center().y), Align2::LEFT_CENTER, c.label, FontId::new(14.0, FontFamily::Name("bold".into())), pal.on_accent);
+            }
+            if resp.on_hover_text(if narrow { c.label } else { "" }).clicked() {
+                out.push(c.intent);
+            }
+            ui.add_space(4.0);
+        }
+        for item in items {
+            let resp = menu_row(ui, &pal, item.op, item.label, item.enabled, item.active, narrow);
+            let at = resp.rect.min + vec2(if narrow { w / 2.0 + 9.0 } else { 28.0 + 19.0 }, 10.0);
+            paint_badge(ui, &item.badge, at, at + vec2(2.0, 0.0), &pal);
+            let tip = if narrow { format!("{}: {}", item.label, item.tip) } else { item.tip.clone() };
+            let resp = if tip.is_empty() || tip.ends_with(": ") { resp } else { resp.on_hover_text(tip) };
+            if resp.clicked() {
+                out.push(item.intent);
+            }
+        }
+        // the bottom: a line, then Activities and Settings
+        let rest = ui.available_height();
+        if rest > 2.0 * MENU_ROW + 8.0 {
+            ui.add_space(rest - 2.0 * MENU_ROW - 8.0);
+        }
+        let (line, _) = ui.allocate_exact_size(vec2(w, 1.0), Sense::hover());
+        ui.painter().rect_filled(line.shrink2(vec2(14.0, 0.0)), 0.0, pal.border);
+        ui.add_space(3.0);
+        self.activities_button(ui, open_activities, Some(w), out);
+        if menu_row(ui, &pal, "settings", "Settings", true, false, narrow).on_hover_text("Settings").clicked() {
+            out.push(Intent::Settings);
+        }
+        ui.add_space(4.0);
+    }
+
+    /// The top strip of the designs that have one (`Design::top_strip`): the app's name at the
+    /// left, the search in the middle, Activities, Settings and the window's buttons at the right.
+    fn top_strip(&mut self, ui: &mut Ui, open_activities: Option<usize>, out: &mut Vec<Intent>) {
+        let pal = self.pal;
+        let control = pal.design == Design::Ember;
+        let h = if control { 44.0 } else { 58.0 };
+        let (strip, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
+        self.drag_area(ui, strip, "top-drag");
+        let p = ui.painter().clone();
+        let mid_y = strip.center().y;
+        let name_font = FontId::new(if control { 13.0 } else { 16.0 }, FontFamily::Name("bold".into()));
+        let mut x = strip.min.x + if control { 0.0 } else { 16.0 };
+        if control {
+            p.rect_filled(Rect::from_min_size(pos2(x, strip.min.y + 8.0), vec2(4.0, h - 16.0)), 0.0, pal.accent);
+            x += 16.0;
+            p.text(pos2(x, mid_y), Align2::LEFT_CENTER, "XCP-MANAGER", name_font, pal.accent);
+        } else {
+            let icon = Rect::from_min_size(pos2(x, mid_y - 15.0), vec2(30.0, 30.0));
+            if let Some(t) = &self.logo {
+                p.image(t.id(), icon, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            }
+            p.text(pos2(x + 40.0, mid_y), Align2::LEFT_CENTER, "xcp-manager", name_font, pal.ink);
+        }
+        let name_right = x + if control { 120.0 } else { 150.0 };
+        let about = ui.interact(Rect::from_min_max(pos2(strip.min.x, strip.min.y), pos2(name_right, strip.max.y)), ui.scope_id().with("top-about"), Sense::click());
+        if about.on_hover_text("About xcp-manager").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            out.push(Intent::About);
+        }
+        // the right end: the window's buttons, Settings, Activities
+        let buttons = Rect::from_min_max(pos2(strip.max.x - 120.0, strip.min.y), pos2(strip.max.x, strip.min.y + if control { h } else { 40.0 }));
+        self.window_buttons(ui, buttons);
+        let mut right = strip.max.x - 128.0;
+        let settings = Rect::from_min_size(pos2(right - 34.0, mid_y - 15.0), vec2(32.0, 30.0));
+        let resp = ui.interact(settings, ui.scope_id().with("top-settings"), Sense::click());
+        if resp.hovered() {
+            p.rect_filled(settings, crate::theme::round(6.0), pal.hover);
+        }
+        paint_tool_glyph(&p, Rect::from_center_size(settings.center(), vec2(22.0, 22.0)), "settings", true, &pal);
+        if resp.on_hover_text("Settings").clicked() {
+            out.push(Intent::Settings);
+        }
+        right -= 36.0;
+        let act = Rect::from_min_size(pos2(right - 34.0, mid_y - 15.0), vec2(32.0, 30.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(act), |ui| self.activities_button(ui, open_activities, None, out));
+        right -= 40.0;
+        // the search, in the middle of what's left (500 wide where there is room)
+        let room = (right - name_right - 40.0).max(120.0);
+        let w = room.min(if control { 500.0 } else { 440.0 });
+        let sx = strip.center().x.clamp(name_right + 20.0 + w / 2.0, (right - 20.0 - w / 2.0).max(name_right + 20.0 + w / 2.0)) - w / 2.0;
+        let bh = if control { 30.0 } else { 36.0 };
+        let sr = Rect::from_min_size(pos2(sx, mid_y - bh / 2.0), vec2(w, bh));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(sr), |ui| {
+            self.search_box(ui, w - 14.0);
+        });
+    }
+
+    /// The row of page buttons under the strip: in Ember eleven equal cells (icon over
+    /// name, Connect filled), in Evergreen a round bar (icon and name side by side, Connect a filled pill).
+    fn button_row(&self, ui: &mut Ui, sel: &Node, out: &mut Vec<Intent>) {
+        let pal = self.pal;
+        let control = pal.design == Design::Ember;
+        let items = self.tool_items(sel);
+        let n = items.len() as f32;
+        let full = ui.available_width();
+        let h = if control { 62.0 } else { 52.0 };
+        let (row, _) = ui.allocate_exact_size(vec2(full, h), Sense::hover());
+        let p = ui.painter().clone();
+        if control {
+            p.rect_filled(row, 0.0, pal.toolbar);
+            p.line_segment([row.left_bottom() - vec2(0.0, 0.5), row.right_bottom() - vec2(0.0, 0.5)], Stroke::new(1.0_f32, pal.border));
+            let cw = full / n;
+            for (i, item) in items.into_iter().enumerate() {
+                let cell = Rect::from_min_size(pos2(row.min.x + i as f32 * cw, row.min.y), vec2(cw, h));
+                let connect = item.op == "connect";
+                let resp = ui.interact(cell, ui.scope_id().with(("cell", item.op)), if item.enabled { Sense::click() } else { Sense::hover() });
+                let fill = if connect { Some(if resp.hovered() { pal.accent.gamma_multiply(0.9) } else { pal.accent }) } else if item.active { Some(pal.sel) } else if item.enabled && resp.hovered() { Some(pal.hover) } else { None };
+                if let Some(f) = fill {
+                    p.rect_filled(cell, 0.0, f);
+                }
+                if i > 0 {
+                    p.line_segment([cell.left_top(), cell.left_bottom()], Stroke::new(1.0_f32, pal.border));
+                }
+                let ink = if connect { pal.on_accent } else if !item.enabled { pal.ink_faint } else if item.active { pal.sel_ink } else { pal.icon };
+                let tool_pal = Pal { icon: ink, ..pal };
+                let ic = Rect::from_center_size(pos2(cell.center().x, cell.min.y + 22.0), vec2(22.0, 22.0));
+                paint_tool_glyph(&p, ic, item.op, item.enabled, &tool_pal);
+                p.text(pos2(cell.center().x, cell.min.y + 46.0), Align2::CENTER_CENTER, item.label, FontId::proportional(12.0), ink);
+                paint_badge(ui, &item.badge, ic.right_top() + vec2(-1.0, 1.0), ic.right_top() + vec2(0.0, 2.0), &pal);
+                let resp = if item.tip.is_empty() { resp } else { resp.on_hover_text(item.tip) };
+                if resp.clicked() {
+                    out.push(item.intent);
+                }
+            }
+        } else {
+            p.rect(row, crate::theme::round(26.0), pal.card, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
+            // every label when they fit; else the icons alone
+            let need = |labels: bool| -> f32 { items.iter().map(|i| if labels { 22.0 + 10.0 + p.layout_no_wrap(i.label.to_string(), FontId::proportional(13.5), Color32::WHITE).size().x + 26.0 } else { 44.0 }).sum::<f32>() + 16.0 };
+            let labels = need(true) <= full;
+            let extra = ((full - need(labels)) / n).clamp(0.0, 6.0);
+            let mut x = row.min.x + 8.0;
+            for item in items {
+                let tw = if labels { p.layout_no_wrap(item.label.to_string(), FontId::proportional(13.5), Color32::WHITE).size().x } else { 0.0 };
+                let w = if labels { 22.0 + 10.0 + tw + 26.0 } else { 44.0 } + extra;
+                let cell = Rect::from_min_size(pos2(x, row.min.y + 6.0), vec2(w, h - 12.0));
+                x += w;
+                let connect = item.op == "connect";
+                let resp = ui.interact(cell, ui.scope_id().with(("pill", item.op)), if item.enabled { Sense::click() } else { Sense::hover() });
+                let fill = if connect { Some(if resp.hovered() { pal.accent.gamma_multiply(0.9) } else { pal.accent }) } else if item.active { Some(pal.sel) } else if item.enabled && resp.hovered() { Some(pal.hover) } else { None };
+                if let Some(f) = fill {
+                    p.rect_filled(cell, CornerRadius::from(pal.shape().control), f);
+                }
+                let ink = if connect { pal.on_accent } else if !item.enabled { pal.ink_faint } else if item.active { pal.sel_ink } else { pal.icon };
+                let tool_pal = Pal { icon: ink, ..pal };
+                let ic_c = if labels { pos2(cell.min.x + 13.0 + 11.0, cell.center().y) } else { cell.center() };
+                let ic = Rect::from_center_size(ic_c, vec2(22.0, 22.0));
+                paint_tool_glyph(&p, ic, item.op, item.enabled, &tool_pal);
+                if labels {
+                    p.text(pos2(cell.min.x + 13.0 + 22.0 + 8.0, cell.center().y), Align2::LEFT_CENTER, item.label, FontId::proportional(13.5), ink);
+                }
+                paint_badge(ui, &item.badge, ic.right_top() + vec2(-1.0, 2.0), ic.right_top() + vec2(0.0, 3.0), &pal);
+                let tip = if labels || item.tip.is_empty() { item.tip.clone() } else { format!("{}: {}", item.label, item.tip) };
+                let resp = if tip.is_empty() { resp } else { resp.on_hover_text(tip) };
+                if resp.clicked() {
+                    out.push(item.intent);
+                }
+            }
+        }
+    }
+
+    /// Ember's status line along the bottom: how many pools, servers and VMs.
+    fn status_line(&self, ui: &mut Ui) {
+        let pal = self.pal;
+        let connected: Vec<&ServerEntry> = self.servers.iter().filter(|s| s.data.is_some()).collect();
+        let hosts: usize = connected.iter().map(|s| s.data.as_ref().map_or(0, |d| d.hosts.len())).sum();
+        let vms: usize = connected.iter().map(|s| s.data.as_ref().map_or(0, |d| d.vms.len())).sum();
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+        let p = ui.painter();
+        p.line_segment([r.left_top() + vec2(0.0, 0.5), r.right_top() + vec2(0.0, 0.5)], Stroke::new(1.0_f32, pal.border));
+        let text = format!("{} POOL{} CONNECTED  ·  {} SERVER{}  ·  {} VM{}", connected.len(), if connected.len() == 1 { "" } else { "S" }, hosts, if hosts == 1 { "" } else { "S" }, vms, if vms == 1 { "" } else { "S" });
+        p.circle_filled(pos2(r.min.x + 14.0, r.center().y), 3.0, if connected.is_empty() { pal.ink_faint } else { pal.green });
+        p.text(pos2(r.min.x + 26.0, r.center().y), Align2::LEFT_CENTER, text, FontId::new(11.0, FontFamily::Monospace), pal.ink_soft);
+        if crate::conn::view_only() {
+            p.text(pos2(r.max.x - 14.0, r.center().y), Align2::RIGHT_CENTER, "VIEW ONLY", FontId::new(11.0, FontFamily::Monospace), pal.ink_soft);
+        }
+    }
+
+    /// A strip of the window that moves it when dragged, and maximizes or restores it on a double
+    /// click (the app draws the window's title bar in the designs that have their own).
+    fn drag_area(&self, ui: &Ui, r: Rect, name: &str) {
+        let resp = ui.interact(r, ui.scope_id().with(name), Sense::click_and_drag());
+        let ctx = ui.ctx();
+        if resp.double_clicked() {
+            let max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
+        } else if resp.drag_started_by(egui::PointerButton::Primary) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+    }
+
+    /// The top strip of a page: a drag area, and at its right the window's buttons (minimize,
+    /// maximize or restore, close) where the app draws its own title bar.
+    fn title_strip(&self, ui: &mut Ui) {
+        let (strip, _) = ui.allocate_exact_size(vec2(ui.available_width(), STRIP), Sense::hover());
+        self.drag_area(ui, strip, "strip-drag");
+        self.window_buttons(ui, strip);
+    }
+
+    /// The window's buttons (minimize, maximize or restore, close) at the right end of `strip`.
+    fn window_buttons(&self, ui: &mut Ui, strip: Rect) {
+        let pal = self.pal;
+        let ctx = ui.ctx().clone();
+        let max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        let bw = 40.0;
+        let x = strip.max.x - bw * 3.0;
+        for (i, what) in ["min", "max", "close"].into_iter().enumerate() {
+            let r = Rect::from_min_size(pos2(x + i as f32 * bw, strip.min.y), vec2(bw, strip.height()));
+            let resp = ui.interact(r, ui.scope_id().with(("wb", what)), Sense::click());
+            if resp.hovered() {
+                let hot = if what == "close" { pal.red } else { pal.hover };
+                ui.painter().rect_filled(r.shrink2(vec2(3.0, 4.0).min(vec2(3.0, strip.height() / 6.0))), CornerRadius::from(pal.shape().control.min(8)), hot);
+            }
+            let ink = if what == "close" && resp.hovered() { Color32::WHITE } else { pal.icon };
+            let s = Stroke::new(1.4_f32, ink);
+            let c = r.center();
+            let p = ui.painter();
+            match what {
+                "min" => {
+                    p.line_segment([c + vec2(-5.0, 2.0), c + vec2(5.0, 2.0)], s);
+                }
+                "max" if max => {
+                    p.rect_stroke(Rect::from_min_size(c + vec2(-3.0, -5.0), vec2(8.0, 8.0)), crate::theme::round(1.0), s, egui::StrokeKind::Middle);
+                    p.rect_stroke(Rect::from_min_size(c + vec2(-5.0, -3.0), vec2(8.0, 8.0)), crate::theme::round(1.0), Stroke::new(1.4_f32, ink), egui::StrokeKind::Middle);
+                }
+                "max" => {
+                    p.rect_stroke(Rect::from_center_size(c, vec2(10.0, 10.0)), crate::theme::round(1.5), s, egui::StrokeKind::Middle);
+                }
+                _ => {
+                    p.line_segment([c + vec2(-5.0, -5.0), c + vec2(5.0, 5.0)], s);
+                    p.line_segment([c + vec2(-5.0, 5.0), c + vec2(5.0, -5.0)], s);
+                }
+            }
+            let tip = match (what, max) {
+                ("min", _) => "Minimize",
+                ("max", true) => "Restore",
+                ("max", false) => "Maximize",
+                _ => "Close",
+            };
+            if resp.on_hover_text(tip).clicked() {
+                ctx.send_viewport_cmd(match what {
+                    "min" => egui::ViewportCommand::Minimized(true),
+                    "max" => egui::ViewportCommand::Maximized(!max),
+                    _ => egui::ViewportCommand::Close,
+                });
+            }
+        }
+    }
+
+    /// The window's edges and corners, where a drag resizes it (a window without the system's
+    /// title bar has none of its own). Not while it is maximized or full screen.
+    fn resize_edges(&self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().maximized.unwrap_or(false) || i.viewport().fullscreen.unwrap_or(false)) {
+            return;
+        }
+        use egui::viewport::ResizeDirection as D;
+        let r = ctx.content_rect();
+        let (e, c) = (5.0, 12.0);
+        let handles = [
+            (D::North, Rect::from_min_max(pos2(r.min.x + c, r.min.y), pos2(r.max.x - c, r.min.y + e)), egui::CursorIcon::ResizeNorth),
+            (D::South, Rect::from_min_max(pos2(r.min.x + c, r.max.y - e), pos2(r.max.x - c, r.max.y)), egui::CursorIcon::ResizeSouth),
+            (D::West, Rect::from_min_max(pos2(r.min.x, r.min.y + c), pos2(r.min.x + e, r.max.y - c)), egui::CursorIcon::ResizeWest),
+            (D::East, Rect::from_min_max(pos2(r.max.x - e, r.min.y + c), pos2(r.max.x, r.max.y - c)), egui::CursorIcon::ResizeEast),
+            (D::NorthWest, Rect::from_min_size(r.min, vec2(c, c)), egui::CursorIcon::ResizeNorthWest),
+            (D::NorthEast, Rect::from_min_size(pos2(r.max.x - c, r.min.y), vec2(c, c)), egui::CursorIcon::ResizeNorthEast),
+            (D::SouthWest, Rect::from_min_size(pos2(r.min.x, r.max.y - c), vec2(c, c)), egui::CursorIcon::ResizeSouthWest),
+            (D::SouthEast, Rect::from_min_size(pos2(r.max.x - c, r.max.y - c), vec2(c, c)), egui::CursorIcon::ResizeSouthEast),
+        ];
+        egui::Area::new(egui::Id::unique("resize-edges")).order(egui::Order::Foreground).fixed_pos(r.min).show(ctx, |ui| {
+            for (dir, rect, cursor) in handles {
+                let resp = ui.interact(rect, ui.scope_id().with(("resize", format!("{:?}", dir))), Sense::drag());
+                if resp.hovered() || resp.dragged() {
+                    ctx.set_cursor_icon(cursor);
+                }
+                if resp.drag_started() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+                }
+            }
+        });
+    }
+
     fn rail(&self, ui: &mut Ui, out: &mut Vec<Intent>) {
         let pal = self.pal;
         ui.vertical_centered(|ui| {
@@ -6655,7 +7009,8 @@ impl App {
 
     fn tree_ui(&self, ui: &mut Ui, node: &Node, depth: usize, out: &mut Vec<Intent>) {
         let pal = self.pal;
-        let row_h = 22.0;
+        let side = pal.design != Design::Original;
+        let row_h = if side { pal.shape().tree_row } else { 22.0 };
         // a VM can be dragged onto a server of its pool, to move it there
         let draggable = node.kind == Kind::Vm && node.sid.is_some() && node.rref.is_some();
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width().max(200.0), row_h), if draggable { Sense::click_and_drag() } else { Sense::click() });
@@ -6670,16 +7025,17 @@ impl App {
         if !node.note.is_empty() {
             tw += 8.0 + p.layout_no_wrap(node.note.clone(), font.clone(), pal.ink_soft).size().x;
         }
-        let row = Rect::from_min_size(pos2(x0 + 14.0, rect.min.y + 1.0), vec2((tw + 32.0).min(rect.max.x - x0 - 16.0), row_h - 2.0));
+        // (Nebula's tree: the whole width, with its corners of a row)
+        let row = if side { rect.shrink2(vec2(4.0, 1.0)) } else { Rect::from_min_size(pos2(x0 + 14.0, rect.min.y + 1.0), vec2((tw + 32.0).min(rect.max.x - x0 - 16.0), row_h - 2.0)) };
         let bg = if selected {
-            pal.accent
+            if side { pal.sel } else { pal.accent }
         } else if resp.hovered() {
             pal.hover
         } else {
             pal.sidebar
         };
         if selected || resp.hovered() {
-            p.rect_filled(row, CornerRadius::from(5.0), bg);
+            p.rect_filled(row, if side { egui::CornerRadius::from(pal.shape().row) } else { crate::theme::round(5.0) }, bg);
         }
         if has_kids {
             let c = pos2(x0 + 5.0, rect.center().y);
@@ -6692,13 +7048,14 @@ impl App {
             p.add(egui::Shape::line(pts, s));
         }
         let icon_bg = if selected || resp.hovered() { bg } else { pal.sidebar };
-        paint_icon(p, Rect::from_min_size(pos2(x0 + 18.0, rect.min.y + 3.0), vec2(16.0, 16.0)), node.icon, &pal, icon_bg);
-        let text_col = if selected { pal.on_accent } else { pal.ink };
+        paint_icon(p, Rect::from_center_size(pos2(x0 + 26.0, rect.center().y), vec2(16.0, 16.0)), node.icon, &pal, icon_bg);
+        let on_sel = if side { pal.sel_ink } else { pal.on_accent };
+        let text_col = if selected { on_sel } else { pal.ink };
         p.text(pos2(x0 + 40.0, rect.center().y), Align2::LEFT_CENTER, &node.text, font.clone(), text_col);
         // The note is cut short with "…" when the sidebar is too narrow for it.
         let note_room = rect.max.x - (x0 + 40.0 + note_x) - 6.0;
         if !node.note.is_empty() && note_room > 24.0 {
-            let note_col = if selected { pal.on_accent.gamma_multiply(0.8) } else { pal.ink_soft };
+            let note_col = if selected { on_sel.gamma_multiply(0.8) } else { pal.ink_soft };
             let mut job = egui::text::LayoutJob::simple_singleline(node.note.clone(), font, note_col);
             job.wrap = egui::text::TextWrapping { max_width: note_room, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
             let g = p.layout_job(job);
@@ -6713,14 +7070,14 @@ impl App {
                 let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("drag-vm")));
                 let g = painter.layout_no_wrap(format!("Move '{}' to a server…", node.text), FontId::proportional(12.5), pal.on_accent);
                 let r = Rect::from_min_size(at + vec2(14.0, 10.0), g.size() + vec2(16.0, 8.0));
-                painter.rect_filled(r, CornerRadius::from(6.0), pal.accent);
+                painter.rect_filled(r, crate::theme::round(6.0), pal.accent);
                 painter.galley(r.min + vec2(8.0, 4.0), g, pal.on_accent);
             }
         }
         if node.kind == Kind::Host {
             // a VM of its pool held over it: outlined; dropped: the Move dialog, to it
             if resp.dnd_hover_payload::<DragVm>().map_or(false, |p| Some(p.sid) == node.sid) {
-                p.rect_stroke(row, CornerRadius::from(5.0), Stroke::new(1.5_f32, pal.accent), egui::StrokeKind::Middle);
+                p.rect_stroke(row, crate::theme::round(5.0), Stroke::new(1.5_f32, pal.accent), egui::StrokeKind::Middle);
             }
             if let Some(p) = resp.dnd_release_payload::<DragVm>() {
                 if Some(p.sid) == node.sid {
@@ -7381,7 +7738,7 @@ impl App {
         let tool = page.map(|p| p.1);
         // a pool with something wrong: a dot on its Details, which says what
         let dot = (sel.kind == Kind::Pool && sel.sid.and_then(|id| self.server(id)).map_or(false, |s| !self.pool_issues(s).is_empty())).then_some(Tab::Details);
-        let (title_font, sub_font, tab_font) = (FontId::new(16.0, FontFamily::Name("bold".into())), FontId::proportional(13.0), FontId::proportional(13.5));
+        let (title_font, sub_font, tab_font) = (FontId::new(pal.shape().title, FontFamily::Name("bold".into())), FontId::proportional(13.0), FontId::proportional(13.5));
         let width = |t: &str, f: &FontId| ui.painter().layout_no_wrap(t.to_string(), f.clone(), pal.ink).size().x;
         // a VM's name, with a pencil to rename it (or the box it's being renamed in)
         let rename = self.renamable(sel);
@@ -7443,7 +7800,7 @@ impl App {
     fn paint_header(&mut self, ui: &mut Ui, r: Rect, sel: &Node, tool: Option<&str>, title: &str, sub: &str, mid: f32, rename: Option<(u32, String, bool)>, out: &mut Vec<Intent>) {
         let pal = self.pal;
         let p = ui.painter().clone();
-        let font = FontId::new(16.0, FontFamily::Name("bold".into()));
+        let font = FontId::new(pal.shape().title, FontFamily::Name("bold".into()));
         // (a toolbar page's: its button's icon, in its colour)
         match tool {
             Some("activity") => paint_glyph(&p, Rect::from_center_size(pos2(r.min.x + 20.0, mid), vec2(16.0, 16.0)), "activity", pal.ink_soft),
@@ -7489,7 +7846,7 @@ impl App {
                     let resp = ui.interact(hit, ui.scope_id().with("rename"), if free { Sense::click() } else { Sense::hover() });
                     let hot = free && resp.hovered();
                     if hot {
-                        p.rect_filled(pen, CornerRadius::from(5.0), pal.hover);
+                        p.rect_filled(pen, crate::theme::round(5.0), pal.hover);
                     }
                     paint_glyph(&p, Rect::from_center_size(pen.center(), vec2(14.0, 14.0)), "edit", if hot { pal.ink } else if free { pal.ink_soft } else { pal.ink_faint });
                     let resp = resp.on_hover_text(if free { "Rename" } else { "It can't be renamed while something's being done to it" });
@@ -7604,7 +7961,7 @@ impl App {
             }
             if on {
                 let line = Rect::from_center_size(pos2(r.center().x, row.max.y - 1.0), vec2(tw + 4.0, 2.5));
-                ui.painter().rect_filled(line, CornerRadius::from(1.25), pal.accent);
+                ui.painter().rect_filled(line, crate::theme::round(1.25), pal.accent);
             }
             if resp.clicked() {
                 out.push(Intent::Tab(*t));
@@ -7621,6 +7978,12 @@ impl App {
             return;
         }
         let pal = self.pal;
+        // (the designs whose Home is laid out in another way)
+        match pal.design {
+            Design::Ember => return self.home_ember(ui, out),
+            Design::Evergreen => return self.home_evergreen(ui, out),
+            _ => {}
+        }
         let connected: Vec<&ServerEntry> = self.servers.iter().filter(|s| s.data.is_some()).collect();
         let hosts: Vec<(&ServerEntry, &HostInfo)> = connected.iter().flat_map(|s| s.data.iter().flat_map(move |d| d.hosts.iter().map(move |h| (*s, h)))).collect();
         let vms: Vec<&VmInfo> = connected.iter().flat_map(|s| s.data.iter().flat_map(|d| d.vms.iter())).collect();
@@ -7644,26 +8007,48 @@ impl App {
         egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let full = ui.available_width();
-            let (pad, gap) = (16.0, 12.0);
+            let side = pal.design.nebula();
+            let (pad, gap) = if side { (0.0, pal.shape().gap) } else { (16.0, 12.0) };
             let w = full - 2.0 * pad;
-            ui.add_space(16.0);
+            ui.add_space(if side { 20.0 } else { 16.0 });
 
             // the summary cards, as many per row as fit
             let cols = (((w + gap) / (190.0 + gap)).floor() as usize).clamp(1, 4);
-            let (card_w, card_h) = ((w - gap * (cols - 1) as f32) / cols as f32, 104.0);
+            let (card_w, card_h) = ((w - gap * (cols - 1) as f32) / cols as f32, if side { 112.0 } else { 104.0 });
             let rows = (cards.len() + cols - 1) / cols;
             let (area, _) = ui.allocate_exact_size(vec2(full, rows as f32 * (card_h + gap) - gap), Sense::hover());
             let p = ui.painter().clone();
             for (i, (title, value, note, bar)) in cards.iter().enumerate() {
                 let r = Rect::from_min_size(area.min + vec2(pad + (i % cols) as f32 * (card_w + gap), (i / cols) as f32 * (card_h + gap)), vec2(card_w, card_h));
-                p.rect(r, CornerRadius::from(10.0), pal.surface, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
+                p.rect(r, crate::theme::round(10.0), pal.surface, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
                 p.text(r.min + vec2(16.0, 16.0), Align2::LEFT_TOP, *title, FontId::proportional(12.5), pal.ink_soft);
                 p.text(r.min + vec2(16.0, 36.0), Align2::LEFT_TOP, value, FontId::new(24.0, FontFamily::Name("bold".into())), pal.ink);
-                let note_y = if bar.is_some() { r.max.y - 34.0 } else { r.max.y - 26.0 };
-                let mut job = egui::text::LayoutJob::simple_singleline(note.clone(), FontId::proportional(12.0), pal.ink_soft);
-                job.wrap = egui::text::TextWrapping { max_width: r.width() - 32.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
-                p.galley(pos2(r.min.x + 16.0, note_y), p.layout_job(job), pal.ink_soft);
-                if let Some(f) = bar {
+                // (Nebula wraps it to a second line, nothing cut off; the ring
+                // leaves the value's line its room)
+                let mut job = egui::text::LayoutJob::simple(note.clone(), FontId::proportional(12.0), pal.ink_soft, if side { r.width() - 32.0 } else { f32::INFINITY });
+                if !side {
+                    job = egui::text::LayoutJob::simple_singleline(note.clone(), FontId::proportional(12.0), pal.ink_soft);
+                    job.wrap = egui::text::TextWrapping { max_width: r.width() - 32.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+                }
+                let g = p.layout_job(job);
+                let note_y = if side { r.max.y - 14.0 - g.size().y } else if bar.is_some() { r.max.y - 34.0 } else { r.max.y - 26.0 };
+                p.galley(pos2(r.min.x + 16.0, note_y), g, pal.ink_soft);
+                if side {
+                    // at the right: a ring for a share of a whole (the running VMs, the memory and
+                    // the storage in use), an icon for the servers
+                    let at = pos2(r.max.x - 16.0 - 18.0, r.center().y);
+                    let (share, col) = match i {
+                        1 => (frac(count(PowerState::Running) as i64, vms.len() as i64), pal.green),
+                        2 => (frac(mem_used, mem_total), pal.accent),
+                        _ => (frac(st_used, st_total), pal.accent2),
+                    };
+                    if i == 0 {
+                        p.rect_filled(Rect::from_center_size(at, vec2(38.0, 38.0)), crate::theme::round(10.0), pal.art_fill);
+                        paint_icon(&p, Rect::from_center_size(at, vec2(20.0, 20.0)), IconKind::Host, &pal, pal.art_fill);
+                    } else {
+                        paint_ring(&p, at, 18.0, 6.0, share, col, &pal);
+                    }
+                } else if let Some(f) = bar {
                     usage_bar(&p, Rect::from_min_size(pos2(r.min.x + 16.0, r.max.y - 16.0), vec2(r.width() - 32.0, 5.0)), *f, &pal);
                 }
             }
@@ -7673,12 +8058,16 @@ impl App {
             home_title(ui, "Servers", pad, &pal);
             let row_h = 44.0;
             let listed = hosts.len() + not_connected;
+            if side {
+                self.home_server_cards(ui, &hosts, out);
+            }
+            let listed = if side { 0 } else { listed };
             let (list, _) = ui.allocate_exact_size(vec2(full, listed as f32 * row_h), Sense::hover());
             let list = Rect::from_min_max(list.min + vec2(pad, 0.0), list.max - vec2(pad, 0.0));
-            ui.painter().rect(list, CornerRadius::from(10.0), pal.surface, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
+            ui.painter().rect(list, crate::theme::round(10.0), pal.surface, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
             let mut y = list.min.y;
             let mut divider = false;
-            for (s, h) in &hosts {
+            for (s, h) in hosts.iter().filter(|_| !side) {
                 let r = Rect::from_min_size(pos2(list.min.x, y), vec2(list.width(), row_h));
                 let resp = ui.interact(r, ui.scope_id().with(("home-host", s.id, h.rref.as_str())), Sense::click());
                 let p = ui.painter();
@@ -7687,7 +8076,7 @@ impl App {
                 }
                 divider = true;
                 if resp.hovered() {
-                    p.rect_filled(r.shrink(2.0), CornerRadius::from(8.0), pal.hover);
+                    p.rect_filled(r.shrink(2.0), crate::theme::round(8.0), pal.hover);
                 }
                 let icon = self.host_icon(h);
                 paint_icon(p, Rect::from_center_size(pos2(r.min.x + 24.0, r.center().y), vec2(16.0, 16.0)), icon, &pal, if resp.hovered() { pal.hover } else { pal.surface });
@@ -7715,7 +8104,7 @@ impl App {
                 }
                 y += row_h;
             }
-            for s in self.servers.iter().filter(|s| s.data.is_none()) {
+            for s in self.servers.iter().filter(|s| s.data.is_none() && !side) {
                 let r = Rect::from_min_size(pos2(list.min.x, y), vec2(list.width(), row_h));
                 let p = ui.painter();
                 if divider {
@@ -7736,13 +8125,17 @@ impl App {
             let (list, _) = ui.allocate_exact_size(vec2(full, recent.len().max(1) as f32 * 36.0), Sense::hover());
             let list = Rect::from_min_max(list.min + vec2(pad, 0.0), list.max - vec2(pad, 0.0));
             let p = ui.painter();
-            p.rect(list, CornerRadius::from(10.0), pal.surface, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
+            p.rect(list, crate::theme::round(10.0), pal.surface, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
             if recent.is_empty() {
                 p.text(pos2(list.min.x + 16.0, list.center().y), Align2::LEFT_CENTER, "Nothing yet", FontId::proportional(13.0), pal.ink_soft);
             }
+            if side && recent.len() > 1 {
+                // a line joining the dots
+                p.line_segment([pos2(list.min.x + 20.0, list.min.y + 18.0), pos2(list.min.x + 20.0, list.min.y + (recent.len() as f32 - 0.5) * 36.0)], Stroke::new(1.5_f32, pal.border_strong));
+            }
             for (i, e) in recent.iter().enumerate() {
                 let r = Rect::from_min_size(pos2(list.min.x, list.min.y + i as f32 * 36.0), vec2(list.width(), 36.0));
-                if i > 0 {
+                if i > 0 && !side {
                     p.line_segment([pos2(r.min.x + 14.0, r.min.y), pos2(r.max.x - 14.0, r.min.y)], Stroke::new(1.0_f32, pal.border));
                 }
                 p.circle_filled(pos2(r.min.x + 20.0, r.center().y), 3.5, status_color(&e.status, &pal));
@@ -7768,6 +8161,444 @@ impl App {
             });
             ui.add_space(20.0);
         });
+    }
+
+    /// What Home shows in the designs that lay it out themselves: the totals (servers, VMs, memory
+    /// and storage in use), each as its figure, its detail and its share of a whole.
+    fn home_totals(&self) -> [(&'static str, String, String, f32); 4] {
+        let connected: Vec<&ServerEntry> = self.servers.iter().filter(|s| s.data.is_some()).collect();
+        let hosts: Vec<&HostInfo> = connected.iter().flat_map(|s| s.data.iter().flat_map(|d| d.hosts.iter())).collect();
+        let vms: Vec<&VmInfo> = connected.iter().flat_map(|s| s.data.iter().flat_map(|d| d.vms.iter())).collect();
+        let running = vms.iter().filter(|v| v.power == PowerState::Running).count();
+        let (mem_used, mem_total) = hosts.iter().fold((0i64, 0i64), |(u, t), h| (u + (h.mem_total - h.mem_free).max(0), t + h.mem_total));
+        let srs: Vec<&SrInfo> = connected.iter().flat_map(|s| s.data.iter().flat_map(|d| d.srs.iter())).filter(|x| x.size > 0 && x.kind != "iso" && x.kind != "udev").collect();
+        let (st_used, st_total) = srs.iter().fold((0i64, 0i64), |(u, t), x| (u + x.used, t + x.size));
+        let frac = |u: i64, t: i64| if t > 0 { (u as f32 / t as f32).clamp(0.0, 1.0) } else { 0.0 };
+        let up = hosts.iter().filter(|h| h.is_up()).count();
+        let pools = connected.len();
+        let mut servers_note = format!("in {} {}", pools, if pools == 1 { "pool" } else { "pools" });
+        let not_connected = self.servers.len() - connected.len();
+        if not_connected > 0 {
+            servers_note.push_str(&format!(", {} not connected", not_connected));
+        }
+        [
+            ("Servers", hosts.len().to_string(), servers_note, frac(up as i64, hosts.len() as i64)),
+            ("Virtual machines", format!("{} running", running), format!("{} in all, {} off", vms.len(), vms.iter().filter(|v| v.power == PowerState::Halted).count()), frac(running as i64, vms.len() as i64)),
+            ("Memory in use", format!("{}%", (frac(mem_used, mem_total) * 100.0).round()), format!("{} of {}", fmt_bytes(mem_used), fmt_bytes(mem_total)), frac(mem_used, mem_total)),
+            ("Storage in use", format!("{}%", (frac(st_used, st_total) * 100.0).round()), format!("{} of {}", fmt_bytes(st_used), fmt_bytes(st_total)), frac(st_used, st_total)),
+        ]
+    }
+
+    /// Ember's Home: one table of the servers, each with its VMs under it, and at the right
+    /// a panel with the totals and the recent activity.
+    fn home_ember(&self, ui: &mut Ui, out: &mut Vec<Intent>) {
+        if self.servers.is_empty() {
+            self.welcome(ui, out);
+            return;
+        }
+        let pal = self.pal;
+        let mono = |size: f32| FontId::new(size, FontFamily::Monospace);
+        let totals = self.home_totals();
+        egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            ui.add_space(14.0);
+            let full = ui.available_width();
+            let panel_w = 330.0_f32.min(full * 0.4);
+            let table_w = full - panel_w - 14.0;
+            // (the rows: each server, its VMs under it; a server that isn't connected, one row)
+            struct Row<'a> {
+                name: String,
+                state: (String, Color32),
+                pool: String,
+                mem: Option<f32>,
+                server: bool,
+                key: Option<String>,
+                _vm: Option<&'a VmInfo>,
+            }
+            let mut rows: Vec<Row> = vec![];
+            for s in &self.servers {
+                let Some(d) = &s.data else {
+                    let what = if s.state == ConnState::Connecting { "Connecting" } else { "Not connected" };
+                    rows.push(Row { name: s.conn.hostname().to_string(), state: (what.into(), pal.ink_soft), pool: String::new(), mem: None, server: true, key: None, _vm: None });
+                    continue;
+                };
+                for h in &d.hosts {
+                    let (what, col) = if h.is_up() && h.enabled { ("Online", pal.green) } else if h.is_up() { ("Not taking VMs", pal.orange) } else { ("Offline", pal.red) };
+                    let share = if h.mem_total > 0 { ((h.mem_total - h.mem_free).max(0) as f32 / h.mem_total as f32).clamp(0.0, 1.0) } else { 0.0 };
+                    rows.push(Row { name: h.name.clone(), state: (what.into(), col), pool: s.name().to_string(), mem: Some(share), server: true, key: Some(format!("host:{}:{}", s.id, h.rref)), _vm: None });
+                    for v in d.vms.iter().filter(|v| v.host.as_deref() == Some(h.rref.as_str())) {
+                        let (what, col) = match v.power {
+                            PowerState::Running => ("Running", pal.green),
+                            PowerState::Suspended => ("Suspended", pal.blue),
+                            _ => ("Off", pal.red),
+                        };
+                        let share = if h.mem_total > 0 && v.power == PowerState::Running { (v.mem_dyn_max as f32 / h.mem_total as f32).clamp(0.0, 1.0) } else { 0.0 };
+                        rows.push(Row { name: v.name.clone(), state: (what.into(), col), pool: String::new(), mem: Some(share), server: false, key: Some(format!("vm:{}:{}", s.id, v.rref)), _vm: Some(v) });
+                    }
+                }
+                // the VMs that are on no server (off), under a row of their own
+                let loose: Vec<&VmInfo> = d.vms.iter().filter(|v| v.host.is_none()).collect();
+                if !loose.is_empty() {
+                    rows.push(Row { name: "Not on a server".into(), state: ("".into(), pal.ink_soft), pool: s.name().to_string(), mem: None, server: true, key: None, _vm: None });
+                    for v in loose {
+                        let (what, col) = match v.power {
+                            PowerState::Running => ("Running", pal.green),
+                            PowerState::Suspended => ("Suspended", pal.blue),
+                            _ => ("Off", pal.red),
+                        };
+                        rows.push(Row { name: v.name.clone(), state: (what.into(), col), pool: String::new(), mem: None, server: false, key: Some(format!("vm:{}:{}", s.id, v.rref)), _vm: Some(v) });
+                    }
+                }
+            }
+            let (head_h, srv_h, vm_h) = (28.0, 30.0, 27.5);
+            let table_h = head_h + rows.iter().map(|r| if r.server { srv_h } else { vm_h }).sum::<f32>();
+            let recent: Vec<&LogEntry> = self.log.iter().rev().take(8).collect();
+            let panel_h = 6.0 * 104.0 + 40.0 + recent.len() as f32 * 26.0 + 20.0;
+            let (area, _) = ui.allocate_exact_size(vec2(full, table_h.max(panel_h)), Sense::hover());
+            // the table
+            let table = Rect::from_min_size(area.min, vec2(table_w, table_h));
+            let cols = [0.0, 0.42, 0.58, 0.76];
+            let label = |p: &egui::Painter, x: f32, y: f32, t: &str| {
+                p.text(pos2(x, y), Align2::LEFT_CENTER, t, FontId::proportional(11.0), pal.ink_soft);
+            };
+            {
+                let p = ui.painter();
+                p.rect_stroke(table, 0.0, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
+                for (i, t) in ["NAME", "STATE", "POOL", "MEMORY IN USE"].into_iter().enumerate() {
+                    label(p, table.min.x + 12.0 + cols[i] * (table_w - 24.0), table.min.y + head_h / 2.0, t);
+                }
+                p.line_segment([pos2(table.min.x, table.min.y + head_h), pos2(table.max.x, table.min.y + head_h)], Stroke::new(1.0_f32, pal.border));
+            }
+            let mut y = table.min.y + head_h;
+            for (i, r) in rows.iter().enumerate() {
+                let h = if r.server { srv_h } else { vm_h };
+                let rr = Rect::from_min_size(pos2(table.min.x, y), vec2(table_w, h));
+                y += h;
+                let resp = ui.interact(rr, ui.scope_id().with(("ctl-row", i)), if r.key.is_some() { Sense::click() } else { Sense::hover() });
+                let p = ui.painter();
+                if r.server {
+                    p.rect_filled(rr.shrink2(vec2(1.0, 0.0)), 0.0, pal.stripe);
+                }
+                if resp.hovered() && r.key.is_some() {
+                    p.rect_filled(rr.shrink2(vec2(1.0, 0.0)), 0.0, pal.hover);
+                }
+                p.line_segment([rr.left_bottom() + vec2(1.0, -0.5), rr.right_bottom() - vec2(1.0, 0.5)], Stroke::new(1.0_f32, pal.border.gamma_multiply(0.6)));
+                let x = |c: usize| table.min.x + 12.0 + cols[c] * (table_w - 24.0);
+                let cy = rr.center().y;
+                let ind = if r.server { 0.0 } else { 20.0 };
+                p.text(pos2(x(0) + ind, cy), Align2::LEFT_CENTER, &r.name, if r.server { FontId::new(13.0, FontFamily::Name("bold".into())) } else { FontId::proportional(12.5) }, pal.ink);
+                p.rect_filled(Rect::from_center_size(pos2(x(1) + 4.0, cy), vec2(8.0, 8.0)), 0.0, r.state.1);
+                p.text(pos2(x(1) + 16.0, cy), Align2::LEFT_CENTER, &r.state.0, mono(11.5), pal.ink_soft);
+                p.text(pos2(x(2), cy), Align2::LEFT_CENTER, &r.pool, FontId::proportional(12.5), pal.ink_soft);
+                if let Some(m) = r.mem {
+                    let filled = (m * 20.0).round() as usize;
+                    let col = if m > 0.9 { pal.red } else if m > 0.8 { pal.orange } else { pal.accent };
+                    for b in 0..20 {
+                        let br = Rect::from_min_size(pos2(x(3) + b as f32 * 6.0, cy - 5.0), vec2(4.0, 10.0));
+                        p.rect_filled(br, 0.0, if b < filled { col } else { pal.track });
+                    }
+                    p.text(pos2(x(3) + 20.0 * 6.0 + 8.0, cy), Align2::LEFT_CENTER, format!("{}%", (m * 100.0).round()), mono(11.5), pal.ink_soft);
+                }
+                if let Some(k) = resp.clicked().then(|| r.key.clone()).flatten() {
+                    out.push(Intent::Select(k));
+                }
+            }
+            // the totals and the recent activity
+            let panel = Rect::from_min_size(pos2(area.max.x - panel_w, area.min.y), vec2(panel_w, panel_h));
+            let p = ui.painter();
+            p.rect_stroke(panel, 0.0, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
+            let mut y = panel.min.y;
+            for (label_text, value, detail, share) in &totals {
+                p.text(pos2(panel.min.x + 14.0, y + 16.0), Align2::LEFT_CENTER, label_text.to_uppercase(), FontId::proportional(11.0), pal.ink_soft);
+                p.text(pos2(panel.min.x + 14.0, y + 44.0), Align2::LEFT_CENTER, value, mono(24.0), pal.ink);
+                p.text(pos2(panel.max.x - 14.0, y + 48.0), Align2::RIGHT_CENTER, detail, mono(11.0), pal.ink_soft);
+                let n = 42;
+                let filled = (share * n as f32).round() as usize;
+                let bw = (panel_w - 28.0) / n as f32;
+                for b in 0..n {
+                    p.rect_filled(Rect::from_min_size(pos2(panel.min.x + 14.0 + b as f32 * bw, y + 66.0), vec2((bw - 2.0).max(1.0), 9.0)), 0.0, if b < filled { pal.accent } else { pal.track });
+                }
+                y += 92.0;
+                p.line_segment([pos2(panel.min.x, y - 6.0), pos2(panel.max.x, y - 6.0)], Stroke::new(1.0_f32, pal.border));
+            }
+            p.text(pos2(panel.min.x + 14.0, y + 16.0), Align2::LEFT_CENTER, "RECENT ACTIVITY", FontId::proportional(11.0), pal.ink_soft);
+            y += 34.0;
+            if recent.is_empty() {
+                p.text(pos2(panel.min.x + 14.0, y + 10.0), Align2::LEFT_CENTER, "Nothing yet", FontId::proportional(12.5), pal.ink_soft);
+            }
+            for e in &recent {
+                let g = p.layout_no_wrap(e.time.clone(), mono(11.0), pal.accent);
+                let tw = g.size().x;
+                p.galley(pos2(panel.min.x + 14.0, y + 2.0), g, pal.accent);
+                let mut job = egui::text::LayoutJob::simple_singleline(e.text.clone(), FontId::proportional(12.5), pal.ink);
+                job.wrap = egui::text::TextWrapping { max_width: (panel_w - 42.0 - tw).max(20.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+                let g = p.layout_job(job);
+                p.galley(pos2(panel.min.x + 24.0 + tw, y + 2.0), g, pal.ink);
+                y += 26.0;
+            }
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 18.0;
+                for (label, intent) in [("Connect to a server", Intent::AddServer), ("Try the demo server", Intent::Demo), ("About this app", Intent::About)] {
+                    if ui.link(egui::RichText::new(label).color(pal.link)).clicked() {
+                        out.push(intent);
+                    }
+                }
+            });
+            ui.add_space(14.0);
+        });
+    }
+
+    /// Evergreen's Home: the totals in one card, then a card for each pool with a box for each of its
+    /// servers (its memory, and its VMs as tiles), and the recent activity beside the last one.
+    fn home_evergreen(&self, ui: &mut Ui, out: &mut Vec<Intent>) {
+        if self.servers.is_empty() {
+            self.welcome(ui, out);
+            return;
+        }
+        let pal = self.pal;
+        let shape = pal.shape();
+        let totals = self.home_totals();
+        egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            ui.add_space(6.0);
+            let full = ui.available_width();
+            // the totals: one card, four parts, each with a thin bar
+            let (area, _) = ui.allocate_exact_size(vec2(full, 112.0), Sense::hover());
+            {
+                let p = ui.painter();
+                p.rect(area, CornerRadius::from(shape.card), pal.card, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
+                let pw = area.width() / 4.0;
+                for (i, (label, value, detail, share)) in totals.iter().enumerate() {
+                    let x = area.min.x + i as f32 * pw + 22.0;
+                    if i > 0 {
+                        p.line_segment([pos2(area.min.x + i as f32 * pw, area.min.y + 20.0), pos2(area.min.x + i as f32 * pw, area.max.y - 20.0)], Stroke::new(1.0_f32, pal.border));
+                    }
+                    p.text(pos2(x, area.min.y + 24.0), Align2::LEFT_CENTER, label, FontId::proportional(12.5), pal.ink_soft);
+                    p.text(pos2(x, area.min.y + 50.0), Align2::LEFT_CENTER, value, FontId::new(22.0, FontFamily::Name("bold".into())), pal.ink);
+                    let bar = Rect::from_min_size(pos2(x, area.min.y + 70.0), vec2(pw - 44.0, 7.0));
+                    p.rect_filled(bar, CornerRadius::from(3.5), pal.track);
+                    if *share > 0.0 {
+                        p.rect_filled(Rect::from_min_size(bar.min, vec2((bar.width() * share).max(7.0), 7.0)), CornerRadius::from(3.5), pal.accent);
+                    }
+                    let mut job = egui::text::LayoutJob::simple_singleline(detail.clone(), FontId::proportional(12.0), pal.ink_soft);
+                    job.wrap = egui::text::TextWrapping { max_width: pw - 44.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+                    let g = p.layout_job(job);
+                    p.galley(pos2(x, area.min.y + 86.0), g, pal.ink_soft);
+                }
+            }
+            ui.add_space(shape.gap);
+            // the recent activity's card: drawn beside the last pool when there is room
+            let recent: Vec<&LogEntry> = self.log.iter().rev().take(6).collect();
+            let connected: Vec<&ServerEntry> = self.servers.iter().filter(|s| s.data.is_some()).collect();
+            let wide = full >= 760.0;
+            let act_w = if wide { (full * 0.34).max(260.0) } else { full };
+            let draw_activity = |ui: &mut Ui, w: f32, h: f32| {
+                let (r, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+                let p = ui.painter();
+                p.rect(r, CornerRadius::from(shape.card), pal.card, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
+                p.text(pos2(r.min.x + 20.0, r.min.y + 24.0), Align2::LEFT_CENTER, "Recent activity", FontId::new(14.0, FontFamily::Name("bold".into())), pal.ink);
+                if recent.is_empty() {
+                    p.text(pos2(r.min.x + 20.0, r.min.y + 56.0), Align2::LEFT_CENTER, "Nothing yet", FontId::proportional(12.5), pal.ink_soft);
+                }
+                for (i, e) in recent.iter().enumerate() {
+                    let y = r.min.y + 56.0 + i as f32 * 30.0;
+                    p.circle_filled(pos2(r.min.x + 24.0, y), 3.5, status_color(&e.status, &pal));
+                    let tg = p.layout_no_wrap(e.time.clone(), FontId::proportional(11.5), pal.ink_soft);
+                    let tw = tg.size().x;
+                    p.galley(pos2(r.max.x - 18.0 - tw, y - tg.size().y / 2.0), tg, pal.ink_soft);
+                    let mut job = egui::text::LayoutJob::simple_singleline(e.text.clone(), FontId::proportional(12.5), pal.ink);
+                    job.wrap = egui::text::TextWrapping { max_width: (w - 70.0 - tw).max(20.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+                    let g = p.layout_job(job);
+                    p.galley(pos2(r.min.x + 38.0, y - g.size().y / 2.0), g, pal.ink);
+                }
+            };
+            let act_h = 64.0 + recent.len().max(1) as f32 * 30.0;
+            for (pi, s) in connected.iter().enumerate() {
+                let Some(d) = &s.data else { continue };
+                let last = pi + 1 == connected.len();
+                let card_w = if last && wide { full - act_w - shape.gap } else { full };
+                // the boxes: a server each, and the VMs on none that are off
+                let measure = ui.painter().clone();
+                let tile_w = |name: &str| -> f32 { measure.layout_no_wrap(name.to_string(), FontId::proportional(12.5), pal.ink).size().x + 40.0 };
+                let flow = |names: &[&str], width: f32| -> (Vec<Rect>, f32) {
+                    let (mut x, mut y, mut out_r) = (0.0_f32, 0.0_f32, vec![]);
+                    for n in names {
+                        let w = tile_w(n).min(width);
+                        if x > 0.0 && x + w > width {
+                            x = 0.0;
+                            y += 38.0 + 8.0;
+                        }
+                        out_r.push(Rect::from_min_size(pos2(x, y), vec2(w, 38.0)));
+                        x += w + 8.0;
+                    }
+                    (out_r, if names.is_empty() { 0.0 } else { y + 38.0 })
+                };
+                let inner_w = card_w - 40.0;
+                let boxes: Vec<(&HostInfo, Vec<&VmInfo>)> = d.hosts.iter().map(|h| (h, d.vms.iter().filter(|v| v.host.as_deref() == Some(h.rref.as_str())).collect())).collect();
+                let orphans: Vec<&VmInfo> = d.vms.iter().filter(|v| v.host.is_none() && v.power != PowerState::Running).collect();
+                let box_cols = if inner_w >= 620.0 && boxes.len() > 1 { 2 } else { 1 };
+                let box_w = (inner_w - shape.gap * (box_cols - 1) as f32) / box_cols as f32;
+                // heights
+                let box_h: Vec<f32> = boxes.iter().map(|(_, vms)| {
+                    let names: Vec<&str> = vms.iter().map(|v| v.name.as_str()).collect();
+                    76.0 + flow(&names, box_w - 32.0).1 + 16.0
+                }).collect();
+                let rows_h: f32 = box_h.chunks(box_cols).map(|c| c.iter().cloned().fold(0.0, f32::max) + shape.gap).sum();
+                let orphan_names: Vec<&str> = orphans.iter().map(|v| v.name.as_str()).collect();
+                let orphan_h = if orphans.is_empty() { 0.0 } else { 40.0 + flow(&orphan_names, inner_w).1 + 8.0 };
+                let card_h = (64.0 + rows_h + orphan_h + 4.0).max(if last && wide { act_h } else { 0.0 });
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                    let (card, _) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::hover());
+                    {
+                        let p = ui.painter();
+                        p.rect(card, CornerRadius::from(shape.card), pal.card, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
+                        p.text(pos2(card.min.x + 20.0, card.min.y + 26.0), Align2::LEFT_CENTER, s.name(), FontId::new(15.0, FontFamily::Name("bold".into())), pal.ink);
+                        let n = d.hosts.len();
+                        p.text(pos2(card.max.x - 20.0, card.min.y + 26.0), Align2::RIGHT_CENTER, format!("{} server{}  ·  {} VM{}", n, if n == 1 { "" } else { "s" }, d.vms.len(), if d.vms.len() == 1 { "" } else { "s" }), FontId::proportional(12.5), pal.ink_soft);
+                    }
+                    let mut by = card.min.y + 54.0;
+                    for (ri, chunk) in boxes.chunks(box_cols).enumerate() {
+                        let h = box_h[ri * box_cols..].iter().take(chunk.len()).cloned().fold(0.0, f32::max);
+                        for (ci, (host, vms)) in chunk.iter().enumerate() {
+                            let br = Rect::from_min_size(pos2(card.min.x + 20.0 + ci as f32 * (box_w + shape.gap), by), vec2(box_w, h));
+                            let resp = ui.interact(br, ui.scope_id().with(("open-box", pi, ri, ci)), Sense::click());
+                            let p = ui.painter().clone();
+                            p.rect(br, CornerRadius::from(16.0), if resp.hovered() { pal.hover } else { pal.window }, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
+                            let (what, col) = if host.is_up() && host.enabled { ("Online", pal.green) } else if host.is_up() { ("Not taking VMs", pal.orange) } else { ("Offline", pal.red) };
+                            p.circle_filled(pos2(br.min.x + 20.0, br.min.y + 22.0), 4.0, col);
+                            p.text(pos2(br.min.x + 32.0, br.min.y + 22.0), Align2::LEFT_CENTER, &host.name, FontId::new(14.0, FontFamily::Name("bold".into())), pal.ink);
+                            p.text(pos2(br.max.x - 16.0, br.min.y + 22.0), Align2::RIGHT_CENTER, what, FontId::proportional(12.0), col);
+                            let share = if host.mem_total > 0 { ((host.mem_total - host.mem_free).max(0) as f32 / host.mem_total as f32).clamp(0.0, 1.0) } else { 0.0 };
+                            let bar = Rect::from_min_size(pos2(br.min.x + 16.0, br.min.y + 44.0), vec2(br.width() - 32.0 - 44.0, 7.0));
+                            p.rect_filled(bar, CornerRadius::from(3.5), pal.track);
+                            if share > 0.0 {
+                                p.rect_filled(Rect::from_min_size(bar.min, vec2((bar.width() * share).max(7.0), 7.0)), CornerRadius::from(3.5), if share > 0.9 { pal.red } else if share > 0.8 { pal.orange } else { pal.accent });
+                            }
+                            p.text(pos2(br.max.x - 16.0, bar.center().y), Align2::RIGHT_CENTER, format!("{}%", (share * 100.0).round()), FontId::proportional(11.5), pal.ink_soft);
+                            if resp.clicked() {
+                                out.push(Intent::Select(format!("host:{}:{}", s.id, host.rref)));
+                            }
+                            let names: Vec<&str> = vms.iter().map(|v| v.name.as_str()).collect();
+                            let (tiles, _) = flow(&names, box_w - 32.0);
+                            for (v, t) in vms.iter().zip(tiles) {
+                                let tr = t.translate(br.min.to_vec2() + vec2(16.0, 64.0));
+                                let tresp = ui.interact(tr, ui.scope_id().with(("open-vm", pi, v.rref.as_str())), Sense::click());
+                                vm_tile(ui.painter(), tr, v, tresp.hovered(), &pal);
+                                if tresp.on_hover_text(format!("{}: {}", v.name, if v.power == PowerState::Running { "running" } else { "off" })).clicked() {
+                                    out.push(Intent::Select(format!("vm:{}:{}", s.id, v.rref)));
+                                }
+                            }
+                        }
+                        by += h + shape.gap;
+                    }
+                    if !orphans.is_empty() {
+                        let p = ui.painter().clone();
+                        p.text(pos2(card.min.x + 20.0, by + 12.0), Align2::LEFT_CENTER, "Turned off, not on a server", FontId::new(13.0, FontFamily::Name("bold".into())), pal.ink_soft);
+                        let (tiles, _) = flow(&orphan_names, inner_w);
+                        for (v, t) in orphans.iter().zip(tiles) {
+                            let tr = t.translate(vec2(card.min.x + 20.0, by + 30.0));
+                            let tresp = ui.interact(tr, ui.scope_id().with(("open-orphan", pi, v.rref.as_str())), Sense::click());
+                            vm_tile(ui.painter(), tr, v, tresp.hovered(), &pal);
+                            if tresp.clicked() {
+                                out.push(Intent::Select(format!("vm:{}:{}", s.id, v.rref)));
+                            }
+                        }
+                    }
+                    if last && wide {
+                        ui.add_space(shape.gap);
+                        draw_activity(ui, act_w, card_h);
+                    }
+                });
+                ui.add_space(shape.gap);
+                if last && !wide {
+                    draw_activity(ui, full, act_h);
+                    ui.add_space(shape.gap);
+                }
+            }
+            if connected.is_empty() {
+                draw_activity(ui, full, act_h);
+                ui.add_space(shape.gap);
+            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 18.0;
+                for (label, intent) in [("Connect to a server", Intent::AddServer), ("Try the demo server", Intent::Demo), ("About this app", Intent::About)] {
+                    if ui.link(egui::RichText::new(label).color(pal.link)).clicked() {
+                        out.push(intent);
+                    }
+                }
+            });
+            ui.add_space(16.0);
+        });
+    }
+
+    /// Nebula's Home: a card for each server (three to a row, wrapping) with its memory as a
+    /// ring and its running VMs; a server not connected says so instead.
+    fn home_server_cards(&self, ui: &mut Ui, hosts: &[(&ServerEntry, &HostInfo)], out: &mut Vec<Intent>) {
+        let pal = self.pal;
+        let shape = pal.shape();
+        let full = ui.available_width();
+        let off: Vec<&ServerEntry> = self.servers.iter().filter(|s| s.data.is_none()).collect();
+        let n = hosts.len() + off.len();
+        let cols = (((full + shape.gap) / (250.0 + shape.gap)).floor() as usize).clamp(1, 3);
+        let (card_w, card_h) = ((full - shape.gap * (cols - 1) as f32) / cols as f32, 196.0);
+        let rows = (n + cols - 1) / cols;
+        let (area, _) = ui.allocate_exact_size(vec2(full, (rows as f32 * (card_h + shape.gap) - shape.gap).max(0.0)), Sense::hover());
+        for i in 0..n {
+            let r = Rect::from_min_size(area.min + vec2((i % cols) as f32 * (card_w + shape.gap), (i / cols) as f32 * (card_h + shape.gap)), vec2(card_w, card_h));
+            let (name, pool, icon, state, state_col, host) = if i < hosts.len() {
+                let (s, h) = hosts[i];
+                let (text, col) = if self.host_rebooting.contains_key(&h.rref) {
+                    ("Restarting", pal.orange)
+                } else if h.in_maintenance() {
+                    ("In maintenance", pal.orange)
+                } else if h.is_up() && h.enabled {
+                    ("Online", pal.green)
+                } else if h.is_up() {
+                    ("Not taking new VMs", pal.orange)
+                } else {
+                    ("Offline", pal.red)
+                };
+                (h.name.clone(), s.name().to_string(), self.host_icon(h), text, col, Some((s, h)))
+            } else {
+                let s = off[i - hosts.len()];
+                let what = if s.state == ConnState::Connecting { "Connecting…" } else { "Not connected" };
+                (s.conn.hostname().to_string(), String::new(), IconKind::ServerDown, what, pal.ink_soft, None)
+            };
+            let resp = ui.interact(r, ui.scope_id().with(("home-card", i)), if host.is_some() { Sense::click() } else { Sense::hover() });
+            let p = ui.painter();
+            let fill = if resp.hovered() && host.is_some() { pal.hover } else { pal.card };
+            p.rect(r, CornerRadius::from(shape.card), fill, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
+            // the icon in its tile, the name, the pool
+            let tile = Rect::from_min_size(r.min + vec2(16.0, 16.0), vec2(40.0, 40.0));
+            p.rect_filled(tile, CornerRadius::from(11.0), pal.art_fill);
+            paint_icon(p, Rect::from_center_size(tile.center(), vec2(20.0, 20.0)), icon, &pal, pal.art_fill);
+            p.text(pos2(tile.max.x + 12.0, tile.min.y + 2.0), Align2::LEFT_TOP, &name, FontId::new(15.0, FontFamily::Name("bold".into())), pal.ink);
+            if !pool.is_empty() {
+                p.text(pos2(tile.max.x + 12.0, tile.min.y + 23.0), Align2::LEFT_TOP, format!("Pool {}", pool), FontId::proportional(12.0), pal.ink_soft);
+            }
+            if let Some((s, h)) = host {
+                let running = s.data.as_ref().map_or(0, |d| d.vms.iter().filter(|v| v.host.as_deref() == Some(h.rref.as_str()) && v.power == PowerState::Running).count());
+                let share = if h.mem_total > 0 { ((h.mem_total - h.mem_free).max(0) as f32 / h.mem_total as f32).clamp(0.0, 1.0) } else { 0.0 };
+                let at = pos2(r.min.x + 16.0 + 38.5, r.min.y + 112.0);
+                let col = if share > 0.9 { pal.red } else if share > 0.8 { pal.orange } else { pal.accent };
+                paint_ring(p, at, 34.0, 9.0, share, col, &pal);
+                p.text(at - vec2(0.0, 3.0), Align2::CENTER_CENTER, format!("{}%", (share * 100.0).round()), FontId::new(14.0, FontFamily::Name("bold".into())), pal.ink);
+                p.text(at + vec2(0.0, 11.0), Align2::CENTER_CENTER, "memory", FontId::proportional(10.0), pal.ink_soft);
+                let x = at.x + 34.0 + 22.0;
+                p.text(pos2(x, at.y - 14.0), Align2::LEFT_CENTER, format!("{} VM{}", running, if running == 1 { "" } else { "s" }), FontId::new(19.0, FontFamily::Name("bold".into())), pal.ink);
+                p.text(pos2(x, at.y + 8.0), Align2::LEFT_CENTER, "running", FontId::proportional(12.0), pal.ink_soft);
+            }
+            p.line_segment([pos2(r.min.x + 16.0, r.max.y - 34.0), pos2(r.max.x - 16.0, r.max.y - 34.0)], Stroke::new(1.0_f32, pal.border));
+            p.circle_filled(pos2(r.min.x + 22.0, r.max.y - 17.0), 3.5, state_col);
+            p.text(pos2(r.min.x + 32.0, r.max.y - 17.0), Align2::LEFT_CENTER, state, FontId::proportional(12.5), state_col);
+            if let Some((s, h)) = host {
+                if resp.on_hover_text(format!("Memory in use: {} of {}", fmt_bytes((h.mem_total - h.mem_free).max(0)), fmt_bytes(h.mem_total))).clicked() {
+                    out.push(Intent::Select(format!("host:{}:{}", s.id, h.rref)));
+                }
+            }
+        }
     }
 
     /// Home with no servers at all: what the app does, and the ways to start.
@@ -8130,11 +8961,11 @@ impl App {
         let title_font = FontId::new(13.5, FontFamily::Name("bold".into()));
             for (r, name, rows, open) in cards {
                 let p = ui.painter().clone();
-                p.rect(r, CornerRadius::from(8.0), pal.surface, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
+                p.rect(r, crate::theme::round(8.0), pal.surface, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
                 let head = Rect::from_min_size(r.min, vec2(r.width(), HEAD));
                 let hresp = ui.interact(head, ui.scope_id().with(("sec", name.as_str())), Sense::click());
                 if hresp.hovered() {
-                    let round = if open { CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 } } else { CornerRadius::from(8.0) };
+                    let round = if open { CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 } } else { crate::theme::round(8.0) };
                     p.rect_filled(head.shrink(1.0), round, pal.hover);
                 }
                 // what needs attention: its title with the dot its tab has
@@ -8365,9 +9196,9 @@ impl App {
                 let hot = resp.hovered() || ui.rect_contains_pointer(rr);
                 if picked.contains(&ri) {
                     let tint = if pal.dark { 0.18 } else { 0.10 } + if hot { 0.06 } else { 0.0 };
-                    p.rect_filled(rr.shrink2(vec2(2.0, 2.0)), CornerRadius::from(6.0), pal.accent.gamma_multiply(tint));
+                    p.rect_filled(rr.shrink2(vec2(2.0, 2.0)), crate::theme::round(6.0), pal.accent.gamma_multiply(tint));
                 } else if hot {
-                    p.rect_filled(rr.shrink2(vec2(2.0, 2.0)), CornerRadius::from(6.0), pal.hover);
+                    p.rect_filled(rr.shrink2(vec2(2.0, 2.0)), crate::theme::round(6.0), pal.hover);
                 } else if di > 0 {
                     p.line_segment([pos2(rr.min.x + pad, rr.min.y), pos2(rr.max.x - pad, rr.min.y)], Stroke::new(1.0_f32, pal.border.gamma_multiply(0.6)));
                 }
@@ -8382,8 +9213,13 @@ impl App {
                         Cell::By(..) => continue,
                         Cell::Text(t) => t,
                         Cell::Usage(f, t) => {
-                            usage_bar(&p, Rect::from_min_size(pos2(x, cy - 2.5), vec2(110.0, 5.0)), *f, &pal);
-                            x += 120.0;
+                            if pal.design.nebula() {
+                                paint_ring(&p, pos2(x + 8.0, cy), 7.0, 3.5, *f, if *f > 0.9 { pal.red } else if *f > 0.8 { pal.orange } else { pal.accent }, &pal);
+                                x += 26.0;
+                            } else {
+                                usage_bar(&p, Rect::from_min_size(pos2(x, cy - 2.5), vec2(110.0, 5.0)), *f, &pal);
+                                x += 120.0;
+                            }
                             t
                         }
                         Cell::Status(t) => {
@@ -8538,7 +9374,7 @@ impl App {
                 let nb = Rect::from_center_size(pos2(r.max.x - 43.0, r.center().y), vec2(26.0, 26.0));
                 let nresp = ui.interact(nb, ui.scope_id().with(("newvm", &f.vdi)), Sense::click()).on_hover_text("Create a VM that installs from this ISO");
                 if nresp.hovered() {
-                    ui.painter().rect_filled(nb, CornerRadius::from(5.0), pal.border);
+                    ui.painter().rect_filled(nb, crate::theme::round(5.0), pal.border);
                 }
                 paint_glyph(ui.painter(), Rect::from_center_size(nb.center(), vec2(16.0, 16.0)), "newvm", if nresp.hovered() { pal.accent } else if hot { pal.ink_soft } else { pal.ink_faint });
                 if nresp.clicked() {
@@ -8557,7 +9393,7 @@ impl App {
                 };
                 let resp = resp.on_hover_text(tip);
                 if can && resp.hovered() {
-                    ui.painter().rect_filled(b, CornerRadius::from(5.0), pal.red.gamma_multiply(if pal.dark { 0.25 } else { 0.12 }));
+                    ui.painter().rect_filled(b, crate::theme::round(5.0), pal.red.gamma_multiply(if pal.dark { 0.25 } else { 0.12 }));
                 }
                 let colour = if !can {
                     pal.ink_faint.gamma_multiply(0.45)
@@ -8617,7 +9453,7 @@ impl App {
             let b = Rect::from_center_size(pos2(end + 19.0, r.center().y), vec2(26.0, 26.0));
             let resp = ui.interact(b, ui.scope_id().with(("describe", &f.vdi)), Sense::click()).on_hover_text("Edit the description");
             if resp.hovered() {
-                ui.painter().rect_filled(b, CornerRadius::from(5.0), pal.border);
+                ui.painter().rect_filled(b, crate::theme::round(5.0), pal.border);
             }
             paint_glyph(ui.painter(), Rect::from_center_size(b.center(), vec2(16.0, 16.0)), "edit", if hot { pal.ink_soft } else { pal.ink_faint });
             if resp.clicked() {
@@ -8820,7 +9656,7 @@ impl App {
                 let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                 let p = ui.painter();
                 let bg = if resp.hovered() { pal.hover } else { pal.surface };
-                p.rect(r, CornerRadius::from(10.0), bg, Stroke::new(1.0_f32, pal.border.gamma_multiply(0.7)), egui::StrokeKind::Middle);
+                p.rect(r, crate::theme::round(10.0), bg, Stroke::new(1.0_f32, pal.border.gamma_multiply(0.7)), egui::StrokeKind::Middle);
                 paint_icon(p, Rect::from_min_size(r.min + vec2(14.0, 13.0), vec2(16.0, 16.0)), sr_icon(d, x, self.sr_busy.contains(&x.rref)), &pal, bg);
                 let trouble = d.sr_trouble_words(x, unix_now());
                 let files = x.files.len();
@@ -8986,7 +9822,7 @@ impl App {
         };
         let removing = self.sched_busy.contains(&format!("off:{}:{}", sid, vm));
         let running = x.map_or(false, |x| self.sched_busy.contains(&format!("run:{}", x.rref)));
-        egui::Frame::new().fill(fill).corner_radius(CornerRadius::from(12.0)).inner_margin(egui::Margin::from(egui::vec2(14.0, 10.0))).line(Stroke::new(1.0_f32, edge)).show(ui, |ui| {
+        egui::Frame::new().fill(fill).corner_radius(crate::theme::round(12.0)).inner_margin(egui::Margin::from(egui::vec2(14.0, 10.0))).line(Stroke::new(1.0_f32, edge)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
@@ -9324,7 +10160,7 @@ impl App {
                 }
                 if current {
                     let pill = Rect::from_min_size(pos2(end + 8.0, r.center().y - 9.0), vec2(PILL, 18.0));
-                    p.rect_filled(pill, CornerRadius::from(9.0), pal.accent.gamma_multiply(if pal.dark { 0.3 } else { 0.15 }));
+                    p.rect_filled(pill, crate::theme::round(9.0), pal.accent.gamma_multiply(if pal.dark { 0.3 } else { 0.15 }));
                     p.text(pill.center(), Align2::CENTER_CENTER, "Now", FontId::proportional(11.5), pal.accent);
                     ui.interact(pill, ui.scope_id().with(("now", &x.rref)), Sense::hover()).on_hover_text("The VM's current state comes from this snapshot");
                 }
@@ -9389,7 +10225,7 @@ impl App {
             let b = Rect::from_center_size(pos2(end + 19.0, r.center().y), vec2(26.0, 26.0));
             let resp = ui.interact(b, ui.scope_id().with(("describe", &x.rref)), Sense::click()).on_hover_text("Edit the description");
             if resp.hovered() {
-                p.rect_filled(b, CornerRadius::from(5.0), pal.border);
+                p.rect_filled(b, crate::theme::round(5.0), pal.border);
             }
             paint_glyph(&p, Rect::from_center_size(b.center(), vec2(16.0, 16.0)), "edit", if hot { pal.ink_soft } else { pal.ink_faint });
             if resp.clicked() {
@@ -9489,7 +10325,7 @@ impl App {
             let xb = Rect::from_center_size(pos2(r.max.x - 43.0, r.center().y), vec2(26.0, 26.0));
             let xresp = ui.interact(xb, ui.scope_id().with(("texport", &t.rref)), Sense::click()).on_hover_text("Export this template to a file…");
             if xresp.hovered() {
-                p.rect_filled(xb, CornerRadius::from(5.0), pal.border);
+                p.rect_filled(xb, crate::theme::round(5.0), pal.border);
             }
             paint_glyph(&p, Rect::from_center_size(xb.center(), vec2(16.0, 16.0)), "download", if xresp.hovered() { pal.accent } else if hot { pal.ink_soft } else { pal.ink_faint });
             if xresp.clicked() {
@@ -9498,7 +10334,7 @@ impl App {
             let cb = Rect::from_center_size(pos2(r.max.x - 73.0, r.center().y), vec2(26.0, 26.0));
             let cresp = ui.interact(cb, ui.scope_id().with(("tcopy", &t.rref)), Sense::click()).on_hover_text("Copy this template…");
             if cresp.hovered() {
-                p.rect_filled(cb, CornerRadius::from(5.0), pal.border);
+                p.rect_filled(cb, crate::theme::round(5.0), pal.border);
             }
             paint_glyph(&p, Rect::from_center_size(cb.center(), vec2(16.0, 16.0)), "copy", if cresp.hovered() { pal.accent } else if hot { pal.ink_soft } else { pal.ink_faint });
             if cresp.clicked() {
@@ -9507,7 +10343,7 @@ impl App {
             let nb = Rect::from_center_size(pos2(r.max.x - 103.0, r.center().y), vec2(26.0, 26.0));
             let nresp = ui.interact(nb, ui.scope_id().with(("tnew", &t.rref)), Sense::click()).on_hover_text("Make a VM from this template…");
             if nresp.hovered() {
-                p.rect_filled(nb, CornerRadius::from(5.0), pal.border);
+                p.rect_filled(nb, crate::theme::round(5.0), pal.border);
             }
             paint_glyph(&p, Rect::from_center_size(nb.center(), vec2(16.0, 16.0)), "newvm", if nresp.hovered() { pal.accent } else if hot { pal.ink_soft } else { pal.ink_faint });
             if nresp.clicked() {
@@ -9516,7 +10352,7 @@ impl App {
             let b = Rect::from_center_size(pos2(r.max.x - 13.0, r.center().y), vec2(26.0, 26.0));
             let resp = ui.interact(b, ui.scope_id().with(("tdel", &t.rref)), Sense::click()).on_hover_text("Delete this template…");
             if resp.hovered() {
-                p.rect_filled(b, CornerRadius::from(5.0), pal.red.gamma_multiply(if pal.dark { 0.25 } else { 0.12 }));
+                p.rect_filled(b, crate::theme::round(5.0), pal.red.gamma_multiply(if pal.dark { 0.25 } else { 0.12 }));
             }
             paint_glyph(&p, Rect::from_center_size(b.center(), vec2(16.0, 16.0)), "trash", if resp.hovered() { pal.red } else if hot { pal.ink_soft } else { pal.ink_faint });
             if resp.clicked() {
@@ -9587,7 +10423,7 @@ impl App {
             let e = Rect::from_center_size(pos2(r.max.x - 43.0, r.center().y), vec2(26.0, 26.0));
             let resp = ui.interact(e, ui.scope_id().with(("nedit", &n.rref)), Sense::click()).on_hover_text("Edit this network: its name, description, MTU or VLAN");
             if resp.hovered() {
-                ui.painter().rect_filled(e, CornerRadius::from(5.0), pal.hover);
+                ui.painter().rect_filled(e, crate::theme::round(5.0), pal.hover);
             }
             paint_glyph(ui.painter(), Rect::from_center_size(e.center(), vec2(16.0, 16.0)), "edit", if resp.hovered() { pal.ink } else if hot { pal.ink_soft } else { pal.ink_faint });
             if resp.clicked() {
@@ -9598,7 +10434,7 @@ impl App {
             let resp = ui.interact(b, ui.scope_id().with(("ndel", &n.rref)), if why.is_none() { Sense::click() } else { Sense::hover() });
             let resp = resp.on_hover_text(why.as_deref().unwrap_or("Delete this network…"));
             if why.is_none() && resp.hovered() {
-                ui.painter().rect_filled(b, CornerRadius::from(5.0), pal.red.gamma_multiply(if pal.dark { 0.25 } else { 0.12 }));
+                ui.painter().rect_filled(b, crate::theme::round(5.0), pal.red.gamma_multiply(if pal.dark { 0.25 } else { 0.12 }));
             }
             let colour = if why.is_some() {
                 pal.ink_faint.gamma_multiply(0.45)
@@ -9652,7 +10488,7 @@ impl App {
             (true, false) => format!("Uploaded {}", u.name),
             (true, true) => format!("Downloaded {}", u.name),
         };
-        egui::Frame::new().fill(pal.surface).corner_radius(CornerRadius::from(8.0)).inner_margin(egui::Margin::from(egui::vec2(12.0, 10.0))).line(Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
+        egui::Frame::new().fill(pal.surface).corner_radius(crate::theme::round(8.0)).inner_margin(egui::Margin::from(egui::vec2(12.0, 10.0))).line(Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
             ui.set_width(ui.available_width()); // as wide as the list under it
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
@@ -9961,6 +10797,7 @@ impl App {
         let mut save_rules = false;
         // from Settings: the theme and size chosen, a saved password to forget
         let mut theme: Option<ThemeMode> = None;
+        let mut design_pick: Option<Design> = None;
         let mut zoom: Option<f32> = None;
         let mut forget: Option<(String, String)> = None;
         // from Settings and the Update dialog
@@ -9972,7 +10809,7 @@ impl App {
         let mut check_now = false;
         let mut start_update = false;
         let (update_checking, update_note, blocked) = (self.update_checking, self.update_note.clone(), self.update_blocked());
-        let (theme_mode, zoom_now) = (self.theme_mode, self.zoom);
+        let (theme_mode, zoom_now, design_now) = (self.theme_mode, self.zoom, self.design);
         let saved_keys: Vec<(String, String)> = self.saved.keys().cloned().collect();
         let mut new_vm: Option<(u32, NewVm, Arc<Trace>)> = None;
         // New VM, from a file: the file chooser, or the import to start
@@ -10207,7 +11044,7 @@ impl App {
                         // Earlier servers: a small ▾ button opens the list under the box.
                         let (r, resp) = ui.allocate_exact_size(vec2(FIELD_HEIGHT, FIELD_HEIGHT), Sense::click());
                         let p = ui.painter();
-                        p.rect(r, CornerRadius::from(5.0), if resp.hovered() { pal.hover } else { pal.input }, Stroke::new(1.0_f32, pal.border_strong), egui::StrokeKind::Middle);
+                        p.rect(r, crate::theme::round(5.0), if resp.hovered() { pal.hover } else { pal.input }, Stroke::new(1.0_f32, pal.border_strong), egui::StrokeKind::Middle);
                         let c = r.center();
                         p.add(egui::Shape::line(vec![pos2(c.x - 4.0, c.y - 2.0), pos2(c.x, c.y + 2.0), pos2(c.x + 4.0, c.y - 2.0)], Stroke::new(1.6_f32, pal.ink_soft)));
                         let popup = ui.make_persistent_id("known-hosts");
@@ -11053,6 +11890,17 @@ impl App {
                     note(ui, "System follows your desktop's light or dark setting.");
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
+                        field_label(ui, "Design:", label_w);
+                        let names: Vec<&str> = Design::ALL.iter().map(|d| d.name()).collect();
+                        let mut chosen = Design::ALL.iter().position(|d| *d == design_now).unwrap_or(0);
+                        if crate::isolib::segmented(ui, &pal, &names, &mut chosen, ui.available_width()) {
+                            design_pick = Some(Design::ALL[chosen]);
+                        }
+                    });
+                    ui.add_space(2.0);
+                    note(ui, "How the whole window looks: where the menu is, the shapes and the colors.");
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
                         field_label(ui, "Size:", label_w);
                         let mut chosen = ZOOMS.iter().enumerate().min_by(|a, b| (a.1 - zoom_now).abs().total_cmp(&(b.1 - zoom_now).abs())).map_or(1, |(i, _)| i);
                         let names: Vec<String> = ZOOMS.iter().map(|z| format!("{:.0}%", z * 100.0)).collect();
@@ -11073,7 +11921,7 @@ impl App {
                         Some(false) => note_left(ui, &pal, "This system has no keychain (Secret Service), so passwords can't be saved."),
                         Some(true) if rows.is_empty() => note_left(ui, &pal, "None yet. Tick Remember password when you connect to keep one."),
                         Some(true) => {
-                            egui::Frame::new().corner_radius(CornerRadius::from(8.0)).line(Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
+                            egui::Frame::new().corner_radius(crate::theme::round(8.0)).line(Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.spacing_mut().item_spacing.y = 0.0;
                                 for (n, (h, u)) in rows.iter().map(|k| (&k.0, &k.1)).enumerate() {
@@ -11658,6 +12506,11 @@ impl App {
         }
         if let Some(m) = theme {
             self.theme_mode = m;
+            self.apply_theme(ctx);
+            self.save_settings();
+        }
+        if let Some(d) = design_pick {
+            self.design = d;
             self.apply_theme(ctx);
             self.save_settings();
         }
@@ -12565,28 +13418,87 @@ impl eframe::App for App {
             }
         }
 
-        let tools_frame = egui::Frame::new().fill(pal.toolbar).inner_margin(egui::Margin::from(egui::vec2(5.0, 3.0))).stroke(Stroke::new(1.0_f32, pal.border));
-        egui::Panel::top("tools").frame(tools_frame).show(ui, |ui| self.toolbar(ui, &sel, open_activities, &mut out));
+        // the window's title bar: the system's, or (in the designs that have their own) drawn here
+        let own = self.design.own_title_bar();
+        if self.decorated != Some(!own) {
+            self.decorated = Some(!own);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(!own));
+        }
+        if own {
+            self.resize_edges(ctx);
+        }
+        if self.design.nebula() && self.logo.is_none() {
+            if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../packaging/xcp-manager.png")) {
+                let image = egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
+                self.logo = Some(ctx.load_texture("app-icon", image, egui::TextureOptions::LINEAR));
+            }
+        }
+        if self.design.nebula() {
+            let w = self.menu_width(ctx);
+            let menu_frame = egui::Frame::new().fill(pal.rail).stroke(Stroke::new(1.0_f32, pal.border));
+            egui::Panel::left("menu").resizable(false).exact_size(w).frame(menu_frame).show(ui, |ui| self.side_menu(ui, &sel, open_activities, &mut out));
+        } else if self.design.top_strip() {
+            if self.logo.is_none() {
+                if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../packaging/xcp-manager.png")) {
+                    let image = egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
+                    self.logo = Some(ctx.load_texture("app-icon", image, egui::TextureOptions::LINEAR));
+                }
+            }
+            let evergreen_look = self.design == Design::Evergreen;
+            let strip_frame = egui::Frame::new().fill(if evergreen_look { pal.window } else { pal.toolbar }).stroke(if evergreen_look { Stroke::NONE } else { Stroke::new(1.0_f32, pal.border) });
+            egui::Panel::top("strip").frame(strip_frame).show(ui, |ui| self.top_strip(ui, open_activities, &mut out));
+            let row_frame = if evergreen_look { egui::Frame::new().fill(pal.window).inner_margin(egui::Margin { left: 16, right: 16, top: 0, bottom: 10 }) } else { egui::Frame::new().fill(pal.toolbar) };
+            egui::Panel::top("tools").frame(row_frame).show(ui, |ui| self.button_row(ui, &sel, &mut out));
+            if self.design == Design::Ember {
+                egui::Panel::bottom("status").frame(egui::Frame::new().fill(pal.toolbar)).show(ui, |ui| self.status_line(ui));
+            }
+        } else {
+            let tools_frame = egui::Frame::new().fill(pal.toolbar).inner_margin(egui::Margin::from(egui::vec2(5.0, 3.0))).stroke(Stroke::new(1.0_f32, pal.border));
+            egui::Panel::top("tools").frame(tools_frame).show(ui, |ui| self.toolbar(ui, &sel, open_activities, &mut out));
+        }
 
         // The sidebar folds to a narrow strip of icons, with a short animation.
-        let rail = egui::Panel::left("rail").resizable(false).exact_size(RAIL_WIDTH).frame(egui::Frame::new().fill(pal.rail));
-        let full = egui::Panel::left("tree").resizable(true).default_size(290.0).size_range(200.0..=560.0).frame(egui::Frame::new().fill(pal.sidebar));
+        // (Open: the tree is a card floating on the page)
+        let evergreen_look = self.design == Design::Evergreen;
+        // (its panel is the page's colour with room round the card)
+        let card = |fill: Color32| if evergreen_look { egui::Frame::new().fill(pal.window).inner_margin(egui::Margin { left: 16, right: 0, top: 0, bottom: 16 }) } else { egui::Frame::new().fill(fill) };
+        let rail = egui::Panel::left("rail").resizable(false).exact_size(RAIL_WIDTH).frame(card(pal.rail));
+        let full = egui::Panel::left("tree").resizable(true).default_size(pal.shape().tree_w).size_range(200.0..=560.0).frame(card(pal.sidebar));
         // (egui would also fold it by dragging its edge past the least width, or a double click on
         // it; only the buttons do, so what it changes here is left out)
         let mut open = self.sidebar_open;
         egui::Panel::show_switched(ui, &mut open, rail, full, |ui, expanded| {
-            if !expanded {
-                self.rail(ui, &mut out);
+            let fill = if expanded { pal.sidebar } else { pal.rail };
+            let mut content = |ui: &mut Ui| {
+                if !expanded {
+                    self.rail(ui, &mut out);
+                } else {
+                    self.sidebar(ui, &tree, &mut out);
+                }
+            };
+            if evergreen_look {
+                let (w, h) = (ui.available_width(), ui.available_height());
+                egui::Frame::new().fill(fill).corner_radius(CornerRadius::from(pal.shape().card)).stroke(Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
+                    ui.set_min_size(vec2(w - 2.0, h - 2.0));
+                    ui.set_max_width(w - 2.0);
+                    content(ui);
+                });
             } else {
-                self.sidebar(ui, &tree, &mut out);
+                content(ui);
             }
             // (the line round the panel, over its edge and taking no room)
-            let edge = ui.clip_rect();
-            ui.painter().with_clip_rect(ctx.content_rect()).rect_stroke(edge, 0, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
+            if !evergreen_look {
+                let edge = ui.clip_rect();
+                ui.painter().with_clip_rect(ctx.content_rect()).rect_stroke(edge, 0, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
+            }
         });
 
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(pal.window)).show(ui, |ui| {
+        let page_pad = pal.shape().page_pad;
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(pal.window).inner_margin(egui::Margin::symmetric(page_pad as i8, 0))).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
+            if own && !self.design.top_strip() {
+                self.title_strip(ui);
+            }
             let tabs = self.tabs_for(&sel);
             let current = if tabs.contains(&self.tab) { self.tab } else { tabs[0] };
             // a console kept open on another tab doesn't hold the mouse
@@ -12807,7 +13719,7 @@ impl eframe::App for App {
             let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop-files")));
             let r = ctx.content_rect();
             p.rect_filled(r, 0.0, Color32::from_black_alpha(150));
-            p.rect_stroke(r.shrink(14.0), CornerRadius::from(12.0), Stroke::new(2.0_f32, pal.accent), egui::StrokeKind::Middle);
+            p.rect_stroke(r.shrink(14.0), crate::theme::round(12.0), Stroke::new(2.0_f32, pal.accent), egui::StrokeKind::Middle);
             p.text(r.center(), Align2::CENTER_CENTER, text, FontId::proportional(18.0), Color32::WHITE);
         }
         // the console's thread follows its screen closely only while it's shown
@@ -12952,7 +13864,7 @@ pub(crate) fn text_field(ui: &mut Ui, pal: &Pal, text: &mut String, width: f32, 
     let pad = egui::Margin::from(egui::vec2(7.0, ((FIELD_HEIGHT - row) / 2.0).max(0.0)));
     let edit = ui.add_sized([width, FIELD_HEIGHT], egui::TextEdit::singleline(text).password(password).frame(egui::Frame::NONE.inner_margin(pad)));
     let stroke = Stroke::new(1.0_f32, if edit.has_focus() { pal.accent } else { pal.border_strong });
-    ui.painter().set(bg, egui::epaint::RectShape::new(edit.rect, CornerRadius::from(5.0), pal.input, stroke, egui::StrokeKind::Middle));
+    ui.painter().set(bg, egui::epaint::RectShape::new(edit.rect, crate::theme::round(5.0), pal.input, stroke, egui::StrokeKind::Middle));
     edit
 }
 
@@ -12982,12 +13894,12 @@ pub(crate) fn tick(ui: &mut Ui, pal: &Pal, on: &mut bool, text: impl Into<egui::
         if *on {
             // a touch lighter under the mouse
             let fill = if hovered { pal.accent.lerp_to_gamma(Color32::WHITE, 0.15) } else { pal.accent };
-            p.rect(b, CornerRadius::from(4.0), fill, Stroke::NONE, egui::StrokeKind::Middle);
+            p.rect(b, crate::theme::round(4.0), fill, Stroke::NONE, egui::StrokeKind::Middle);
             let at = |x: f32, y: f32| pos2(b.left() + x * SIZE, b.top() + y * SIZE);
             p.add(egui::Shape::line(vec![at(0.25, 0.52), at(0.43, 0.70), at(0.76, 0.31)], Stroke::new(2.0_f32, pal.on_accent)));
         } else {
             let line = if hovered { pal.accent } else { pal.grey };
-            p.rect(b.shrink(0.75), CornerRadius::from(4.0), pal.input, Stroke::new(1.5_f32, line), egui::StrokeKind::Middle);
+            p.rect(b.shrink(0.75), crate::theme::round(4.0), pal.input, Stroke::new(1.5_f32, line), egui::StrokeKind::Middle);
         }
         if let Some(g) = galley {
             p.galley(pos2(b.right() + GAP, rect.center().y - g.size().y / 2.0), g, pal.ink);
@@ -13004,7 +13916,7 @@ pub(crate) fn search_box(ui: &mut Ui, pal: &Pal, text: &mut String, hint: &str, 
     let pad = egui::Margin::from(egui::vec2(8.0, 6.0));
     let edit = ui.add_sized([width, row + 12.0], egui::TextEdit::singleline(text).hint_text(hint).frame(egui::Frame::NONE.inner_margin(pad)));
     let stroke = Stroke::new(1.0_f32, if edit.has_focus() { pal.accent } else { pal.border_strong });
-    ui.painter().set(bg, egui::epaint::RectShape::new(edit.rect, CornerRadius::from(6.0), pal.input, stroke, egui::StrokeKind::Middle));
+    ui.painter().set(bg, egui::epaint::RectShape::new(edit.rect, crate::theme::round(6.0), pal.input, stroke, egui::StrokeKind::Middle));
     edit
 }
 
@@ -13041,7 +13953,7 @@ pub(crate) fn dialog_button_response(ui: &mut Ui, pal: &Pal, glyph: &str, label:
         Look::Danger => egui::Button::new("").fill(pal.red),
         _ => egui::Button::new("").fill(pal.accent),
     };
-    let resp = ui.add_enabled(enabled, b.min_size(vec2((content + 28.0).max(80.0), FIELD_HEIGHT)).corner_radius(CornerRadius::from(5.0)));
+    let resp = ui.add_enabled(enabled, b.min_size(vec2((content + 28.0).max(80.0), FIELD_HEIGHT)).corner_radius(crate::theme::round(5.0)));
     let (text, icon) = if filled {
         (pal.on_accent, pal.on_accent)
     } else if enabled {
@@ -13061,6 +13973,41 @@ pub(crate) fn dialog_button_response(ui: &mut Ui, pal: &Pal, glyph: &str, label:
 }
 
 /// How wide a labelled toolbar button is.
+/// One of the buttons of `tool_items`.
+struct ToolItem {
+    op: &'static str,
+    label: &'static str,
+    enabled: bool,
+    active: bool,
+    /// How soon its label gives way to its icon alone when the toolbar is tight (1 first).
+    rank: u8,
+    tip: String,
+    intent: Intent,
+    badge: Badge,
+}
+
+/// What is drawn on a button's corner: a dot (something waits), or how many need attention.
+enum Badge {
+    None,
+    Dot(Color32),
+    Count(String, Color32),
+}
+
+fn paint_badge(ui: &Ui, badge: &Badge, dot_at: egui::Pos2, count_at: egui::Pos2, pal: &Pal) {
+    match badge {
+        Badge::None => {}
+        Badge::Dot(c) => {
+            ui.painter().circle_filled(dot_at, 4.0, *c);
+        }
+        Badge::Count(text, c) => {
+            let g = ui.painter().layout_no_wrap(text.clone(), FontId::new(10.0, FontFamily::Name("bold".into())), Color32::WHITE);
+            let pill = Rect::from_center_size(count_at, vec2((g.size().x + 8.0).max(15.0), 15.0));
+            ui.painter().rect(pill, crate::theme::round(7.5), *c, Stroke::new(1.5_f32, pal.toolbar), egui::StrokeKind::Middle);
+            ui.painter().galley(pill.center() - g.size() / 2.0, g, Color32::WHITE);
+        }
+    }
+}
+
 fn tool_width(ui: &Ui, label: &str) -> f32 {
     32.0 + ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(13.0), Color32::WHITE).size().x + 10.0
 }
@@ -13555,14 +14502,14 @@ enum Ticked {
 fn paint_tick_box(p: &egui::Painter, b: Rect, state: Ticked, hot: bool, pal: &Pal) {
     match state {
         Ticked::None => {
-            p.rect_stroke(b, CornerRadius::from(4.0), Stroke::new(1.2_f32, if hot { pal.ink_soft } else { pal.border_strong }), egui::StrokeKind::Middle);
+            p.rect_stroke(b, crate::theme::round(4.0), Stroke::new(1.2_f32, if hot { pal.ink_soft } else { pal.border_strong }), egui::StrokeKind::Middle);
         }
         Ticked::All => {
-            p.rect_filled(b, CornerRadius::from(4.0), pal.accent);
+            p.rect_filled(b, crate::theme::round(4.0), pal.accent);
             paint_glyph(p, b.shrink(1.0), "check", pal.on_accent);
         }
         Ticked::Some => {
-            p.rect_filled(b, CornerRadius::from(4.0), pal.accent);
+            p.rect_filled(b, crate::theme::round(4.0), pal.accent);
             p.line_segment([pos2(b.min.x + 4.0, b.center().y), pos2(b.max.x - 4.0, b.center().y)], Stroke::new(2.0_f32, pal.on_accent));
         }
     }
@@ -13598,6 +14545,29 @@ fn usage_bar(p: &egui::Painter, r: Rect, frac: f32, pal: &Pal) {
     }
 }
 
+/// A ring: a track with `share` (0 to 1) of it drawn over, from the top round clockwise.
+fn paint_ring(p: &egui::Painter, c: egui::Pos2, radius: f32, width: f32, share: f32, col: Color32, pal: &Pal) {
+    paint_ring_parts(p, c, radius, width, &[(share as f64, col)], pal.track);
+}
+
+/// A VM's tile in Evergreen's Home: its name and a status dot, filled with the accent while it runs,
+/// gray while it is off.
+fn vm_tile(p: &egui::Painter, r: Rect, v: &VmInfo, hover: bool, pal: &Pal) {
+    let running = v.power == PowerState::Running;
+    let fill = if running { pal.art_fill } else { pal.stripe };
+    p.rect(r, CornerRadius::from(12.0), if hover { pal.hover } else { fill }, Stroke::new(1.0_f32, if running { pal.accent.gamma_multiply(0.5) } else { pal.border }), egui::StrokeKind::Middle);
+    let col = match v.power {
+        PowerState::Running => pal.green,
+        PowerState::Suspended => pal.blue,
+        _ => pal.red,
+    };
+    p.circle_filled(pos2(r.min.x + 16.0, r.center().y), 4.0, col);
+    let mut job = egui::text::LayoutJob::simple_singleline(v.name.clone(), FontId::proportional(12.5), if running { pal.ink } else { pal.ink_soft });
+    job.wrap = egui::text::TextWrapping { max_width: r.width() - 34.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+    let g = p.layout_job(job);
+    p.galley(pos2(r.min.x + 28.0, r.center().y - g.size().y / 2.0), g, pal.ink);
+}
+
 /// A Home section's small heading.
 fn home_title(ui: &mut Ui, text: &str, pad: f32, pal: &Pal) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
@@ -13616,6 +14586,15 @@ fn status_color(status: &str, pal: &Pal) -> Color32 {
 /// The width of the small arrow next to Shut Down and Reboot that opens their Force menu.
 /// A compact flat button's size (an icon alone, its name as its tip).
 const SQUARE: egui::Vec2 = vec2(32.0, 30.0);
+
+/// The side menu: its width, its narrow width (icons only), and a row's height.
+const MENU_WIDTH: f32 = 196.0;
+const MENU_NARROW: f32 = 60.0;
+const MENU_ROW: f32 = 41.0;
+/// Under this window width the menu shows its icons only.
+const MENU_NARROW_BELOW: f32 = 1240.0;
+/// The strip along the top of a page where the app draws the window's buttons.
+const STRIP: f32 = 34.0;
 /// The size of every button at the tab row's end (power, Take Snapshot, Copy, Delete, Restart,
 /// Shut Down, the keyboard): room for an icon and a menu's arrow.
 const TOOL_BTN: egui::Vec2 = vec2(46.0, 30.0);
@@ -13727,7 +14706,7 @@ fn copy_command(ui: &mut Ui, pal: &Pal, command: &str) {
         let w = (ui.available_width() - button_w - 6.0).max(120.0);
         egui::Frame::new()
             .fill(if pal.dark { Color32::from_rgb(15, 16, 19) } else { Color32::from_rgb(250, 250, 251) })
-            .corner_radius(CornerRadius::from(5.0))
+            .corner_radius(crate::theme::round(5.0))
             .inner_margin(egui::Margin::from(egui::vec2(8.0, 5.0)))
             .line(Stroke::new(1.0_f32, pal.border))
             .show(ui, |ui| {
@@ -13774,7 +14753,7 @@ fn copy_link_at(ui: &mut Ui, pal: &Pal, at: Rect, label: &str, command: &str, ti
     let hit = Rect::from_min_size(pos2(at.min.x - 2.0, y - 11.0), vec2(copy_link_width(ui, label) + 4.0, 22.0));
     let resp = ui.interact(hit, ui.scope_id().with(("copy-link", command)), Sense::click()).on_hover_text(format!("{}.\n\n{}", tip, command)).on_hover_cursor(egui::CursorIcon::PointingHand);
     if resp.hovered() {
-        ui.painter().rect_filled(hit, CornerRadius::from(5.0), pal.hover);
+        ui.painter().rect_filled(hit, crate::theme::round(5.0), pal.hover);
     }
     paint_glyph(ui.painter(), Rect::from_center_size(pos2(at.min.x + 7.0, y), vec2(14.0, 14.0)), glyph, col);
     ui.painter().galley(pos2(at.min.x + 20.0, y - g.size().y / 2.0), g, col);
@@ -13819,7 +14798,7 @@ fn power_row(ui: &mut Ui, pal: &Pal, i: usize, ok: bool, out: &mut Vec<Intent>) 
     let a = &ACTIONS[i];
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), if ok { Sense::click() } else { Sense::hover() });
     if ok && resp.hovered() {
-        ui.painter().rect_filled(r, CornerRadius::from(5.0), pal.hover);
+        ui.painter().rect_filled(r, crate::theme::round(5.0), pal.hover);
     }
     paint_tool(ui.painter(), Rect::from_min_size(r.min + vec2(4.0, 5.0), vec2(20.0, 20.0)), a.op, ok, pal);
     let ink = if ok { pal.ink } else { pal.ink_faint };
@@ -13845,12 +14824,12 @@ fn console_button(ui: &mut Ui, pal: &Pal, on: bool, label: &str) -> egui::Respon
     let hot = resp.hovered();
     let fill = if hot { Color32::from_rgb(44, 48, 56) } else { Color32::from_rgb(16, 18, 22) };
     let ink = Color32::from_rgb(242, 244, 247);
-    p.rect_filled(pill, CornerRadius::from(7.0), fill);
+    p.rect_filled(pill, crate::theme::round(7.0), fill);
     if on {
-        p.rect_stroke(pill.expand(1.0), CornerRadius::from(8.0), Stroke::new(2.0_f32, pal.accent), egui::StrokeKind::Middle);
+        p.rect_stroke(pill.expand(1.0), crate::theme::round(8.0), Stroke::new(2.0_f32, pal.accent), egui::StrokeKind::Middle);
     } else if pal.dark {
         // (an edge, to stand out on a dark toolbar)
-        p.rect_stroke(pill, CornerRadius::from(7.0), Stroke::new(1.0_f32, Color32::from_white_alpha(28)), egui::StrokeKind::Middle);
+        p.rect_stroke(pill, crate::theme::round(7.0), Stroke::new(1.0_f32, Color32::from_white_alpha(28)), egui::StrokeKind::Middle);
     }
     let font = FontId::new(13.0, FontFamily::Monospace);
     let text = p.layout_no_wrap(label.into(), font, ink);
@@ -13913,7 +14892,7 @@ pub(super) fn actions_menu_tip(ui: &mut Ui, pal: &Pal, tip: &str, add: impl FnOn
         (false, false) => 0.12,
         (false, true) => 0.22,
     });
-    ui.painter().set(slot, egui::epaint::RectShape::filled(pill, CornerRadius::from(7.0), fill));
+    ui.painter().set(slot, egui::epaint::RectShape::filled(pill, crate::theme::round(7.0), fill));
     let p = ui.painter();
     let font = FontId::new(13.0, FontFamily::Name("bold".into()));
     let text = p.layout_no_wrap("Actions".into(), font, pal.ink);
@@ -13934,7 +14913,7 @@ pub(super) fn actions_menu_tip(ui: &mut Ui, pal: &Pal, tip: &str, add: impl FnOn
 pub(super) fn glyph_button_small(ui: &mut Ui, pal: &Pal, glyph: &str, tip: &str) -> bool {
     let (r, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
     if resp.hovered() {
-        ui.painter().rect_filled(r, CornerRadius::from(6.0), pal.hover);
+        ui.painter().rect_filled(r, crate::theme::round(6.0), pal.hover);
     }
     paint_glyph(ui.painter(), Rect::from_center_size(r.center(), vec2(13.0, 13.0)), glyph, pal.ink_soft);
     resp.on_hover_text(tip).clicked()
@@ -13969,9 +14948,9 @@ fn tool_button(ui: &mut Ui, op: &str, label: &str, enabled: bool, active: bool, 
     let (rect, mut resp) = ui.allocate_exact_size(vec2(w, SQUARE.y), sense);
     let p = ui.painter();
     if enabled && resp.hovered() {
-        p.rect_filled(rect, CornerRadius::from(6.0), pal.hover);
+        p.rect_filled(rect, crate::theme::round(6.0), pal.hover);
     } else if active {
-        p.rect_filled(rect, CornerRadius::from(6.0), pal.nav_on);
+        p.rect_filled(rect, crate::theme::round(6.0), pal.nav_on);
     }
     if compact {
         paint_tool(p, Rect::from_center_size(rect.center(), vec2(22.0, 22.0)), op, enabled, pal);
@@ -13983,14 +14962,35 @@ fn tool_button(ui: &mut Ui, op: &str, label: &str, enabled: bool, active: bool, 
     resp
 }
 
+/// A row of the side menu: its icon, then its name (the icon alone when `narrow`).
+fn menu_row(ui: &mut Ui, pal: &Pal, op: &str, label: &str, enabled: bool, active: bool, narrow: bool) -> egui::Response {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), MENU_ROW), sense);
+    let inner = r.shrink2(vec2(8.0, 2.0));
+    let shape = pal.shape();
+    if active {
+        ui.painter().rect_filled(inner, CornerRadius::from(shape.control), pal.sel);
+    } else if enabled && resp.hovered() {
+        ui.painter().rect_filled(inner, CornerRadius::from(shape.control), pal.hover);
+    }
+    let ink = if !enabled { pal.ink_faint } else if active { pal.sel_ink } else { pal.icon };
+    let row_pal = Pal { icon: ink, ..*pal };
+    let ic = Rect::from_center_size(if narrow { r.center() } else { pos2(r.min.x + 28.0 + 11.0, r.center().y) }, vec2(22.0, 22.0));
+    paint_tool_glyph(ui.painter(), ic, op, enabled, &row_pal);
+    if !narrow {
+        ui.painter().text(pos2(r.min.x + 60.0, r.center().y), Align2::LEFT_CENTER, label, FontId::proportional(14.0), ink);
+    }
+    resp
+}
+
 /// A square icon-only button (used for the sidebar toggle).
 fn icon_button(ui: &mut Ui, op: &str, pal: &Pal, enabled: bool, active: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(32.0, 30.0), Sense::click());
     let p = ui.painter();
     if resp.hovered() {
-        p.rect_filled(rect, CornerRadius::from(6.0), pal.hover);
+        p.rect_filled(rect, crate::theme::round(6.0), pal.hover);
     } else if active {
-        p.rect_filled(rect, CornerRadius::from(6.0), pal.nav_on);
+        p.rect_filled(rect, crate::theme::round(6.0), pal.nav_on);
     }
     paint_tool(p, Rect::from_center_size(rect.center(), vec2(22.0, 22.0)), op, enabled, pal);
     resp
@@ -14001,7 +15001,7 @@ fn chevron_button(ui: &mut Ui, pal: &Pal, left: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(24.0, 26.0), Sense::click());
     let p = ui.painter();
     if resp.hovered() {
-        p.rect_filled(rect, CornerRadius::from(5.0), pal.hover);
+        p.rect_filled(rect, crate::theme::round(5.0), pal.hover);
     }
     let c = rect.center();
     let s = Stroke::new(1.6_f32, pal.ink_soft);
@@ -14019,7 +15019,7 @@ fn unfold_button(ui: &mut Ui, pal: &Pal, more: bool, enabled: bool) -> egui::Res
     let (rect, resp) = ui.allocate_exact_size(vec2(24.0, 28.0), if enabled { Sense::click() } else { Sense::hover() });
     let p = ui.painter();
     if enabled && resp.hovered() {
-        p.rect_filled(rect, CornerRadius::from(5.0), pal.hover);
+        p.rect_filled(rect, crate::theme::round(5.0), pal.hover);
     }
     let c = rect.center();
     let s = Stroke::new(1.6_f32, if enabled { pal.ink_soft } else { pal.ink_faint });
@@ -14049,10 +15049,10 @@ fn rail_icon(ui: &mut Ui, pal: &Pal, icon: RailIcon, active: bool) -> egui::Resp
         pal.rail
     };
     if active || resp.hovered() {
-        p.rect_filled(rect, CornerRadius::from(7.0), bg);
+        p.rect_filled(rect, crate::theme::round(7.0), bg);
     }
     if active {
-        p.rect_filled(Rect::from_min_size(pos2(rect.min.x - 5.0, rect.min.y + 8.0), vec2(3.0, 18.0)), CornerRadius::from(1.5), pal.accent);
+        p.rect_filled(Rect::from_min_size(pos2(rect.min.x - 5.0, rect.min.y + 8.0), vec2(3.0, 18.0)), crate::theme::round(1.5), pal.accent);
     }
     match icon {
         RailIcon::Icon(k) => paint_icon(p, Rect::from_center_size(rect.center(), vec2(16.0, 16.0)), k, pal, bg),
@@ -14174,6 +15174,7 @@ pub(crate) fn config_dir() -> Option<std::path::PathBuf> {
 
 struct Settings {
     theme: ThemeMode,
+    design: Design,
     sidebar_open: bool,
     /// The interface's size, 1.0 being the system's own (Settings, or Ctrl + / Ctrl -).
     zoom: f32,
@@ -14196,8 +15197,13 @@ struct Settings {
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { theme: ThemeMode::System, sidebar_open: true, zoom: 1.0, updates: false, betas: false, repair: true, clipboard: true, view_only: true, window: None, place: None }
+        Settings { theme: ThemeMode::System, design: Design::Nebula, sidebar_open: true, zoom: 1.0, updates: false, betas: false, repair: true, clipboard: true, view_only: true, window: None, place: None }
     }
+}
+
+/// The saved design (Nebula until another is chosen).
+pub(crate) fn saved_design() -> Design {
+    load_settings().design
 }
 
 /// The saved View only choice (on until it's turned off).
@@ -14218,6 +15224,7 @@ fn settings_from(text: &str) -> Settings {
         if let Some((k, v)) = line.split_once('=') {
             match k.trim() {
                 "theme" => s.theme = ThemeMode::parse(v).unwrap_or(s.theme),
+                "design" => s.design = Design::parse(v).unwrap_or(s.design),
                 "sidebar" => s.sidebar_open = v.trim() != "folded",
                 "updates" => s.updates = v.trim() == "on",
                 "betas" => s.betas = v.trim() == "on",
@@ -14236,14 +15243,19 @@ fn settings_from(text: &str) -> Settings {
     s
 }
 
+/// The settings file's text.
+fn settings_text(s: &Settings) -> String {
+    let on = |b: bool| if b { "on" } else { "off" };
+    let text = format!("theme={}\ndesign={}\nsidebar={}\nzoom={:.2}\nupdates={}\nbetas={}\nrepair={}\nclipboard={}\nview_only={}\n", s.theme.as_str(), s.design.as_str(), if s.sidebar_open { "open" } else { "folded" }, s.zoom, on(s.updates), on(s.betas), on(s.repair), on(s.clipboard), on(s.view_only));
+    let window = s.window.map(|(w, h)| format!("window={}x{}\n", w.round(), h.round())).unwrap_or_default();
+    let place = s.place.map(|p| format!("place={}\n", p.text())).unwrap_or_default();
+    text + &window + &place
+}
+
 fn save_settings(s: &Settings) {
     let Some(dir) = config_dir() else { return };
     let _ = std::fs::create_dir_all(&dir);
-    let on = |b: bool| if b { "on" } else { "off" };
-    let text = format!("theme={}\nsidebar={}\nzoom={:.2}\nupdates={}\nbetas={}\nrepair={}\nclipboard={}\nview_only={}\n", s.theme.as_str(), if s.sidebar_open { "open" } else { "folded" }, s.zoom, on(s.updates), on(s.betas), on(s.repair), on(s.clipboard), on(s.view_only));
-    let window = s.window.map(|(w, h)| format!("window={}x{}\n", w.round(), h.round())).unwrap_or_default();
-    let place = s.place.map(|p| format!("place={}\n", p.text())).unwrap_or_default();
-    let _ = std::fs::write(dir.join("settings.txt"), text + &window + &place);
+    let _ = std::fs::write(dir.join("settings.txt"), settings_text(s));
 }
 
 /// The least the window can be, in points (egui's pixels at zoom 1.0): wide enough that nothing
@@ -14587,15 +15599,49 @@ mod tests {
     /// its choice keeps it.
     #[test]
     fn a_window_saved_smaller_than_the_least_opens_at_the_least() {
-        let small = settings_from("window=900x600\nzoom=1.00\n");
+        let small = settings_from("design=original\nwindow=900x600\nzoom=1.00\n");
         assert_eq!(opening_from(&small).0, [1430.0, 740.0]);
         // one wider than the least is kept, and the least follows the zoom
-        assert_eq!(opening_from(&settings_from("window=1600x900\n")).0, [1600.0, 900.0]);
-        let big = settings_from("window=1500x800\nzoom=1.50\n");
+        assert_eq!(opening_from(&settings_from("design=original\nwindow=1600x900\n")).0, [1600.0, 900.0]);
+        let big = settings_from("design=original\nwindow=1500x800\nzoom=1.50\n");
         assert_eq!(opening_from(&big).0, [2145.0, 1110.0]);
         assert_eq!(opening_from(&big).2, [2145.0, 1110.0]);
         // none saved: as wide as the least, tall enough for Settings
-        assert_eq!(opening_from(&Settings::default()).0, [1430.0, 940.0]);
+        assert_eq!(opening_from(&settings_from("design=original\n")).0, [1430.0, 940.0]);
+    }
+
+    /// Nebula is the default, and every design opens at the same size (and can't be made
+    /// smaller than the same least), as a window of 0.2.0 did.
+    #[test]
+    fn nebula_is_the_default_and_every_design_opens_at_one_size() {
+        assert_eq!(Settings::default().design, Design::Nebula);
+        assert_eq!(settings_from("").design, Design::Nebula);
+        assert_eq!(settings_from("design=original\n").design, Design::Original);
+        assert_eq!(settings_from("design=nonsense\n").design, Design::Nebula);
+        assert_eq!(settings_from("design=side\n").design, Design::Nebula); // (an unknown value is the default, not an error)
+        for d in Design::ALL {
+            assert_eq!(Design::parse(d.as_str()), Some(d));
+            assert_eq!(settings_from(&format!("design={}\n", d.as_str())).design, d);
+        }
+        for d in ["nebula", "original"] {
+            let saved = settings_from(&format!("design={}\n", d));
+            assert_eq!(opening_from(&saved).0, [1430.0, 940.0]);
+            assert_eq!(opening_from(&settings_from(&format!("design={}\nwindow=900x600\n", d))).0, [1430.0, 740.0]);
+        }
+    }
+
+    /// What is saved is what is read back, for every design and theme: the choice made in
+    /// Settings is still there after the app is closed and opened again.
+    #[test]
+    fn the_design_the_theme_and_the_size_survive_a_save_and_a_read() {
+        for d in Design::ALL {
+            for t in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::System] {
+                let saved = Settings { design: d, theme: t, window: Some((1530.0, 990.0)), ..Settings::default() };
+                let read = settings_from(&settings_text(&saved));
+                assert_eq!((read.design, read.theme, read.window), (d, t, Some((1530.0, 990.0))));
+            }
+            assert_eq!(Design::parse(d.as_str()), Some(d));
+        }
     }
 
     #[test]

@@ -40,8 +40,7 @@ in **Settings**: **Mount storage again when it's found unmounted**.
 
 ## The window
 
-The window can't be made smaller than 1430 x 740, so nothing is cut off (the Console
-and Terminal buttons, the toolbar's names). On a screen too small for that, such as a
+The window can't be made smaller than 1430 x 740, so nothing is cut off (the Console and Terminal buttons, the toolbar's names). On a screen too small for that, such as a
 1366-pixel laptop screen, the smallest size is what the screen holds. A window saved
 smaller by an earlier version opens at that size.
 
@@ -52,7 +51,28 @@ Wayland; other Wayland desktops, GNOME for one, choose the place themselves.
 Two monitors were tried on KDE with Wayland; X11 was tried with one screen; Windows has
 not been tried.
 
-The window's title bar follows the light or dark theme chosen in **Settings**, not the
+## The design
+
+**Settings**, **Appearance**, **Design** sets how the whole window looks; it changes at
+once and is kept, and so is **Theme** (Light, Dark, System). There are four designs, each in light and dark:
+
+- **Nebula** (the default): the buttons in a menu down the left side (icons only on a small
+  screen), round cards, and rings for shares of a whole.
+- **Ember**: square and compact, a strip along the top with the search, a row of
+  buttons under it, lines between the areas, figures in the monospace font, a status line at the
+  bottom, and blocks for shares of a whole.
+- **Evergreen**: everything floats as rounded cards on the page, with a round bar of buttons under the top.
+- **Original**: the look of earlier versions, the buttons across the top.
+
+Every design has the same buttons and pages. Nebula, Ember and Evergreen draw the title
+bar themselves: drag it to move the window, double-click it to maximize or restore, and drag an
+edge or corner to resize. Original keeps the desktop's own title bar.
+
+Where the app draws the title bar, there is no system window menu on a right-click, and
+on Windows the drag-to-the-edge snapping is the system's only where it reaches a frameless
+window.
+
+With Original, the window's title bar follows the light or dark theme chosen in **Settings**, not the
 desktop's.
 
 On Linux, text selected in the app (in a text field, not in a password field and not in

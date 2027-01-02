@@ -10,7 +10,7 @@ use crate::isolib::{advanced, failure_panel, mount_trouble, note, segmented, Fai
 use crate::model::NfsStorage;
 use crate::newvm::alert;
 use crate::theme::Pal;
-use eframe::egui::{self, pos2, vec2, Align2, FontId, Rect, CornerRadius, Sense};
+use eframe::egui::{self, pos2, vec2, Align2, FontId, Rect, Sense};
 use std::time::Duration;
 
 pub enum StorageAction {
@@ -277,7 +277,7 @@ impl StorageDialog {
                 let (server, paths) = (x.server.clone(), paths.clone());
                 let now = NfsStorage::parts(&self.location).1;
                 let outer = egui::Margin { left: indent.round() as i8, ..Default::default() };
-                egui::Frame::new().outer_margin(outer).corner_radius(CornerRadius::from(6.0)).inner_margin(egui::Margin::from(3.0)).line(egui::Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
+                egui::Frame::new().outer_margin(outer).corner_radius(crate::theme::round(6.0)).inner_margin(egui::Margin::from(3.0)).line(egui::Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         // about four rows, then it scrolls
                         egui::ScrollArea::vertical().max_height(108.0).auto_shrink([false, true]).show(ui, |ui| {
@@ -286,7 +286,7 @@ impl StorageDialog {
                                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
                                 let on = *p == now;
                                 if on || resp.hovered() {
-                                    ui.painter().rect_filled(r, CornerRadius::from(4.0), if on { pal.nav_on } else { pal.hover });
+                                    ui.painter().rect_filled(r, crate::theme::round(4.0), if on { pal.nav_on } else { pal.hover });
                                 }
                                 crate::icons::paint_glyph(ui.painter(), Rect::from_center_size(pos2(r.min.x + 14.0, r.center().y), vec2(14.0, 14.0)), "folder", pal.ink_soft);
                                 ui.painter().text(pos2(r.min.x + 30.0, r.center().y), Align2::LEFT_CENTER, p, FontId::proportional(13.0), pal.ink);

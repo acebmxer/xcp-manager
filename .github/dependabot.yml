@@ -29,6 +29,11 @@ updates:
       crates:
         patterns: ["*"]
         update-types: ["patch"]
+    # wgpu is raised together with eframe, by hand: a new major version of it alone can't work with
+    # the eframe we use (egui-wgpu needs one matching wgpu version).
+    ignore:
+      - dependency-name: "wgpu"
+        update-types: ["version-update:semver-major"]
     commit-message:
       prefix: "chore(deps)"
     labels:

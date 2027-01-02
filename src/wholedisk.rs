@@ -27,7 +27,7 @@ use crate::model::*;
 use crate::newvm::alert;
 use crate::reconnect::{soft, step};
 use crate::theme::Pal;
-use eframe::egui::{self, pos2, vec2, Align2, FontId, Key, Rect, CornerRadius, Sense, Stroke, Ui};
+use eframe::egui::{self, pos2, vec2, Align2, FontId, Key, Rect, Sense, Stroke, Ui};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -493,9 +493,9 @@ fn disk_row(ui: &mut Ui, pal: &Pal, name: &str, size: i64, sub: &str, on: bool, 
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), if enabled { Sense::click() } else { Sense::hover() });
     let p = ui.painter();
     if on {
-        p.rect(r, CornerRadius::from(6.0), pal.hover, Stroke::new(1.0_f32, pal.accent), egui::StrokeKind::Middle);
+        p.rect(r, crate::theme::round(6.0), pal.hover, Stroke::new(1.0_f32, pal.accent), egui::StrokeKind::Middle);
     } else if enabled && resp.hovered() {
-        p.rect_filled(r, CornerRadius::from(6.0), pal.hover);
+        p.rect_filled(r, crate::theme::round(6.0), pal.hover);
     }
     let at = pos2(r.min.x + 17.0, r.center().y);
     if on {

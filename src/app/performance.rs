@@ -242,7 +242,7 @@ fn card_choice(ui: &mut Ui, pal: &Pal, name: &str, detail: &str, on: bool) -> bo
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let p = ui.painter();
     if resp.hovered() {
-        p.rect_filled(r, CornerRadius::from(6.0), pal.hover);
+        p.rect_filled(r, crate::theme::round(6.0), pal.hover);
     }
     if on {
         paint_glyph(p, Rect::from_center_size(pos2(r.min.x + 13.0, r.center().y), vec2(14.0, 14.0)), "check", pal.accent);
@@ -269,7 +269,7 @@ pub(super) fn segmented(ui: &mut Ui, pal: &Pal, labels: &[String], current: usiz
     let widths: Vec<f32> = labels.iter().map(|l| ui.painter().layout_no_wrap(l.clone(), font.clone(), pal.ink).size().x + 28.0).collect();
     let (r, _) = ui.allocate_exact_size(vec2(widths.iter().sum::<f32>() + 6.0, 34.0), Sense::hover());
     let p = ui.painter().clone();
-    p.rect(r, CornerRadius::from(9.0), pal.surface, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
+    p.rect(r, crate::theme::round(9.0), pal.surface, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
     let mut x = r.min.x + 3.0;
     let mut out = None;
     for (i, (label, w)) in labels.iter().zip(&widths).enumerate() {
@@ -277,9 +277,9 @@ pub(super) fn segmented(ui: &mut Ui, pal: &Pal, labels: &[String], current: usiz
         let resp = ui.interact(b, ui.scope_id().with(("segmented", i, label.as_str())), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         let on = i == current;
         if on {
-            p.rect_filled(b, CornerRadius::from(7.0), pal.accent);
+            p.rect_filled(b, crate::theme::round(7.0), pal.accent);
         } else if resp.hovered() {
-            p.rect_filled(b, CornerRadius::from(7.0), pal.hover);
+            p.rect_filled(b, crate::theme::round(7.0), pal.hover);
         }
         let (f, col) = if on { (FontId::new(13.0, FontFamily::Name("bold".into())), pal.on_accent) } else { (font.clone(), pal.ink_soft) };
         p.text(b.center(), Align2::CENTER_CENTER, label, f, col);
@@ -366,7 +366,7 @@ fn chart_card(ui: &mut Ui, pal: &Pal, w: f32, c: &Chart, times: &[i64], span: Sp
         let b = Rect::from_min_size(pos2(title.max.x + 10.0, title_y - 12.0), vec2(g.size().x + 34.0, 24.0));
         let resp = ui.interact(b, ui.scope_id().with(("pick", c.title.as_str())), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         let open = egui::Popup::is_id_open(ui.ctx(), resp.id.with("pop"));
-        p.rect(b, CornerRadius::from(7.0), if resp.hovered() || open { pal.hover } else { pal.input }, Stroke::new(1.0_f32, if open { pal.accent } else { pal.border_strong }), egui::StrokeKind::Middle);
+        p.rect(b, crate::theme::round(7.0), if resp.hovered() || open { pal.hover } else { pal.input }, Stroke::new(1.0_f32, if open { pal.accent } else { pal.border_strong }), egui::StrokeKind::Middle);
         p.galley(pos2(b.min.x + 10.0, b.center().y - g.size().y / 2.0), g, pal.ink);
         let v = pos2(b.max.x - 13.0, b.center().y);
         p.add(egui::Shape::line(vec![v + vec2(-4.0, -2.0), v + vec2(0.0, 2.0), v + vec2(4.0, -2.0)], Stroke::new(1.5_f32, pal.ink_soft)));
@@ -453,7 +453,7 @@ fn chart_card(ui: &mut Ui, pal: &Pal, w: f32, c: &Chart, times: &[i64], span: Sp
                 let when = if matches!(span, Span::Week | Span::Year) { fmt_day(t, local_offset(t)) } else { fmt_point(t, span, local_offset(t)) };
                 let (g, _) = fit(&p, &format!("No records before {}", when), FontId::proportional(if mini { 11.0 } else { 12.0 }), pal.ink_soft, gap.width() - 16.0);
                 let at = gap.center() - g.size() / 2.0;
-                p.rect_filled(Rect::from_min_size(at, g.size()).expand2(vec2(5.0, 2.0)), CornerRadius::from(4.0), fill);
+                p.rect_filled(Rect::from_min_size(at, g.size()).expand2(vec2(5.0, 2.0)), crate::theme::round(4.0), fill);
                 p.galley(at, g, pal.ink_soft);
             }
         }
@@ -547,8 +547,8 @@ fn chart_card(ui: &mut Ui, pal: &Pal, w: f32, c: &Chart, times: &[i64], span: Sp
     let b = Rect::from_min_size(pos2(left, plot.min.y + 2.0), size);
     let screen = ui.ctx().content_rect();
     let b = b.translate(vec2((screen.max.x - 4.0 - b.max.x).min(0.0), (screen.max.y - 4.0 - b.max.y).min(0.0)));
-    lp.add(egui::epaint::Shadow { offset: [0, 6], blur: 18, spread: 0, color: Color32::from_black_alpha(if pal.dark { 110 } else { 40 }) }.as_shape(b, CornerRadius::from(9.0)));
-    lp.rect(b, CornerRadius::from(9.0), pal.input, Stroke::new(1.0_f32, pal.border_strong), egui::StrokeKind::Middle);
+    lp.add(egui::epaint::Shadow { offset: [0, 6], blur: 18, spread: 0, color: Color32::from_black_alpha(if pal.dark { 110 } else { 40 }) }.as_shape(b, crate::theme::round(9.0)));
+    lp.rect(b, crate::theme::round(9.0), pal.input, Stroke::new(1.0_f32, pal.border_strong), egui::StrokeKind::Middle);
     let mut y = b.min.y + 9.0;
     let th = time.size().y;
     lp.galley(pos2(b.min.x + 11.0, y), time, pal.ink_soft);

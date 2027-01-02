@@ -878,7 +878,7 @@ impl UpgradeDialog {
                     }
                 });
                 if self.eua_open {
-                    egui::Frame::new().fill(pal.surface).corner_radius(egui::CornerRadius::from(6.0)).inner_margin(egui::Margin::from(10.0)).line(egui::Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
+                    egui::Frame::new().fill(pal.surface).corner_radius(crate::theme::round(6.0)).inner_margin(egui::Margin::from(10.0)).line(egui::Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
                         egui::ScrollArea::vertical().id_salt("eua").max_height(180.0).auto_shrink([false, true]).show(ui, |ui| {
                             ui.add(egui::Label::new(egui::RichText::new(eua).size(12.0).color(pal.ink_soft)).wrap());
                         });
@@ -902,7 +902,7 @@ fn before_you_start(ui: &mut Ui, pal: &Pal) {
         "By itself: copy the ISO's files out, as they are on it (the hidden .treeinfo too), to a web (HTTP), FTP or NFS server every server reaches. By hand: a USB stick, DVD or virtual media with the ISO, for each server in turn.",
         "Each server takes 20 to 40 minutes. Until all are done, don't copy, export or change VMs' disks.",
     ];
-    egui::Frame::new().fill(pal.surface).corner_radius(egui::CornerRadius::from(8.0)).inner_margin(egui::Margin::from(egui::vec2(14.0, 10.0))).line(egui::Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
+    egui::Frame::new().fill(pal.surface).corner_radius(crate::theme::round(8.0)).inner_margin(egui::Margin::from(egui::vec2(14.0, 10.0))).line(egui::Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 5.0;
         for t in points {
