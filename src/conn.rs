@@ -8839,7 +8839,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let host = |r: &str, addr: &str, master: bool| HostInfo { rref: r.into(), address: addr.into(), is_master: master, live: true, ..Default::default() };
-        let c = RealConnection::new(&format!("127.0.0.1:{}", port), "root", "x");
+        let c = RealConnection::new(&format!("127.0.0.1:{}", port), "root", &crate::test_support::password());
         let mut hosts = vec![host("a", "127.0.0.1", true), host("b", "127.0.0.2", false)];
         c.knock_hosts(&mut hosts);
         assert!(!hosts[1].unreachable, "one miss isn't enough");
@@ -8847,7 +8847,7 @@ mod tests {
         assert!(hosts[1].unreachable && !hosts[0].unreachable);
         assert!(!hosts[1].is_up() && hosts[0].is_up());
         // when even the coordinator doesn't answer here, only the pool's word counts
-        let c = RealConnection::new(&format!("127.0.0.1:{}", port), "root", "x");
+        let c = RealConnection::new(&format!("127.0.0.1:{}", port), "root", &crate::test_support::password());
         let mut hosts = vec![host("a", "127.0.0.2", true), host("b", "127.0.0.2", false)];
         for _ in 0..3 {
             c.knock_hosts(&mut hosts);
@@ -8930,7 +8930,7 @@ mod tests {
     #[ignore]
     fn lost_contact_live() {
         let addr = std::env::var("SVM_FAKE_XAPI").expect("SVM_FAKE_XAPI");
-        let c = RealConnection::new(&addr, "root", "x");
+        let c = RealConnection::new(&addr, "root", &crate::test_support::password());
         let p = Progress::new();
         watch(&p);
         let t = Instant::now();
@@ -8944,7 +8944,7 @@ mod tests {
     /// answers read, and what goes wrong said in words.
     #[test]
     fn a_servers_packages_are_listed_through_its_plugin() {
-        let c = RealConnection::new("127.0.0.1", "root", "x");
+        let c = RealConnection::new("127.0.0.1", "root", &crate::test_support::password());
         let asked: Arc<Mutex<Vec<(String, Vec<Value>)>>> = Default::default();
         let a = asked.clone();
         *c.fake.lock().unwrap() = Some(Arc::new(move |method: &str, args: &[Value]| -> Result<Value, ApiError> {
@@ -8977,7 +8977,7 @@ mod tests {
     /// what it printed is cut to its last line; View only refuses it.
     #[test]
     fn a_servers_updates_are_installed_through_its_plugin() {
-        let c = RealConnection::new("127.0.0.1", "root", "x");
+        let c = RealConnection::new("127.0.0.1", "root", &crate::test_support::password());
         let asked: Arc<Mutex<Vec<(String, Vec<Value>)>>> = Default::default();
         let a = asked.clone();
         *c.fake.lock().unwrap() = Some(Arc::new(move |method: &str, args: &[Value]| -> Result<Value, ApiError> {
@@ -9092,7 +9092,7 @@ mod tests {
             return;
         };
         crate::pins::forget("127.0.0.1");
-        let c = RealConnection::new(&format!("127.0.0.1:{}", port), "root", "x");
+        let c = RealConnection::new(&format!("127.0.0.1:{}", port), "root", &crate::test_support::password());
         assert_eq!(val_str(&c.call("VM.get_uuid", vec![json!("OpaqueRef:vm")], 10_000).unwrap()), "OpaqueRef:x", "the first certificate is taken");
         let first = crate::pins::pinned("127.0.0.1").expect("pinned");
         // the server now shows another one: nothing is sent, and the owner is asked
@@ -9110,7 +9110,7 @@ mod tests {
 
     #[test]
     fn a_vm_running_already_is_started() {
-        let c = RealConnection::new("127.0.0.1", "root", "x");
+        let c = RealConnection::new("127.0.0.1", "root", &crate::test_support::password());
         // (what it says it is when looked at, and how starting it goes)
         let starts = |state: &'static str, now: Option<&'static str>| {
             let asked: Arc<Mutex<Vec<String>>> = Default::default();
@@ -9141,7 +9141,7 @@ mod tests {
     #[test]
     fn a_server_late_from_its_restart_is_waited_for() {
         // (dead for its first ten looks, then back with a new start time)
-        let c = RealConnection::new("127.0.0.1", "root", "x");
+        let c = RealConnection::new("127.0.0.1", "root", &crate::test_support::password());
         let looks = Arc::new(AtomicU64::new(0));
         let l = looks.clone();
         *c.fake.lock().unwrap() = Some(Arc::new(move |method: &str, _: &[Value]| -> Result<Value, ApiError> {
@@ -9174,7 +9174,7 @@ mod tests {
 
     #[test]
     fn ssh_is_switched_through_the_api_in_the_order_that_ends_with_the_old_timeout() {
-        let c = RealConnection::new("127.0.0.1", "root", "x");
+        let c = RealConnection::new("127.0.0.1", "root", &crate::test_support::password());
         let calls: Arc<Mutex<Vec<String>>> = Default::default();
         let k = calls.clone();
         *c.fake.lock().unwrap() = Some(Arc::new(move |method: &str, args: &[Value]| -> Result<Value, ApiError> {
@@ -9191,13 +9191,13 @@ mod tests {
         c.ssh_set("OpaqueRef:h", false, 600).unwrap();
         assert_eq!(calls.lock().unwrap()[2..], ["host.set_ssh_enabled_timeout 900", "host.enable_ssh", "host.disable_ssh", "host.set_ssh_enabled_timeout 600"]);
         // (SSH is used as root only: for another login nothing is switched)
-        let other = RealConnection::new("127.0.0.1", "operator", "x");
+        let other = RealConnection::new("127.0.0.1", "operator", &crate::test_support::password());
         assert_eq!(other.ssh_enabled("OpaqueRef:h"), None);
     }
 
     #[test]
     fn a_version_without_the_ssh_calls_says_so_by_having_no_answer() {
-        let c = RealConnection::new("127.0.0.1", "root", "x");
+        let c = RealConnection::new("127.0.0.1", "root", &crate::test_support::password());
         *c.fake.lock().unwrap() = Some(Arc::new(|_: &str, _: &[Value]| Err(ApiError { code: "MESSAGE_METHOD_UNKNOWN".into(), details: vec!["host.get_ssh_enabled".into()] })));
         assert_eq!(c.ssh_enabled("OpaqueRef:h"), None);
     }
@@ -9205,7 +9205,7 @@ mod tests {
     #[test]
     fn alert_tokens_go_in_a_secret_for_a_helper_that_reads_them_there() {
         use crate::helper::{Channel, Settings, CHANNELS_SECRET, KEY, VM_KEY};
-        let c = RealConnection::new("127.0.0.1", "root", "x");
+        let c = RealConnection::new("127.0.0.1", "root", &crate::test_support::password());
         let oc: Arc<Mutex<Map<String, Value>>> = Default::default();
         let secrets: Arc<Mutex<Vec<(String, Option<String>)>>> = Default::default(); // uuid, value (None: destroyed)
         let (o, sx) = (oc.clone(), secrets.clone());
@@ -9305,7 +9305,7 @@ mod tests {
     /// The same on a pool: which calls are made, and that none ever touches the disk itself.
     #[test]
     fn whole_disks_on_a_pool() {
-        let c = RealConnection::new("127.0.0.1", "root", "x");
+        let c = RealConnection::new("127.0.0.1", "root", &crate::test_support::password());
         let log: Arc<Mutex<Vec<(String, Vec<Value>)>>> = Default::default();
         // (its drives' VBDs, whether plugging one fails, and whether the storage is there already)
         let state: Arc<Mutex<(Vec<String>, bool, bool)>> = Default::default();
@@ -9405,7 +9405,7 @@ mod tests {
 
     #[test]
     fn an_advisor_fix_does_only_what_it_showed() {
-        let c = RealConnection::new("127.0.0.1", "root", "x");
+        let c = RealConnection::new("127.0.0.1", "root", &crate::test_support::password());
         let log: Arc<Mutex<Vec<(String, Vec<Value>)>>> = Default::default();
         let l = log.clone();
         *c.fake.lock().unwrap() = Some(Arc::new(move |method: &str, args: &[Value]| -> Result<Value, ApiError> {
@@ -9455,7 +9455,7 @@ mod tests {
     #[ignore]
     fn from_template_live() {
         let addr = std::env::var("SVM_FAKE_XAPI").expect("SVM_FAKE_XAPI");
-        let c = RealConnection::new(&addr, "root", "x");
+        let c = RealConnection::new(&addr, "root", &crate::test_support::password());
         let spec = NewVm { name: "ubuntuOS-test".into(), template: "OpaqueRef:tpl".into(), vcpus: 2, cores_per_socket: 2, memory: 2 * GB, sr: "OpaqueRef:sr".into(), from_template: true, keep_nics: true, description: "test".into(), ..Default::default() };
         let tr = Trace::default();
         let made = c.create_vm(&spec, &tr);
@@ -9469,7 +9469,7 @@ mod tests {
     #[ignore]
     fn edit_vm_live() {
         let addr = std::env::var("SVM_FAKE_XAPI").expect("SVM_FAKE_XAPI");
-        let c = RealConnection::new(&addr, "root", "x");
+        let c = RealConnection::new(&addr, "root", &crate::test_support::password());
         let gb = 1024 * 1024 * 1024;
         for ch in [
             VmChange::Name("x".into()),
@@ -9732,7 +9732,7 @@ mod tests {
             log: vec![],
             made: 0,
         }));
-        let c = RealConnection::new("127.0.0.1", "root", "x");
+        let c = RealConnection::new("127.0.0.1", "root", &crate::test_support::password());
         let p = pool.clone();
         let answer = move |method: &str, args: &[Value]| -> Result<Value, ApiError> {
             let mut p = p.lock().unwrap();
@@ -10217,7 +10217,7 @@ mod tests {
     #[test]
     fn name_answers_while_logging_in() {
         // 192.0.2.1 is a documentation address: nothing answers there, like a server that's off
-        let c = Arc::new(RealConnection::new("192.0.2.1", "root", "x"));
+        let c = Arc::new(RealConnection::new("192.0.2.1", "root", &crate::test_support::password()));
         let worker = c.clone();
         let started = Instant::now();
         let job = std::thread::spawn(move || worker.fetch(60_000));

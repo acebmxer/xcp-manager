@@ -168,13 +168,17 @@ class UI:
         for line in textwrap.wrap(text, 74):
             print("          " + self.dim(line))
 
-    def ask(self, prompt, default="", secret=False, check=None, keep_hint=None):
+    def question(self, prompt, default, keep_hint):
+        """What a question shows: the prompt, and the answer Enter takes (or `keep_hint`)."""
+        hint = keep_hint if keep_hint is not None else default
+        return "        " + self.cyan("?") + " " + prompt + (self.dim(" [%s]" % hint) if hint else "") + ": "
+
+    def ask(self, prompt, default="", check=None, keep_hint=None):
         """A typed answer: Enter takes the default; `check` says what's wrong with one, if anything."""
         while True:
-            hint = keep_hint if keep_hint is not None else default
-            shown = "        " + self.cyan("?") + " " + prompt + (self.dim(" [%s]" % hint) if hint else "") + ": "
+            shown = self.question(prompt, default, keep_hint)
             try:
-                answer = getpass.getpass(shown) if secret else input(shown)
+                answer = input(shown)
             except EOFError:
                 print()
                 raise KeyboardInterrupt
@@ -182,6 +186,22 @@ class UI:
             why = check(answer) if check else None
             if not why:
                 return answer
+            self.fail(why)
+
+    def ask_secret(self, prompt, default="", check=None, keep_hint=None):
+        """`ask` for a password or a token: what's typed isn't shown. (Its own loop, so that what a
+        secret question returns never shares a variable with the plain answers: an address, a user.)"""
+        while True:
+            shown = self.question(prompt, default, keep_hint)
+            try:
+                secret = getpass.getpass(shown)
+            except EOFError:
+                print()
+                raise KeyboardInterrupt
+            secret = secret.strip() or default
+            why = check(secret) if check else None
+            if not why:
+                return secret
             self.fail(why)
 
     def yes(self, prompt, default=True):
@@ -597,6 +617,8 @@ class PoolError(Exception):
 
 def unverified_context():
     ctx = ssl.create_default_context()
+    # (no older than TLS 1.2, whatever Python's own default is; the certificate is read, not trusted)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
     return ctx
@@ -2881,7 +2903,7 @@ def setup_pool(n, total, conf, sec):
     address = ui.ask("Server address", (p.get("hosts") or [""])[0], check=ask_address)
     user = ui.ask("User", p.get("user") or "root")
     had = bool(sec.get("pool_password")) and address in (p.get("hosts") or [])
-    password = ui.ask("Password", sec.get("pool_password", "") if had else "", secret=True, keep_hint="Enter keeps the saved one" if had else "", check=lambda v: None if v else "type the password")
+    password = ui.ask_secret("Password", sec.get("pool_password", "") if had else "", keep_hint="Enter keeps the saved one" if had else "", check=lambda v: None if v else "type the password")
 
     pins = set(p.get("pins") or [])
 
@@ -3343,7 +3365,7 @@ def subscription_token(sec):
             ui.warn("Stopped.")
         except Exception as e:
             ui.fail("The sign-in didn't work: " + short_error(e))
-    return ui.ask("Paste the token (Enter: no Claude for now)", "", secret=True, check=lambda v: None if not v or (v.startswith("sk-ant-") and len(v) > 30) else "the token starts with sk-ant-")
+    return ui.ask_secret("Paste the token (Enter: no Claude for now)", "", check=lambda v: None if not v or (v.startswith("sk-ant-") and len(v) > 30) else "the token starts with sk-ant-")
 
 
 def setup_claude(n, total, conf, sec):
@@ -3374,7 +3396,7 @@ def setup_claude(n, total, conf, sec):
         sec.pop("anthropic_api_key", None)
     elif c["auth"] == "api":
         had = bool(sec.get("anthropic_api_key"))
-        key = ui.ask("API key (console.anthropic.com → API keys)", sec.get("anthropic_api_key", ""), secret=True, keep_hint="Enter keeps the saved one" if had else "", check=lambda v: None if v.startswith("sk-ant-") else "the key starts with sk-ant-")
+        key = ui.ask_secret("API key (console.anthropic.com → API keys)", sec.get("anthropic_api_key", ""), keep_hint="Enter keeps the saved one" if had else "", check=lambda v: None if v.startswith("sk-ant-") else "the key starts with sk-ant-")
         if key != sec.get("anthropic_api_key"):
             try:
                 ui.spin("Checking the key", lambda: Claude(dict(conf, claude=dict(c, auth="api")), {"anthropic_api_key": key}).check())

@@ -16,7 +16,7 @@
 //! Closed, it goes on in the background (Activities); Reconnect… on the storage shows it again,
 //! and it comes back by itself when a server needs freeing.
 
-use crate::app::{dialog_button, dialog_buttons, dialog_window, field_label, flat_button, text_field, Look};
+use crate::app::{dialog_button, dialog_buttons, dialog_window, field_label, flat_button, text_field, FieldKind, Look};
 use crate::conn::{Connection, Live, LiveServer, ReconnectLive, Stage, Step, SLOW_SECS};
 use crate::console::ConsoleView;
 use crate::icons::paint_glyph;
@@ -340,7 +340,7 @@ impl ReconnectDialog {
         }
         ui.horizontal(|ui| {
             field_label(ui, "New address:", 92.0);
-            let r = ui.add_enabled_ui(!busy, |ui| text_field(ui, pal, &mut self.address, 220.0, false)).inner;
+            let r = ui.add_enabled_ui(!busy, |ui| text_field(ui, pal, &mut self.address, 220.0, FieldKind::Plain)).inner;
             if std::mem::take(&mut self.focus) {
                 r.request_focus();
             }

@@ -4,6 +4,7 @@
 
 ### Added
 
+- Version 0.4.1 changes nothing you can see. The certificate it reads to pin a server never uses a TLS version older than 1.2, and setup asks for a password or a token through its own function (`ask_secret`) so typed secrets don't share a variable with other answers, which is what GitHub's code scanning read as a possible leak.
 - The app's Helper page can Stop the helper (the VM keeps running; its checks, alerts and starting
   of VMs in order are paused until Start), Reinstall it (the same release is put in again, settings
   kept) and Unregister it (the service is turned off; the app clears what the helper left in the

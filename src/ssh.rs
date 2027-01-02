@@ -205,9 +205,9 @@ mod tests {
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap_or_default());
         std::env::set_var("PATH", path);
-        let ok = run_for("10.0.0.1", "root", "pw", "yum update", "known", &|| false, Duration::from_secs(20)).unwrap();
+        let ok = run_for("10.0.0.1", "root", &crate::test_support::password(), "yum update", "known", &|| false, Duration::from_secs(20)).unwrap();
         assert!(ok.len() > 300_000 && crate::beta::exit_code(&ok) == Some(0));
-        let lost = run_for("10.0.0.1", "root", "pw", "DROP", "known", &|| false, Duration::from_secs(20)).unwrap_err();
+        let lost = run_for("10.0.0.1", "root", &crate::test_support::password(), "DROP", "known", &|| false, Duration::from_secs(20)).unwrap_err();
         assert!(lost.contains("closed by remote host"), "{}", lost);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -2,7 +2,7 @@
 //! Backup (its own system, in a .xbk file), the Server Status Report (its logs and settings, as
 //! XCP-ng's support asks for them) and Change Root Password (the pool's).
 
-use crate::app::{dialog_button, dialog_buttons, dialog_window, field_label, text_field, Look};
+use crate::app::{dialog_button, dialog_buttons, dialog_window, field_label, text_field, FieldKind, Look};
 use crate::model::*;
 use crate::theme::Pal;
 use crate::xva::{downloads, expand, free_space, tilde};
@@ -135,7 +135,7 @@ impl BackupDialog {
             ui.horizontal(|ui| {
                 field_label(ui, if self.restore { "Backup file:" } else { "Save as:" }, LABEL);
                 let w = ui.available_width() - 108.0;
-                text_field(ui, pal, &mut self.path, w, false);
+                text_field(ui, pal, &mut self.path, w, FieldKind::Plain);
                 if dialog_button(ui, pal, "folder", "Browse…", Look::Plain, true) {
                     action = ToolAction::Browse;
                 }
@@ -253,7 +253,7 @@ impl ReportDialog {
             ui.horizontal(|ui| {
                 field_label(ui, "Save in:", LABEL);
                 let w = ui.available_width() - 108.0;
-                text_field(ui, pal, &mut self.folder, w, false);
+                text_field(ui, pal, &mut self.folder, w, FieldKind::Plain);
                 if dialog_button(ui, pal, "folder", "Browse…", Look::Plain, true) {
                     action = ToolAction::Browse;
                 }
@@ -328,7 +328,7 @@ impl PasswordDialog {
                 for (label, value) in [("Current:", &mut self.old), ("New password:", &mut self.new), ("New, again:", &mut self.again)] {
                     ui.horizontal(|ui| {
                         field_label(ui, label, LABEL);
-                        let r = text_field(ui, pal, value, w, true);
+                        let r = text_field(ui, pal, value, w, FieldKind::Secret);
                         if self.focus && label == "Current:" {
                             r.request_focus();
                             self.focus = false;

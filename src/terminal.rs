@@ -8,7 +8,7 @@
 //! The session goes on while another tab or VM is shown, and ends with Close Terminal, `exit`,
 //! the VM going off or the app closing.
 
-use crate::app::{dialog_button, dialog_button_response, text_field, tick, Look};
+use crate::app::{dialog_button, dialog_button_response, text_field, FieldKind, tick, Look};
 use crate::sshkey::{KeyLogin, TempKey};
 use crate::sshswitch::{Hold, Note};
 use crate::termlogins::{self, Saved, Secrets};
@@ -745,7 +745,7 @@ impl TerminalView {
                 ui.add_space(12.0);
                 let hint = "Address";
                 ui.label(egui::RichText::new(hint).size(12.0).color(pal.ink_soft));
-                let a = text_field(ui, pal, &mut self.address, 380.0, false);
+                let a = text_field(ui, pal, &mut self.address, 380.0, FieldKind::Plain);
                 if self.address.is_empty() {
                     ui.label(egui::RichText::new("No address is known for it: install its guest tools, or type its address.").size(12.0).color(pal.ink_faint));
                 }
@@ -764,7 +764,7 @@ impl TerminalView {
                 let (u, picked) = ui
                     .horizontal(|ui| {
                         let room = if self.saved.is_empty() { 380.0 } else { 270.0 };
-                        let u = text_field(ui, pal, &mut self.user, room, false);
+                        let u = text_field(ui, pal, &mut self.user, room, FieldKind::Plain);
                         (u, if self.saved.is_empty() { None } else { self.saved_ui(ui, pal) })
                     })
                     .inner;
@@ -778,7 +778,7 @@ impl TerminalView {
                 }
                 ui.add_space(8.0);
                 ui.label(egui::RichText::new("Password").size(12.0).color(pal.ink_soft));
-                let p = text_field(ui, pal, &mut self.password, 380.0, true);
+                let p = text_field(ui, pal, &mut self.password, 380.0, FieldKind::Secret);
                 ui.add_space(8.0);
                 self.key_ui(ui, pal, view_only);
                 let keychain = self.keychain != Some(false);
@@ -876,7 +876,7 @@ impl TerminalView {
             ui.label(egui::RichText::new(format!("Key: {} ({}).", self.key_name, with)).size(12.0).color(pal.ink_faint));
             ui.add_space(6.0);
             ui.label(egui::RichText::new("Key passphrase (leave empty if it has none)").size(12.0).color(pal.ink_soft));
-            text_field(ui, pal, &mut self.passphrase, 380.0, true);
+            text_field(ui, pal, &mut self.passphrase, 380.0, FieldKind::Secret);
         }
         // (a cancelled chooser says nothing)
         if self.form_problem.as_deref() == Some("") {
@@ -1519,7 +1519,8 @@ mod tests {
         std::fs::write(&fake, "#!/bin/sh\necho \"ARGS:$*\"\necho \"ENV:$SVM_ASKPASS_SECRET\"\nexit 3\n").unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::env::set_var("PATH", format!("{}:{}", dir.display(), std::env::var("PATH").unwrap_or_default()));
-        let mut s = Session::start("10.0.0.5", "root", "s3cret-pw", None, &egui::Context::default(), (24, 80)).unwrap();
+        let secret = crate::test_support::opaque("s3cret-pw");
+        let mut s = Session::start("10.0.0.5", "root", &secret, None, &egui::Context::default(), (24, 80)).unwrap();
         let began = Instant::now();
         while s.ended().is_none() && began.elapsed() < Duration::from_secs(10) {
             std::thread::sleep(Duration::from_millis(20));
@@ -1528,8 +1529,8 @@ mod tests {
         let text = s.text();
         let args = text.lines().find(|l| l.starts_with("ARGS:")).unwrap_or("");
         assert!(args.contains("-l root -- 10.0.0.5") && args.contains("vms_known_hosts"), "{}", text);
-        assert!(!args.contains("s3cret-pw"), "{}", args);
-        assert!(text.contains("ENV:s3cret-pw"), "{}", text);
+        assert!(!args.contains(&secret), "{}", args);
+        assert!(text.contains(&format!("ENV:{}", secret)), "{}", text);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1572,7 +1573,7 @@ mod tests {
         }
         assert_eq!(s.ended(), Some(0), "{}", s.text());
         // (a wrong password: ssh ends with 255, and the reason is said)
-        let mut bad = Session::start("127.0.0.1", &user, "not-the-password", None, &egui::Context::default(), (24, 80)).unwrap();
+        let mut bad = Session::start("127.0.0.1", &user, &crate::test_support::opaque("not-the-password"), None, &egui::Context::default(), (24, 80)).unwrap();
         let began = Instant::now();
         while bad.ended().is_none() && began.elapsed() < Duration::from_secs(20) {
             std::thread::sleep(Duration::from_millis(50));

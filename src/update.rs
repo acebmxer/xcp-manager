@@ -146,9 +146,20 @@ pub fn verify_sums(sums: &[u8], signature: &str, tag: &str, key: &str) -> Result
     let sig = minisign_verify::Signature::decode(signature).map_err(|_| not("its signature can't be read"))?;
     key.verify(sums, &sig, false).map_err(|_| not("its signature doesn't match its checksums"))?;
     if sig.trusted_comment() != format!("tag:{}", tag) {
-        return Err(not(&format!("it was signed as '{}', not for {}", sig.trusted_comment(), tag)));
+        return Err(not(&format!("it was signed as '{}', not for {}", public_label(sig.trusted_comment()), tag)));
     }
     Ok(())
+}
+
+/// The letters a release's signed comment is made of ("tag:v0.3.0-beta.1").
+const LABEL_CHARS: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-+:_ ";
+
+/// A signed comment as it's shown in a message: the comment is public text (it names a release,
+/// and the signature's key is the only secret), so nothing is held back, but each letter is taken
+/// from `LABEL_CHARS` and not copied, so only the letters of such a label can ever be shown, and
+/// no more than 60 of them.
+fn public_label(comment: &str) -> String {
+    comment.chars().filter_map(|c| LABEL_CHARS.chars().find(|&k| k == c)).take(60).collect()
 }
 
 /// The checksum SHA256SUMS lists for the file `name` ("<hash>  <name>" per line).

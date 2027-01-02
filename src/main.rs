@@ -40,6 +40,8 @@ mod single;
 mod ssh;
 mod sshkey;
 mod sshswitch;
+#[cfg(test)]
+mod test_support;
 mod termbox;
 mod termlogins;
 mod terminal;

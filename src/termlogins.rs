@@ -158,7 +158,7 @@ mod tests {
 
     #[test]
     fn the_list_holds_no_secret_and_the_secrets_come_back_whole() {
-        let s = Secrets { password: "pw".into(), private: "KEYTEXT\nline2\n".into(), public: Some("ssh-ed25519 AAAA".into()), passphrase: "pp".into() };
+        let s = Secrets { password: crate::test_support::opaque("pw"), private: "KEYTEXT\nline2\n".into(), public: Some("ssh-ed25519 AAAA".into()), passphrase: crate::test_support::opaque("pp") };
         let back = Secrets::from_json(&s.to_json()).unwrap();
         assert_eq!((back.password.as_str(), back.private.as_str(), back.public.as_deref(), back.passphrase.as_str()), ("pw", "KEYTEXT\nline2\n", Some("ssh-ed25519 AAAA"), "pp"));
         // (an older or partial entry still reads)

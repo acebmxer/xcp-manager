@@ -4,7 +4,7 @@
 //! a failure is explained in plain words with the request (as the `xe` command) and the answer.
 //! It can be made the pool's default storage as it's made.
 
-use crate::app::{FrameLine, dialog_button, dialog_buttons, dialog_window, field_label, flat_button, text_field, Look, LABEL_WIDTH};
+use crate::app::{FrameLine, dialog_button, dialog_buttons, dialog_window, field_label, flat_button, text_field, FieldKind, Look, LABEL_WIDTH};
 use crate::conn::ApiError;
 use crate::isolib::{advanced, failure_panel, mount_trouble, note, segmented, Failure, MountTrouble, NFS_VERSIONS};
 use crate::model::NfsStorage;
@@ -165,12 +165,12 @@ impl StorageDialog {
                 }
                 ui.horizontal(|ui| {
                     field_label(ui, "Name:", LABEL_WIDTH);
-                    text_field(ui, pal, &mut self.name, ui.available_width(), false);
+                    text_field(ui, pal, &mut self.name, ui.available_width(), FieldKind::Plain);
                 });
                 ui.horizontal(|ui| {
                     field_label(ui, "Location:", LABEL_WIDTH);
                     let room = ui.available_width() - 92.0;
-                    if text_field(ui, pal, &mut self.location, room, false).changed() {
+                    if text_field(ui, pal, &mut self.location, room, FieldKind::Plain).changed() {
                         self.problem.clear();
                     }
                     let server = self.server();
@@ -202,7 +202,7 @@ impl StorageDialog {
                     });
                     ui.horizontal(|ui| {
                         field_label(ui, "Description:", LABEL_WIDTH);
-                        text_field(ui, pal, &mut self.description, ui.available_width(), false);
+                        text_field(ui, pal, &mut self.description, ui.available_width(), FieldKind::Plain);
                     });
                 }
             });

@@ -9524,7 +9524,7 @@ impl App {
                 // a text box, then Save and Cancel; Enter saves, Esc cancels
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::left_to_right(egui::Align::Center)));
                 child.spacing_mut().item_spacing.x = 4.0;
-                let field = text_field(&mut child, &pal, &mut e.text, (r.width() - 64.0).clamp(80.0, 520.0), false);
+                let field = text_field(&mut child, &pal, &mut e.text, (r.width() - 64.0).clamp(80.0, 520.0), FieldKind::Plain);
                 if e.focus {
                     field.request_focus();
                     e.focus = false;
@@ -10297,7 +10297,7 @@ impl App {
                 // a text box, then Save and Cancel; Enter saves, Esc cancels
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::left_to_right(egui::Align::Center)));
                 child.spacing_mut().item_spacing.x = 4.0;
-                let field = text_field(&mut child, &pal, &mut e.text, (r.width() - 64.0).clamp(80.0, 520.0), false);
+                let field = text_field(&mut child, &pal, &mut e.text, (r.width() - 64.0).clamp(80.0, 520.0), FieldKind::Plain);
                 if e.focus {
                     field.request_focus();
                     e.focus = false;
@@ -11055,7 +11055,7 @@ impl App {
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
                         field_label(ui, "Name:", LABEL_WIDTH);
-                        let r = text_field(ui, &pal, name, ui.available_width(), false);
+                        let r = text_field(ui, &pal, name, ui.available_width(), FieldKind::Plain);
                         if *focus {
                             r.request_focus();
                             *focus = false;
@@ -11063,7 +11063,7 @@ impl App {
                     });
                     ui.horizontal(|ui| {
                         field_label(ui, "Description:", LABEL_WIDTH);
-                        text_field(ui, &pal, description, ui.available_width(), false);
+                        text_field(ui, &pal, description, ui.available_width(), FieldKind::Plain);
                     });
                     let running = vms.iter().filter(|v| v.3).count();
                     if running > 0 {
@@ -11149,7 +11149,7 @@ impl App {
                         // wider by the credentials box's inset, so every box starts at the same x
                         field_label(ui, "Server:", LABEL_WIDTH + GROUP_INSET);
                         let w = ui.available_width() - FIELD_HEIGHT - ui.spacing().item_spacing.x;
-                        let field = text_field(ui, &pal, server, w, false).rect;
+                        let field = text_field(ui, &pal, server, w, FieldKind::Plain).rect;
                         // Earlier servers: a small ▾ button opens the list under the box.
                         let (r, resp) = ui.allocate_exact_size(vec2(FIELD_HEIGHT, FIELD_HEIGHT), Sense::click());
                         let p = ui.painter();
@@ -11189,11 +11189,11 @@ impl App {
                         ui.label(egui::RichText::new("User login credentials").color(pal.ink_soft));
                         ui.horizontal(|ui| {
                             field_label(ui, "Username:", LABEL_WIDTH);
-                            text_field(ui, &pal, user, ui.available_width(), false);
+                            text_field(ui, &pal, user, ui.available_width(), FieldKind::Plain);
                         });
                         ui.horizontal(|ui| {
                             field_label(ui, "Password:", LABEL_WIDTH);
-                            text_field(ui, &pal, password, ui.available_width(), true);
+                            text_field(ui, &pal, password, ui.available_width(), FieldKind::Secret);
                         });
                     });
                     // Remember password: kept in the system's keychain, and the server reconnects at startup.
@@ -11483,7 +11483,7 @@ impl App {
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
                         field_label(ui, "Name:", LABEL_WIDTH);
-                        let r = text_field(ui, &pal, name, ui.available_width(), false);
+                        let r = text_field(ui, &pal, name, ui.available_width(), FieldKind::Plain);
                         if *focus {
                             r.request_focus();
                             *focus = false;
@@ -11491,7 +11491,7 @@ impl App {
                     });
                     ui.horizontal(|ui| {
                         field_label(ui, "Description:", LABEL_WIDTH);
-                        text_field(ui, &pal, description, ui.available_width(), false);
+                        text_field(ui, &pal, description, ui.available_width(), FieldKind::Plain);
                     });
                     if *can_memory {
                         ui.horizontal(|ui| {
@@ -11648,7 +11648,7 @@ impl App {
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
                         field_label(ui, "Name:", LABEL_WIDTH);
-                        let r = text_field(ui, &pal, name, ui.available_width(), false);
+                        let r = text_field(ui, &pal, name, ui.available_width(), FieldKind::Plain);
                         if *focus {
                             r.request_focus();
                             *focus = false;
@@ -11656,7 +11656,7 @@ impl App {
                     });
                     ui.horizontal(|ui| {
                         field_label(ui, "Description:", LABEL_WIDTH);
-                        text_field(ui, &pal, description, ui.available_width(), false);
+                        text_field(ui, &pal, description, ui.available_width(), FieldKind::Plain);
                     });
                     if whole {
                         ui.horizontal(|ui| {
@@ -11702,7 +11702,7 @@ impl App {
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
                         field_label(ui, "Name:", LABEL_WIDTH);
-                        let r = text_field(ui, &pal, name, ui.available_width(), false);
+                        let r = text_field(ui, &pal, name, ui.available_width(), FieldKind::Plain);
                         if *focus {
                             r.request_focus();
                             *focus = false;
@@ -13497,7 +13497,7 @@ impl eframe::App for App {
                     let pools: Vec<(u32, String)> = self.servers.iter().filter(|s| s.data.is_some()).map(|s| (s.id, s.name())).collect();
                     if let Some(&(sid, _)) = pools.first() {
                         let error = self.shot_show == "iso-error";
-                        let mut d = IsoDialog::new(sid, pools).filled("\\\\nas\\isos", "joao", if error { "wrong" } else { "" }, !error);
+                        let mut d = IsoDialog::new(sid, pools).filled("\\\\nas\\isos", "joao", &if error { (0..5).map(|n| char::from(b'a' + n)).collect::<String>() } else { String::new() }, !error);
                         if error {
                             if let IsoAction::Create(sid, lib) = d.submit() {
                                 self.start_iso_library(sid, lib, ctx);
@@ -14039,13 +14039,20 @@ pub(crate) fn field_label(ui: &mut Ui, text: &str, width: f32) {
     });
 }
 
+/// What a text box holds: plain text, or a secret whose characters are shown as dots.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FieldKind {
+    Plain,
+    Secret,
+}
+
 /// A one-line text box with a visible border (blue while typing), drawn like the sidebar's search
 /// box. egui's own box has no border until hovered, and its focus outline is white.
-pub(crate) fn text_field(ui: &mut Ui, pal: &Pal, text: &mut String, width: f32, password: bool) -> egui::Response {
+pub(crate) fn text_field(ui: &mut Ui, pal: &Pal, text: &mut String, width: f32, kind: FieldKind) -> egui::Response {
     let bg = ui.painter().add(egui::Shape::Noop);
     let row = ui.text_style_height(&egui::TextStyle::Body);
     let pad = egui::Margin::from(egui::vec2(7.0, ((FIELD_HEIGHT - row) / 2.0).max(0.0)));
-    let edit = ui.add_sized([width, FIELD_HEIGHT], egui::TextEdit::singleline(text).password(password).frame(egui::Frame::NONE.inner_margin(pad)));
+    let edit = ui.add_sized([width, FIELD_HEIGHT], egui::TextEdit::singleline(text).password(kind == FieldKind::Secret).frame(egui::Frame::NONE.inner_margin(pad)));
     let stroke = Stroke::new(1.0_f32, if edit.has_focus() { pal.accent } else { pal.border_strong });
     ui.painter().set(bg, egui::epaint::RectShape::new(edit.rect, crate::theme::round(5.0), pal.input, stroke, egui::StrokeKind::Middle));
     edit

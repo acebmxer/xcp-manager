@@ -2,7 +2,7 @@
 //! tab), one schedule's settings and VMs (New Schedule, Edit), and choosing the schedule some
 //! VMs are on (Schedule…, on the page for the VMs ticked, or a VM's Snapshots tab).
 
-use crate::app::{FrameLine, dialog_button, dialog_buttons, dialog_window, field_label, text_field, Look, LABEL_WIDTH};
+use crate::app::{FrameLine, dialog_button, dialog_buttons, dialog_window, field_label, text_field, FieldKind, Look, LABEL_WIDTH};
 use crate::model::*;
 use crate::newvm::{combo, combo_style};
 use crate::theme::Pal;
@@ -247,7 +247,7 @@ impl ScheduleDialog {
             let x = &mut self.x;
             ui.horizontal(|ui| {
                 field_label(ui, "Name:", LABEL_WIDTH);
-                let r = text_field(ui, pal, &mut x.name, ui.available_width() - 4.0, false);
+                let r = text_field(ui, pal, &mut x.name, ui.available_width() - 4.0, FieldKind::Plain);
                 if self.focus {
                     r.request_focus();
                     self.focus = false;
@@ -349,7 +349,7 @@ impl ScheduleDialog {
             }
             ui.horizontal(|ui| {
                 field_label(ui, "Description:", LABEL_WIDTH);
-                text_field(ui, pal, &mut x.description, ui.available_width() - 4.0, false);
+                text_field(ui, pal, &mut x.description, ui.available_width() - 4.0, FieldKind::Plain);
             });
             ui.add_space(6.0);
             ui.horizontal(|ui| {

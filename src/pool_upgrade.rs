@@ -11,7 +11,7 @@
 //! skipped, so an upgrade that stopped goes on from there when run again. (Updates within a
 //! version are pool_update.rs's.)
 
-use crate::app::{FrameLine, dialog_button, dialog_buttons, dialog_window, field_label, text_field, tick, Look};
+use crate::app::{FrameLine, dialog_button, dialog_buttons, dialog_window, field_label, text_field, FieldKind, tick, Look};
 use crate::conn::{ApiError, Connection, UPGRADE_FILES};
 use crate::checks::{check_row, list_frame, titles_w, Check};
 use crate::model::*;
@@ -829,7 +829,7 @@ impl UpgradeDialog {
                 ui.horizontal(|ui| {
                     field_label(ui, "Address", 62.0);
                     let w = ui.available_width();
-                    let resp = text_field(ui, pal, &mut self.address, w, false);
+                    let resp = text_field(ui, pal, &mut self.address, w, FieldKind::Plain);
                     if self.address.is_empty() {
                         ui.painter().text(resp.rect.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, "http://192.168.1.10/installer/", FontId::proportional(13.0), pal.ink_faint);
                     }
@@ -837,10 +837,10 @@ impl UpgradeDialog {
                 if !self.address.trim().to_lowercase().starts_with("nfs://") {
                     ui.horizontal(|ui| {
                         field_label(ui, "User", 62.0);
-                        text_field(ui, pal, &mut self.user, 150.0, false);
+                        text_field(ui, pal, &mut self.user, 150.0, FieldKind::Plain);
                         ui.add_space(10.0);
                         field_label(ui, "Password", 66.0);
-                        text_field(ui, pal, &mut self.password, 150.0, true);
+                        text_field(ui, pal, &mut self.password, 150.0, FieldKind::Secret);
                         ui.add_space(4.0);
                         ui.label(egui::RichText::new("(if it asks)").size(12.0).color(pal.ink_faint));
                     });
@@ -981,10 +981,10 @@ mod tests {
     #[test]
     fn addresses_made_whole() {
         assert_eq!(full_url(" 192.168.1.10/xs9 ", "", ""), Ok("http://192.168.1.10/xs9/".to_string()));
-        assert_eq!(full_url("FTP://nas/iso/xs9/", "joão", "p@ss word"), Ok("ftp://jo%C3%A3o:p%40ss%20word@nas/iso/xs9/".to_string()));
+        assert_eq!(full_url("FTP://nas/iso/xs9/", "joão", &crate::test_support::opaque("p@ss word")), Ok("ftp://jo%C3%A3o:p%40ss%20word@nas/iso/xs9/".to_string()));
         // NFS takes no user; one typed in the address is kept
-        assert_eq!(full_url("nfs://nas:/export/xs9", "joao", "x"), Ok("nfs://nas:/export/xs9/".to_string()));
-        assert_eq!(full_url("http://me:pw@nas/xs9/", "other", "x"), Ok("http://me:pw@nas/xs9/".to_string()));
+        assert_eq!(full_url("nfs://nas:/export/xs9", "joao", &crate::test_support::password()), Ok("nfs://nas:/export/xs9/".to_string()));
+        assert_eq!(full_url("http://me:pw@nas/xs9/", "other", &crate::test_support::password()), Ok("http://me:pw@nas/xs9/".to_string()));
         assert!(full_url("", "", "").is_err());
         assert!(full_url("smb://nas/xs9", "", "").is_err());
         assert!(full_url("http://", "", "").is_err());

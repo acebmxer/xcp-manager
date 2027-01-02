@@ -5,7 +5,7 @@
 //! template, the boot mode, the CPU layout and a description. From a file (a .xva exported here
 //! or from XenCenter), it's an import: the file's VM, with its name, server, storage and network.
 
-use crate::app::{FrameLine, dialog_button, dialog_buttons, dialog_window, field_label, flat_button, fmt_took, text_field, Look, FIELD_HEIGHT};
+use crate::app::{FrameLine, dialog_button, dialog_buttons, dialog_window, field_label, flat_button, fmt_took, text_field, FieldKind, Look, FIELD_HEIGHT};
 use crate::conn::{ApiError, Progress, Said, Trace, CHECK_SECS, NOT_ANSWERING, NOT_PLUGGED};
 use crate::icons::paint_glyph;
 use crate::model::*;
@@ -1289,7 +1289,7 @@ impl NewVmDialog {
         // Name
         ui.horizontal(|ui| {
             field_label(ui, "Name:", LABEL_WIDTH);
-            if text_field(ui, pal, &mut self.name, ui.available_width(), false).changed() {
+            if text_field(ui, pal, &mut self.name, ui.available_width(), FieldKind::Plain).changed() {
                 self.name_typed = true;
             }
         });
@@ -1503,19 +1503,19 @@ impl NewVmDialog {
                 if !self.ci_host_typed {
                     self.ci.hostname = crate::cloudinit::hostname_for(&self.name);
                 }
-                if text_field(ui, pal, &mut self.ci.hostname, ui.available_width(), false).changed() {
+                if text_field(ui, pal, &mut self.ci.hostname, ui.available_width(), FieldKind::Plain).changed() {
                     self.ci_host_typed = true;
                 }
             });
             ui.horizontal(|ui| {
                 field_label(ui, "User:", LABEL_WIDTH);
-                let r = text_field(ui, pal, &mut self.ci.user, ui.available_width(), false);
+                let r = text_field(ui, pal, &mut self.ci.user, ui.available_width(), FieldKind::Plain);
                 hint(ui, &r, self.ci.user.is_empty(), "to log in with (it gets sudo); none: only the hostname");
             });
             if !self.ci.user.trim().is_empty() {
                 ui.horizontal(|ui| {
                     field_label(ui, "Password:", LABEL_WIDTH);
-                    let r = text_field(ui, pal, &mut self.ci.password, ui.available_width(), true);
+                    let r = text_field(ui, pal, &mut self.ci.password, ui.available_width(), FieldKind::Secret);
                     hint(ui, &r, self.ci.password.is_empty(), "none: an SSH key only");
                 });
                 ui.horizontal_top(|ui| {
@@ -1592,7 +1592,7 @@ impl NewVmDialog {
         }
         ui.horizontal(|ui| {
             field_label(ui, "Name:", LABEL_WIDTH);
-            if text_field(ui, pal, &mut self.name, ui.available_width(), false).changed() {
+            if text_field(ui, pal, &mut self.name, ui.available_width(), FieldKind::Plain).changed() {
                 self.name_typed = true;
             }
         });
@@ -1680,7 +1680,7 @@ impl NewVmDialog {
                             ui.add_space(18.0);
                         }
                         ui.label(label);
-                        end = text_field(ui, pal, value, 52.0, false).rect.max.x;
+                        end = text_field(ui, pal, value, 52.0, FieldKind::Plain).rect.max.x;
                         if !unit.is_empty() {
                             end = ui.label(egui::RichText::new(unit).color(pal.ink_soft)).rect.max.x;
                         }
@@ -1725,7 +1725,7 @@ impl NewVmDialog {
                 });
                 ui.horizontal(|ui| {
                     field_label(ui, "Description:", LABEL_WIDTH);
-                    text_field(ui, pal, &mut self.description, ui.available_width(), false);
+                    text_field(ui, pal, &mut self.description, ui.available_width(), FieldKind::Plain);
                 });
             }
             return;
@@ -1810,7 +1810,7 @@ impl NewVmDialog {
         note(ui, pal, "How the CPUs look to the system. One socket suits nearly everything: Windows 10 and 11 use at most two sockets (Home, one).");
         ui.horizontal(|ui| {
             field_label(ui, "Description:", LABEL_WIDTH);
-            text_field(ui, pal, &mut self.description, ui.available_width(), false);
+            text_field(ui, pal, &mut self.description, ui.available_width(), FieldKind::Plain);
         });
     }
 }

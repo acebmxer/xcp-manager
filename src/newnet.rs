@@ -7,7 +7,7 @@
 //! card's own network's: that goes with the card); and a VLAN's card and tag, while no running VM
 //! has a card on it (the VLAN is made again on every server).
 
-use crate::app::{dialog_button, dialog_buttons, dialog_window, field_label, text_field, Look, LABEL_WIDTH};
+use crate::app::{dialog_button, dialog_buttons, dialog_window, field_label, text_field, FieldKind, Look, LABEL_WIDTH};
 use crate::conn::ApiError;
 use crate::isolib::{advanced, failure_panel, note, segmented, Failure};
 use crate::model::{NetInfo, NetworkEdit, NewNetwork};
@@ -276,7 +276,7 @@ impl NetworkDialog {
                 }
                 ui.horizontal(|ui| {
                     field_label(ui, "Name:", LABEL_WIDTH);
-                    text_field(ui, pal, &mut self.name, ui.available_width(), false);
+                    text_field(ui, pal, &mut self.name, ui.available_width(), FieldKind::Plain);
                 });
                 let pc = self.pool_cards();
                 ui.horizontal(|ui| {
@@ -316,7 +316,7 @@ impl NetworkDialog {
                         });
                         ui.horizontal(|ui| {
                             field_label(ui, "VLAN:", LABEL_WIDTH);
-                            if text_field(ui, pal, &mut self.tag, 90.0, false).changed() {
+                            if text_field(ui, pal, &mut self.tag, 90.0, FieldKind::Plain).changed() {
                                 self.problem.clear();
                             }
                         });
@@ -336,7 +336,7 @@ impl NetworkDialog {
                 }
                 ui.horizontal(|ui| {
                     field_label(ui, "Description:", LABEL_WIDTH);
-                    text_field(ui, pal, &mut self.description, ui.available_width(), false);
+                    text_field(ui, pal, &mut self.description, ui.available_width(), FieldKind::Plain);
                 });
                 note(ui, pal, "For example its addresses: 192.168.10.0/24.");
                 advanced(ui, pal, &mut self.advanced, &format!("MTU {}", self.mtu.trim()));
@@ -344,7 +344,7 @@ impl NetworkDialog {
                     ui.add_enabled_ui(!card_own, |ui| {
                         ui.horizontal(|ui| {
                             field_label(ui, "MTU:", LABEL_WIDTH);
-                            if text_field(ui, pal, &mut self.mtu, 90.0, false).changed() {
+                            if text_field(ui, pal, &mut self.mtu, 90.0, FieldKind::Plain).changed() {
                                 self.problem.clear();
                             }
                         });

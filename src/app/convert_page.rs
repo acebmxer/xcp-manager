@@ -801,7 +801,7 @@ impl App {
         ui.label(egui::RichText::new(heading).size(11.0).color(pal.ink_faint));
         for (k, v) in w.vms.iter_mut().enumerate() {
             ui.horizontal(|ui| {
-                text_field(ui, &pal, &mut v.name, 150.0, false).on_hover_text("Its name on the pool");
+                text_field(ui, &pal, &mut v.name, 150.0, FieldKind::Plain).on_hover_text("Its name on the pool");
                 let shown = pool.templates.iter().find(|t| t.0 == v.template).map(|t| t.1.clone()).unwrap_or_else(|| "Choose a template…".into());
                 combo(&format!("conv-tpl-{}", k), shown, 250.0).height(320.0).show_ui(ui, |ui| {
                     for t in &pool.templates {

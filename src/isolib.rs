@@ -4,7 +4,7 @@
 //! the share right away, and if that fails the dialog explains why in plain words and shows the
 //! request (as the equivalent `xe` command) with the server's answer, ready to copy.
 
-use crate::app::{dialog_button, dialog_buttons, dialog_window, field_label, flat_button, text_field, Look, LABEL_WIDTH};
+use crate::app::{dialog_button, dialog_buttons, dialog_window, field_label, flat_button, text_field, FieldKind, Look, LABEL_WIDTH};
 use crate::conn::ApiError;
 use crate::model::IsoLibrary;
 use crate::theme::Pal;
@@ -169,7 +169,7 @@ impl IsoDialog {
                 if !again {
                     ui.horizontal(|ui| {
                         field_label(ui, "Name:", LABEL_WIDTH);
-                        text_field(ui, pal, &mut self.name, ui.available_width(), false);
+                        text_field(ui, pal, &mut self.name, ui.available_width(), FieldKind::Plain);
                     });
                 }
                 ui.horizontal(|ui| {
@@ -182,17 +182,17 @@ impl IsoDialog {
                 });
                 ui.horizontal(|ui| {
                     field_label(ui, "Location:", LABEL_WIDTH);
-                    text_field(ui, pal, &mut self.location, ui.available_width(), false);
+                    text_field(ui, pal, &mut self.location, ui.available_width(), FieldKind::Plain);
                 });
                 note(ui, pal, if self.nfs { "For example 192.168.1.50:/mnt/tank/isos or nas.home.lan:/mnt/tank/isos" } else { "For example \\\\192.168.1.50\\isos or \\\\nas.home.lan\\isos (a folder inside the share works too)" });
                 if !self.nfs {
                     ui.horizontal(|ui| {
                         field_label(ui, "Username:", LABEL_WIDTH);
-                        text_field(ui, pal, &mut self.username, ui.available_width(), false);
+                        text_field(ui, pal, &mut self.username, ui.available_width(), FieldKind::Plain);
                     });
                     ui.horizontal(|ui| {
                         field_label(ui, "Password:", LABEL_WIDTH);
-                        text_field(ui, pal, &mut self.password, ui.available_width(), true);
+                        text_field(ui, pal, &mut self.password, ui.available_width(), FieldKind::Secret);
                     });
                     note(ui, pal, "Leave both empty if the share allows guests.");
                 }
@@ -217,7 +217,7 @@ impl IsoDialog {
                     if !again {
                         ui.horizontal(|ui| {
                             field_label(ui, "Description:", LABEL_WIDTH);
-                            text_field(ui, pal, &mut self.description, ui.available_width(), false);
+                            text_field(ui, pal, &mut self.description, ui.available_width(), FieldKind::Plain);
                         });
                         ui.horizontal(|ui| {
                             ui.add_space(LABEL_WIDTH + ui.spacing().item_spacing.x);

@@ -914,6 +914,7 @@ class Connection(unittest.TestCase):
     def setUpClass(cls):
         cls.key, cls.crt, cls.fp = make_cert(TMP)
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         ctx.load_cert_chain(cls.crt, cls.key)
         cls.coord_api = FakeXapi()
         cls.coord, cport = serve(cls.coord_api.handler(), ctx)

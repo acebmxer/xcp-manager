@@ -2,7 +2,7 @@
 //! its disks' blocks): what one holds, read from its ova.xml before it's imported; one written
 //! for the demo; and the Export dialog that saves one.
 
-use crate::app::{dialog_button, dialog_buttons, dialog_window, field_label, text_field, Look, LABEL_WIDTH};
+use crate::app::{dialog_button, dialog_buttons, dialog_window, field_label, text_field, FieldKind, Look, LABEL_WIDTH};
 use crate::model::fmt_bytes;
 use crate::theme::Pal;
 use eframe::egui;
@@ -563,7 +563,7 @@ impl ExportDialog {
             ui.horizontal(|ui| {
                 field_label(ui, "Save as:", LABEL_WIDTH);
                 let w = ui.available_width() - 108.0;
-                text_field(ui, pal, &mut self.path, w, false);
+                text_field(ui, pal, &mut self.path, w, FieldKind::Plain);
                 if dialog_button(ui, pal, "folder", "Browse…", Look::Plain, true) {
                     action = ExportAction::Browse;
                 }
@@ -735,7 +735,7 @@ impl ExportManyDialog {
             ui.horizontal(|ui| {
                 field_label(ui, "Save in:", LABEL_WIDTH);
                 let w = ui.available_width() - 108.0;
-                text_field(ui, pal, &mut self.folder, w, false);
+                text_field(ui, pal, &mut self.folder, w, FieldKind::Plain);
                 if dialog_button(ui, pal, "folder", "Browse…", Look::Plain, true) {
                     action = ExportManyAction::Browse(self.browse_start());
                 }

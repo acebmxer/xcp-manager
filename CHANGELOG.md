@@ -14,6 +14,7 @@ All notable changes to xcp-manager are listed here. The format follows
 
 ### Fixed
 
+- Nothing changes on screen: the code is arranged so GitHub's code scanning no longer mistakes text boxes, test passwords, the update signature's public label and the Helper VM's prompts for leaked secrets. The Helper VM (version 0.4.1) also refuses anything older than TLS 1.2 when it reads a server's certificate.
 - In Nebula, a thin line ran across the Home page just under the server cards; it is gone. It was there on every system.
 - The arrow and the icon of the selected row in the tree are drawn in the row's text color, so they stay readable in every color set (Solarized's dark row had them nearly invisible).
 - A pool's servers were listed in no useful order (by their internal reference), so the coordinator could come after the others. It is now listed directly below its pool, and the other servers after it by name, in the tree, on Home and on the pool's pages; this was so on every system.

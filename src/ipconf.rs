@@ -2,7 +2,7 @@
 //! fixed (address, netmask, gateway, DNS servers) or none, and on the card it's managed through,
 //! its hostname too.
 
-use crate::app::{dialog_button, dialog_buttons, dialog_window, field_label, text_field, Look};
+use crate::app::{dialog_button, dialog_buttons, dialog_window, field_label, text_field, FieldKind, Look};
 use crate::model::*;
 use crate::theme::Pal;
 use eframe::egui::{self, Ui};
@@ -198,7 +198,7 @@ impl IpDialog {
                     ui.horizontal(|ui| {
                         field_label(ui, label, LABEL);
                         ui.add_enabled_ui(fixed, |ui| {
-                            let r = text_field(ui, pal, value, if label == "DNS servers:" { ui.available_width() - 4.0 } else { w }, false);
+                            let r = text_field(ui, pal, value, if label == "DNS servers:" { ui.available_width() - 4.0 } else { w }, FieldKind::Plain);
                             if fixed && value.is_empty() && !r.has_focus() {
                                 ui.painter().text(r.rect.left_center() + egui::vec2(8.0, 0.0), egui::Align2::LEFT_CENTER, hint, egui::FontId::proportional(13.0), pal.ink_faint);
                             }
@@ -211,7 +211,7 @@ impl IpDialog {
                 if self.management {
                     ui.horizontal(|ui| {
                         field_label(ui, "Hostname:", LABEL);
-                        text_field(ui, pal, &mut self.hostname, w, false);
+                        text_field(ui, pal, &mut self.hostname, w, FieldKind::Plain);
                     });
                     indent(ui, pal, "Its system's own name for itself, on the network; its name here doesn't change.");
                 }

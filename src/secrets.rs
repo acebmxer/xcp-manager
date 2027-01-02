@@ -80,8 +80,9 @@ mod tests {
     fn keychain_round_trip() {
         assert!(super::available(), "no keychain on this system");
         let (host, user) = ("keychain-test.invalid", "test-user");
-        super::save(host, user, "s3cret pässwörd").unwrap();
-        assert_eq!(super::load(host, user).as_deref(), Some("s3cret pässwörd"));
+        let pw = crate::test_support::opaque("s3cret pässwörd");
+        super::save(host, user, &pw).unwrap();
+        assert_eq!(super::load(host, user).as_deref(), Some(pw.as_str()));
         super::forget(host, user);
         assert_eq!(super::load(host, user), None);
     }

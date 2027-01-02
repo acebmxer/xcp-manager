@@ -1020,14 +1020,14 @@ fn settings_ui(ui: &mut Ui, pal: &Pal, v: &mut HelperView, d: &PoolData, can_ask
             });
             if c.on {
                 ui.add_space(6.0);
-                for (label, value, password) in [(first, &mut c.url, name == "Telegram"), (second, &mut c.extra, name == "ntfy")] {
+                for (label, value, kind) in [(first, &mut c.url, if name == "Telegram" { FieldKind::Secret } else { FieldKind::Plain }), (second, &mut c.extra, if name == "ntfy" { FieldKind::Secret } else { FieldKind::Plain })] {
                     if label.is_empty() || (!has_second && label == second) {
                         continue;
                     }
                     ui.horizontal(|ui| {
                         ui.add_space(52.0);
                         field_label(ui, label, 170.0);
-                        text_field(ui, pal, value, field_w.min(ui.available_width() - 20.0), password);
+                        text_field(ui, pal, value, field_w.min(ui.available_width() - 20.0), kind);
                     });
                     ui.add_space(4.0);
                 }
@@ -1082,9 +1082,9 @@ fn settings_ui(ui: &mut Ui, pal: &Pal, v: &mut HelperView, d: &PoolData, can_ask
                 // (right to left: "from 23:00 to 07:00" reads in the usual order)
                 let on = x.quiet.0;
                 ui.add_enabled_ui(on, |ui| {
-                    text_field(ui, pal, &mut x.quiet.2, 58.0, false);
+                    text_field(ui, pal, &mut x.quiet.2, 58.0, FieldKind::Plain);
                     ui.label(egui::RichText::new("to").size(13.0).color(pal.ink_soft));
-                    text_field(ui, pal, &mut x.quiet.1, 58.0, false);
+                    text_field(ui, pal, &mut x.quiet.1, 58.0, FieldKind::Plain);
                     ui.label(egui::RichText::new("from").size(13.0).color(pal.ink_soft));
                 });
             });

@@ -2,7 +2,7 @@
 //! from a link on the web. A link is checked once typing pauses (its file's name and size), and
 //! its bytes then go through this app into the library as they arrive, never stored here.
 
-use crate::app::{dialog_button, dialog_buttons, dialog_window, field_label, text_field, Look, LABEL_WIDTH};
+use crate::app::{dialog_button, dialog_buttons, dialog_window, field_label, text_field, FieldKind, Look, LABEL_WIDTH};
 use crate::conn::WebFile;
 use crate::icons::paint_glyph;
 use crate::model::{fmt_bytes, iso_file_name};
@@ -104,7 +104,7 @@ impl UploadDialog {
         ui.add_space(2.0);
         let link = ui.horizontal(|ui| {
             field_label(ui, "Link:", LABEL_WIDTH);
-            text_field(ui, pal, &mut self.url, ui.available_width(), false)
+            text_field(ui, pal, &mut self.url, ui.available_width(), FieldKind::Plain)
         });
         let link = link.inner;
         if self.focus {
@@ -177,7 +177,7 @@ impl UploadDialog {
         let name = ui.add_enabled_ui(found, |ui| {
             ui.horizontal(|ui| {
                 field_label(ui, "Save as:", LABEL_WIDTH);
-                text_field(ui, pal, &mut self.name, ui.available_width(), false)
+                text_field(ui, pal, &mut self.name, ui.available_width(), FieldKind::Plain)
             })
             .inner
         });
