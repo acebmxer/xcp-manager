@@ -1,5 +1,7 @@
 # xcp-manager
 
+**Website:** [xcp-manager.com](https://xcp-manager.com/)
+
 A desktop app for managing XCP-ng pools: browse servers and VMs, use their
 consoles, and start, stop and move VMs.
 
